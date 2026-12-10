@@ -1,0 +1,6 @@
+# FluxLink Cargo 常用命令别名（保持跨平台可移植，不硬编码本机路径或特定链接器）
+
+[alias]
+nt = "nextest run"
+lint = "clippy --workspace --all-targets -- -D warnings"
+audit-deps = "deny check"

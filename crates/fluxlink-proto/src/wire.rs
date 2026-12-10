@@ -1,0 +1,541 @@
+use bytes::{BufMut, Bytes, BytesMut};
+
+use crate::ProtoError;
+
+/// Inclusive RFC 9443 unallocated first-byte range reserved for `FluxLink` private frames.
+///
+/// Requires `grease_quic_bit(false)` on both QUIC endpoints so QUIC headers remain strictly
+/// within `[64..=127]` (Short) and `[192..=255]` (Long).
+pub const PRIVATE_FRAME_RANGE_START: u8 = 0x04;
+/// Upper inclusive bound of the `FluxLink` private frame range.
+pub const PRIVATE_FRAME_RANGE_END: u8 = 0x0F;
+
+/// `ProbeReq` frame type byte (20B fixed).
+pub const FRAME_PROBE_REQ: u8 = 0x0A;
+/// `ProbeResp` frame type byte (20B fixed).
+pub const FRAME_PROBE_RESP: u8 = 0x0B;
+/// `RelayData` frame type byte (17B outer header + encrypted QUIC payload).
+pub const FRAME_RELAY_DATA: u8 = 0x0C;
+/// `NatProbe` frame type byte (20B fixed).
+pub const FRAME_NAT_PROBE: u8 = 0x0D;
+
+/// Fixed byte length of `ProbeReq`, `ProbeResp`, and `NatProbe` frames.
+///
+/// Strictly `< 21` bytes to stay below the RFC 9000 §10.3 Stateless Reset minimum.
+pub const PROBE_PACKET_LEN: usize = 20;
+
+/// Fixed byte length of the `0x0C` outer relay header.
+pub const RELAY_HEADER_LEN: usize = 17;
+
+/// Hard upper bound for the inner QUIC datagram carried inside a `0x0C` UDP relay packet.
+///
+/// `1200 + 17 = 1217 <= 1232` (IPv6 minimum 1280B MTU minus 40B IPv6 + 8B UDP headers),
+/// ensuring zero fragmentation across IPv6-only, NAT64, and `PPPoE` links.
+pub const MAX_RELAY_INNER_PAYLOAD: usize = 1200;
+
+const PROBE_MAC_DOMAIN: &[u8] = b"fluxlink-probe-v1";
+const RELAY_MAC_DOMAIN: &[u8] = b"fluxlink-relay-0x0c-v1";
+
+/// Constant-time 8-byte MAC tag equality check.
+#[inline]
+fn ct_eq_8(a: [u8; 8], b: [u8; 8]) -> bool {
+    let mut diff = 0u8;
+    for (x, y) in a.into_iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Classification of the first byte of an incoming UDP datagram under RFC 9443.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireFirstByte {
+    /// `FluxLink` private frame (`0x0A` `ProbeReq`).
+    ProbeReq,
+    /// `FluxLink` private frame (`0x0B` `ProbeResp`).
+    ProbeResp,
+    /// `FluxLink` private frame (`0x0C` `RelayData`).
+    RelayData,
+    /// `FluxLink` private frame (`0x0D` `NatProbe`).
+    NatProbe,
+    /// Other byte in the reserved `FluxLink` `[0x04..=0x0F]` range for future extensions.
+    ReservedPrivate(u8),
+    /// QUIC Short Header (`[64..=127]`, Fixed Bit = 1, Header Form = 0).
+    QuicShortHeader,
+    /// QUIC Long Header (`[192..=255]`, Fixed Bit = 1, Header Form = 1).
+    QuicLongHeader,
+    /// Unrecognized or non-QUIC byte (STUN/ZRTP/DTLS/RTP/greased QUIC).
+    Other(u8),
+}
+
+impl WireFirstByte {
+    /// Classifies the first byte of a UDP datagram according to RFC 9443 demux rules.
+    pub const fn classify(first: u8) -> Self {
+        match first {
+            FRAME_PROBE_REQ => Self::ProbeReq,
+            FRAME_PROBE_RESP => Self::ProbeResp,
+            FRAME_RELAY_DATA => Self::RelayData,
+            FRAME_NAT_PROBE => Self::NatProbe,
+            PRIVATE_FRAME_RANGE_START..=PRIVATE_FRAME_RANGE_END => Self::ReservedPrivate(first),
+            64..=127 => Self::QuicShortHeader,
+            192..=255 => Self::QuicLongHeader,
+            other => Self::Other(other),
+        }
+    }
+
+    /// Returns `true` when the datagram belongs to QUIC (Long or Short header).
+    pub const fn is_quic(self) -> bool {
+        matches!(self, Self::QuicShortHeader | Self::QuicLongHeader)
+    }
+
+    /// Returns `true` when the datagram falls in the `FluxLink` `[0x04..=0x0F]` private range.
+    pub const fn is_fluxlink_private(self) -> bool {
+        matches!(
+            self,
+            Self::ProbeReq
+                | Self::ProbeResp
+                | Self::RelayData
+                | Self::NatProbe
+                | Self::ReservedPrivate(_)
+        )
+    }
+}
+
+/// Direction/kind of a 20-byte micro-probe packet (`0x0A` or `0x0B`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProbeKind {
+    /// Direct path probe request (`0x0A`).
+    Request,
+    /// Direct path probe response (`0x0B`).
+    Response,
+}
+
+impl ProbeKind {
+    /// Returns the wire frame type byte.
+    pub const fn frame_byte(self) -> u8 {
+        match self {
+            Self::Request => FRAME_PROBE_REQ,
+            Self::Response => FRAME_PROBE_RESP,
+        }
+    }
+}
+
+/// 20-byte authenticated direct path micro-probe (`0x0A` `ProbeReq` / `0x0B` `ProbeResp`).
+///
+/// Layout: `[type: 1B][flags: 1B][session_tag: 6B][seq_nonce: 4B][truncated_mac: 8B]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProbePacket {
+    /// Request or response marker.
+    pub kind: ProbeKind,
+    /// Probe option flags.
+    pub flags: u8,
+    /// Session discriminator tag.
+    pub session_tag: [u8; 6],
+    /// Monotonic sequence/nonce echoed by the responder.
+    pub seq_nonce: u32,
+    /// 8-byte truncated MAC derived strictly from E2E key material.
+    pub truncated_mac: [u8; 8],
+}
+
+impl ProbePacket {
+    /// Computes the 8-byte truncated keyed BLAKE3 MAC using an E2E-derived 32-byte key.
+    pub fn compute_e2e_mac(
+        e2e_key: &[u8; 32],
+        kind: ProbeKind,
+        flags: u8,
+        session_tag: [u8; 6],
+        seq_nonce: u32,
+    ) -> [u8; 8] {
+        let mut hasher = blake3::Hasher::new_keyed(e2e_key);
+        hasher.update(PROBE_MAC_DOMAIN);
+        hasher.update(&[kind.frame_byte(), flags]);
+        hasher.update(&session_tag);
+        hasher.update(&seq_nonce.to_be_bytes());
+        let hash = hasher.finalize();
+        let bytes = hash.as_bytes();
+        [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]
+    }
+
+    /// Constructs a MAC-authenticated 20-byte probe packet.
+    pub fn new_authenticated(
+        e2e_key: &[u8; 32],
+        kind: ProbeKind,
+        flags: u8,
+        session_tag: [u8; 6],
+        seq_nonce: u32,
+    ) -> Self {
+        let truncated_mac = Self::compute_e2e_mac(e2e_key, kind, flags, session_tag, seq_nonce);
+        Self {
+            kind,
+            flags,
+            session_tag,
+            seq_nonce,
+            truncated_mac,
+        }
+    }
+
+    /// Verifies `self.truncated_mac` in constant time against `e2e_key`.
+    pub fn verify_e2e_mac(&self, e2e_key: &[u8; 32]) -> bool {
+        let expected = Self::compute_e2e_mac(
+            e2e_key,
+            self.kind,
+            self.flags,
+            self.session_tag,
+            self.seq_nonce,
+        );
+        ct_eq_8(self.truncated_mac, expected)
+    }
+
+    /// Encodes the packet into its fixed 20-byte wire representation.
+    pub fn encode(&self) -> [u8; PROBE_PACKET_LEN] {
+        let mut out = [0u8; PROBE_PACKET_LEN];
+        let nonce = self.seq_nonce.to_be_bytes();
+        out[0] = self.kind.frame_byte();
+        out[1] = self.flags;
+        out[2..8].copy_from_slice(&self.session_tag);
+        out[8..12].copy_from_slice(&nonce);
+        out[12..20].copy_from_slice(&self.truncated_mac);
+        out
+    }
+
+    /// Decodes a fixed 20-byte `ProbeReq` or `ProbeResp` packet.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let raw: &[u8; PROBE_PACKET_LEN] = bytes.try_into().map_err(|_| {
+            if bytes.is_empty() {
+                ProtoError::EmptyBuffer
+            } else {
+                ProtoError::InvalidLength {
+                    expected: PROBE_PACKET_LEN,
+                    actual: bytes.len(),
+                }
+            }
+        })?;
+
+        let kind = match raw[0] {
+            FRAME_PROBE_REQ => ProbeKind::Request,
+            FRAME_PROBE_RESP => ProbeKind::Response,
+            other => {
+                return Err(ProtoError::UnexpectedFrameType {
+                    expected: FRAME_PROBE_REQ,
+                    actual: other,
+                });
+            }
+        };
+
+        let mut session_tag = [0u8; 6];
+        session_tag.copy_from_slice(&raw[2..8]);
+        let seq_nonce = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        let mut truncated_mac = [0u8; 8];
+        truncated_mac.copy_from_slice(&raw[12..20]);
+
+        Ok(Self {
+            kind,
+            flags: raw[1],
+            session_tag,
+            seq_nonce,
+            truncated_mac,
+        })
+    }
+}
+
+/// 17-byte authenticated outer header for `0x0C` UDP relay packets.
+///
+/// Layout: `[0x0C: 1B][session_id: 4B][seq: 4B][keyed_blake3_tag: 8B]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RelayHeader {
+    /// Per-hop relay session identifier assigned via `SessionAttach`.
+    pub session_id: u32,
+    /// Per-hop monotonically increasing packet sequence number for replay protection.
+    pub seq: u32,
+    /// 8-byte keyed BLAKE3 authentication tag verified before forwarding or quota deduction.
+    pub tag: [u8; 8],
+}
+
+impl RelayHeader {
+    /// Computes the per-hop 8-byte keyed BLAKE3 authentication tag covering `(session_id, seq, inner_payload)`.
+    pub fn compute_hop_tag(
+        hop_key: &[u8; 32],
+        session_id: u32,
+        seq: u32,
+        inner_payload: &[u8],
+    ) -> [u8; 8] {
+        let mut hasher = blake3::Hasher::new_keyed(hop_key);
+        hasher.update(RELAY_MAC_DOMAIN);
+        hasher.update(&[FRAME_RELAY_DATA]);
+        hasher.update(&session_id.to_be_bytes());
+        hasher.update(&seq.to_be_bytes());
+        hasher.update(inner_payload);
+        let hash = hasher.finalize();
+        let bytes = hash.as_bytes();
+        [
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]
+    }
+
+    /// Verifies `self.tag` in constant time against `hop_key` and `inner_payload`.
+    pub fn verify_hop_tag(&self, hop_key: &[u8; 32], inner_payload: &[u8]) -> bool {
+        let expected = Self::compute_hop_tag(hop_key, self.session_id, self.seq, inner_payload);
+        ct_eq_8(self.tag, expected)
+    }
+
+    /// Encapsulates `inner_payload` (`<= 1200B`) with a freshly authenticated 17-byte `0x0C` header.
+    pub fn seal_frame(
+        hop_key: &[u8; 32],
+        session_id: u32,
+        seq: u32,
+        inner_payload: &[u8],
+    ) -> Result<Bytes, ProtoError> {
+        if inner_payload.len() > MAX_RELAY_INNER_PAYLOAD {
+            return Err(ProtoError::RelayPayloadTooLarge {
+                max: MAX_RELAY_INNER_PAYLOAD,
+                actual: inner_payload.len(),
+            });
+        }
+        let header = Self {
+            session_id,
+            seq,
+            tag: Self::compute_hop_tag(hop_key, session_id, seq, inner_payload),
+        };
+        let mut buf = BytesMut::with_capacity(RELAY_HEADER_LEN + inner_payload.len());
+        buf.put_slice(&header.encode());
+        buf.put_slice(inner_payload);
+        Ok(buf.freeze())
+    }
+
+    /// Encodes the 17-byte outer relay header.
+    pub fn encode(&self) -> [u8; RELAY_HEADER_LEN] {
+        let mut out = [0u8; RELAY_HEADER_LEN];
+        out[0] = FRAME_RELAY_DATA;
+        out[1..5].copy_from_slice(&self.session_id.to_be_bytes());
+        out[5..9].copy_from_slice(&self.seq.to_be_bytes());
+        out[9..17].copy_from_slice(&self.tag);
+        out
+    }
+
+    /// Decodes a `0x0C` outer relay header and returns `(header, inner_payload_slice)`.
+    ///
+    /// Enforces `inner_payload.len() <= MAX_RELAY_INNER_PAYLOAD` (`1200` bytes).
+    pub fn decode_frame(bytes: &[u8]) -> Result<(Self, &[u8]), ProtoError> {
+        if bytes.is_empty() {
+            return Err(ProtoError::EmptyBuffer);
+        }
+        let Some((head_slice, payload)) = bytes.split_at_checked(RELAY_HEADER_LEN) else {
+            return Err(ProtoError::Truncated {
+                expected: RELAY_HEADER_LEN,
+                actual: bytes.len(),
+            });
+        };
+        let head: &[u8; RELAY_HEADER_LEN] =
+            head_slice.try_into().map_err(|_| ProtoError::Truncated {
+                expected: RELAY_HEADER_LEN,
+                actual: head_slice.len(),
+            })?;
+
+        if head[0] != FRAME_RELAY_DATA {
+            return Err(ProtoError::UnexpectedFrameType {
+                expected: FRAME_RELAY_DATA,
+                actual: head[0],
+            });
+        }
+        if payload.len() > MAX_RELAY_INNER_PAYLOAD {
+            return Err(ProtoError::RelayPayloadTooLarge {
+                max: MAX_RELAY_INNER_PAYLOAD,
+                actual: payload.len(),
+            });
+        }
+
+        let session_id = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
+        let seq = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+        let mut tag = [0u8; 8];
+        tag.copy_from_slice(&head[9..17]);
+
+        Ok((
+            Self {
+                session_id,
+                seq,
+                tag,
+            },
+            payload,
+        ))
+    }
+}
+
+/// 20-byte NAT filtering probe frame (`0x0D` `NatProbe`).
+///
+/// Layout: `[0x0D: 1B][flags: 1B][reserved: 2B][challenge: 8B][auth_tag: 8B]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NatProbePacket {
+    /// Probe flags (e.g. alternate IP vs alternate port probe indicator).
+    pub flags: u8,
+    /// 64-bit random challenge echoed by the rendezvous probe responder.
+    pub challenge: u64,
+    /// 8-byte authentication tag preventing unauthenticated reflection.
+    pub auth_tag: [u8; 8],
+}
+
+impl NatProbePacket {
+    /// Encodes the packet into its fixed 20-byte wire representation.
+    pub fn encode(&self) -> [u8; PROBE_PACKET_LEN] {
+        let mut out = [0u8; PROBE_PACKET_LEN];
+        out[0] = FRAME_NAT_PROBE;
+        out[1] = self.flags;
+        out[2] = 0;
+        out[3] = 0;
+        out[4..12].copy_from_slice(&self.challenge.to_be_bytes());
+        out[12..20].copy_from_slice(&self.auth_tag);
+        out
+    }
+
+    /// Decodes a fixed 20-byte `NatProbe` packet.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let raw: &[u8; PROBE_PACKET_LEN] = bytes.try_into().map_err(|_| {
+            if bytes.is_empty() {
+                ProtoError::EmptyBuffer
+            } else {
+                ProtoError::InvalidLength {
+                    expected: PROBE_PACKET_LEN,
+                    actual: bytes.len(),
+                }
+            }
+        })?;
+
+        if raw[0] != FRAME_NAT_PROBE {
+            return Err(ProtoError::UnexpectedFrameType {
+                expected: FRAME_NAT_PROBE,
+                actual: raw[0],
+            });
+        }
+
+        let challenge = u64::from_be_bytes([
+            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+        ]);
+        let mut auth_tag = [0u8; 8];
+        auth_tag.copy_from_slice(&raw[12..20]);
+
+        Ok(Self {
+            flags: raw[1],
+            challenge,
+            auth_tag,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_byte_classification_covers_all_rfc9443_buckets() {
+        for byte in 0u8..=u8::MAX {
+            let class = WireFirstByte::classify(byte);
+            match byte {
+                0x0A => assert_eq!(class, WireFirstByte::ProbeReq),
+                0x0B => assert_eq!(class, WireFirstByte::ProbeResp),
+                0x0C => assert_eq!(class, WireFirstByte::RelayData),
+                0x0D => assert_eq!(class, WireFirstByte::NatProbe),
+                0x04..=0x09 | 0x0E..=0x0F => {
+                    assert_eq!(class, WireFirstByte::ReservedPrivate(byte));
+                    assert!(class.is_fluxlink_private());
+                    assert!(!class.is_quic());
+                }
+                64..=127 => {
+                    assert_eq!(class, WireFirstByte::QuicShortHeader);
+                    assert!(class.is_quic());
+                    assert!(!class.is_fluxlink_private());
+                }
+                192..=255 => {
+                    assert_eq!(class, WireFirstByte::QuicLongHeader);
+                    assert!(class.is_quic());
+                    assert!(!class.is_fluxlink_private());
+                }
+                _ => {
+                    assert_eq!(class, WireFirstByte::Other(byte));
+                    assert!(!class.is_quic());
+                    assert!(!class.is_fluxlink_private());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn probe_packet_roundtrip_and_e2e_mac_verification() -> Result<(), Box<dyn std::error::Error>> {
+        let key = [0x42u8; 32];
+        let wrong_key = [0x99u8; 32];
+        let req = ProbePacket::new_authenticated(
+            &key,
+            ProbeKind::Request,
+            0x03,
+            [1, 2, 3, 4, 5, 6],
+            0x1122_3344,
+        );
+        let encoded = req.encode();
+        assert_eq!(encoded.len(), 20);
+        let decoded = ProbePacket::decode(&encoded)?;
+        assert_eq!(decoded, req);
+        assert!(decoded.verify_e2e_mac(&key));
+        assert!(!decoded.verify_e2e_mac(&wrong_key));
+
+        assert_eq!(ProbePacket::decode(&[]), Err(ProtoError::EmptyBuffer));
+        assert_eq!(
+            ProbePacket::decode(&encoded[..19]),
+            Err(ProtoError::InvalidLength {
+                expected: 20,
+                actual: 19,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn relay_header_seal_verify_and_mtu_cap() -> Result<(), Box<dyn std::error::Error>> {
+        let hop_key = [0x7Au8; 32];
+        let mut payload = vec![0xC0u8; MAX_RELAY_INNER_PAYLOAD];
+        let sealed = RelayHeader::seal_frame(&hop_key, 0xDEAD_BEEF, 42, &payload)?;
+        assert_eq!(sealed.len(), RELAY_HEADER_LEN + MAX_RELAY_INNER_PAYLOAD);
+
+        let (decoded, inner) = RelayHeader::decode_frame(&sealed)?;
+        assert_eq!(decoded.session_id, 0xDEAD_BEEF);
+        assert_eq!(decoded.seq, 42);
+        assert!(decoded.verify_hop_tag(&hop_key, inner));
+
+        // Single-byte payload tampering must fail MAC verification.
+        if let Some(last) = payload.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(!decoded.verify_hop_tag(&hop_key, &payload));
+
+        // Exceeding the 1200B inner MTU limit must fail deterministically.
+        let oversized = vec![0xC0u8; MAX_RELAY_INNER_PAYLOAD + 1];
+        assert_eq!(
+            RelayHeader::seal_frame(&hop_key, 1, 1, &oversized),
+            Err(ProtoError::RelayPayloadTooLarge {
+                max: MAX_RELAY_INNER_PAYLOAD,
+                actual: MAX_RELAY_INNER_PAYLOAD + 1,
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nat_probe_roundtrip_and_wrong_type() -> Result<(), Box<dyn std::error::Error>> {
+        let packet = NatProbePacket {
+            flags: 0x01,
+            challenge: 0x0102_0304_0506_0708,
+            auth_tag: [9, 8, 7, 6, 5, 4, 3, 2],
+        };
+        let encoded = packet.encode();
+        assert_eq!(NatProbePacket::decode(&encoded)?, packet);
+
+        let mut bad = encoded;
+        bad[0] = FRAME_PROBE_REQ;
+        assert_eq!(
+            NatProbePacket::decode(&bad),
+            Err(ProtoError::UnexpectedFrameType {
+                expected: FRAME_NAT_PROBE,
+                actual: FRAME_PROBE_REQ,
+            })
+        );
+        Ok(())
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "fluxlink-rv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Standalone stateless rendezvous and quota-enforced relay server binary for FluxLink."
+
+[dependencies]
+fluxlink-proto = { workspace = true }
+fluxlink-relay = { workspace = true }
+fluxlink-sock = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

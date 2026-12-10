@@ -1,0 +1,40 @@
+{
+  "servers": {
+    "rust-analyzer": {
+      "capabilities": {
+        "flycheck": true,
+        "ssr": true,
+        "expandMacro": true,
+        "runnables": true,
+        "relatedTests": true
+      },
+      "settings": {
+        "rust-analyzer": {
+          "check": {
+            "command": "clippy",
+            "extraArgs": ["--all-targets"]
+          },
+          "cargo": {
+            "allFeatures": false
+          },
+          "procMacro": {
+            "enable": true
+          },
+          "imports": {
+            "granularity": {
+              "group": "module"
+            },
+            "prefix": "crate"
+          }
+        }
+      },
+      "workspaceReadyTimings": {
+        "timeoutMs": 20000,
+        "pollMs": 200,
+        "settleMs": 2000,
+        "statusRequestTimeoutMs": 2000
+      }
+    }
+  },
+  "idleTimeoutMs": 900000
+}

@@ -1,0 +1,19 @@
+[package]
+name = "fluxlink-lab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Development and CI NAT simulation matrix and transport benchmark harness for FluxLink."
+
+[dependencies]
+ed25519-dalek = { workspace = true }
+fluxlink-path = { workspace = true }
+fluxlink-proto = { workspace = true }
+fluxlink-relay = { workspace = true }
+fluxlink-sock = { workspace = true }
+fluxlink-xfer = { workspace = true }
+
+[lints]
+workspace = true

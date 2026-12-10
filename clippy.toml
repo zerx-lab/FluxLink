@@ -1,0 +1,11 @@
+# 测试代码同样遵循零 unwrap/expect/panic/unchecked-index：
+# 请使用返回 Result<(), Box<dyn std::error::Error>> 的测试函数 + `?` + `.get(...)` + `assert_eq!`/`assert!`。
+allow-unwrap-in-tests = false
+allow-expect-in-tests = false
+allow-panic-in-tests = false
+allow-indexing-slicing-in-tests = false
+allow-dbg-in-tests = false
+
+# 单函数最大行数与认知复杂度阈值，防止逻辑膨胀难以审计
+too-many-lines-threshold = 120
+cognitive-complexity-threshold = 25

@@ -1,0 +1,113 @@
+[workspace]
+resolver = "3"
+# Workspace 成员（均配置 `[lints] workspace = true` 继承零 unsafe / 零 panic / 零冗余 clone 门禁）
+members = [
+    "crates/fluxlink-proto",
+    "crates/fluxlink-sock",
+    "crates/fluxlink-relay",
+    "crates/fluxlink-path",
+    "crates/fluxlink-xfer",
+    "crates/fluxlink-rv",
+    "crates/fluxlink-lab",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/zerx-lab/FluxLink"
+publish = false
+
+# 依赖统一在此集中登记；新增或升级任何第三方 crate 前须完成维护活跃度/功能完整性/许可证核验并获用户确认。
+[workspace.dependencies]
+fluxlink-proto = { version = "0.1.0", path = "crates/fluxlink-proto" }
+fluxlink-sock = { version = "0.1.0", path = "crates/fluxlink-sock" }
+fluxlink-relay = { version = "0.1.0", path = "crates/fluxlink-relay" }
+fluxlink-path = { version = "0.1.0", path = "crates/fluxlink-path" }
+fluxlink-xfer = { version = "0.1.0", path = "crates/fluxlink-xfer" }
+
+# ---- 已审核基础与密码学依赖（ADR D1 宽松许可 + 最小 feature 裁剪）----
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+bytes = { version = "1.12.2", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+blake3 = { version = "1.8.9", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+bao-tree = { version = "0.17.0", default-features = false, features = ["tokio_fsm", "validate", "fs"] }
+
+# ---- 已审核 QUIC / Socket / 网卡 / 端口映射依赖（ADR D2 / D4）----
+noq = { version = "1.7.0", default-features = false, features = ["runtime-tokio", "rustls-ring", "bloom"] }
+noq-udp = { version = "1.7.0", default-features = false, features = ["tracing"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
+netdev = { version = "0.48.1", default-features = false, features = ["gateway"] }
+igd-next = { version = "0.18.0", default-features = false, features = ["aio_tokio", "ipv6"] }
+crab_nat = { version = "0.8.1", default-features = false }
+
+[workspace.lints.rust]
+# 全仓默认编译期硬禁止 unsafe；如确有不可替代的系统/FFI 边界，须用户书面批准后在最小独立模块局部降级并写明 // SAFETY:
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+perf = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# ---- 零 panic 防线（生产与测试代码统一走 Result/? 与受检访问）----
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+string_slice = "deny"
+unreachable = "deny"
+todo = "deny"
+unimplemented = "deny"
+exit = "deny"
+get_unwrap = "deny"
+unwrap_in_result = "deny"
+fallible_impl_from = "deny"
+
+# ---- 禁止随意 .clone() 与冗余分配 ----
+redundant_clone = "deny"
+clone_on_ref_ptr = "deny"
+cloned_instead_of_copied = "deny"
+implicit_clone = "deny"
+unnecessary_to_owned = "deny"
+large_types_passed_by_value = "warn"
+
+# ---- 禁止静默忽略错误与静默消音 lint ----
+let_underscore_must_use = "deny"
+let_underscore_future = "deny"
+unused_result_ok = "deny"
+undocumented_unsafe_blocks = "deny"
+mem_forget = "deny"
+wildcard_imports = "deny"
+dbg_macro = "deny"
+allow_attributes_without_reason = "deny"
+
+# ---- pedantic 高噪音低收益项豁免 ----
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.dev]
+codegen-units = 16
+debug = "limited"
+split-debuginfo = "unpacked"
+
+# 第三方密码学 / QUIC / 哈希依赖在 O0 下会拖慢开发与测试一个数量级；workspace 自身仍保持 O0 便于调试。
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

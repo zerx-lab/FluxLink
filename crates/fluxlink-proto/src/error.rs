@@ -1,0 +1,99 @@
+use core::fmt;
+
+/// Application-level error codes carried in QUIC `RESET_STREAM` / `STOP_SENDING`
+/// or governance termination events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u32)]
+pub enum AppErrorCode {
+    /// Sender-side `encode_ranges_validated` detected local file mutation before transmission.
+    /// Receivers must abort this stream gracefully without blacklisting `peer_pk`.
+    LocalDataChanged = 0x464C_0001,
+    /// Content or session revoked via signed `PolicyEnvelope` / `PolicyGuard`.
+    ContentRevoked = 0x464C_0002,
+    /// Rejected due to stale `policy_epoch`, missing authorization, or policy denial.
+    PolicyDenied = 0x464C_0003,
+}
+
+impl AppErrorCode {
+    /// Returns the wire `u32` representation of the application error code.
+    pub const fn as_u32(self) -> u32 {
+        self as u32
+    }
+
+    /// Parses a wire `u32` error code if it matches a known `FluxLink` code.
+    pub const fn from_u32(code: u32) -> Option<Self> {
+        match code {
+            0x464C_0001 => Some(Self::LocalDataChanged),
+            0x464C_0002 => Some(Self::ContentRevoked),
+            0x464C_0003 => Some(Self::PolicyDenied),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for AppErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalDataChanged => f.write_str("ERR_LOCAL_DATA_CHANGED"),
+            Self::ContentRevoked => f.write_str("ERR_CONTENT_REVOKED"),
+            Self::PolicyDenied => f.write_str("ERR_POLICY_DENIED"),
+        }
+    }
+}
+
+/// Errors produced when parsing, validating, or cryptographically verifying `fluxlink-proto` types.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProtoError {
+    /// Input buffer was empty when at least one byte was required.
+    #[error("empty protocol buffer")]
+    EmptyBuffer,
+    /// Input buffer had fewer bytes than required.
+    #[error("truncated buffer: expected at least {expected} bytes, got {actual}")]
+    Truncated {
+        /// Minimum required byte length.
+        expected: usize,
+        /// Actual byte length observed.
+        actual: usize,
+    },
+    /// Fixed-size wire packet had an exact length mismatch.
+    #[error("invalid fixed length: expected {expected} bytes, got {actual}")]
+    InvalidLength {
+        /// Exact expected byte length.
+        expected: usize,
+        /// Actual byte length observed.
+        actual: usize,
+    },
+    /// First-byte frame type did not match the expected frame variant.
+    #[error("unexpected frame type: expected 0x{expected:02X}, got 0x{actual:02X}")]
+    UnexpectedFrameType {
+        /// Expected wire frame byte.
+        expected: u8,
+        /// Actual wire frame byte observed.
+        actual: u8,
+    },
+    /// Inner payload exceeded the hard MTU budget for relayed packets.
+    #[error("relay inner payload too large: max {max} bytes, got {actual}")]
+    RelayPayloadTooLarge {
+        /// Maximum allowed inner payload bytes.
+        max: usize,
+        /// Actual inner payload bytes.
+        actual: usize,
+    },
+    /// Unknown or reserved flag bits were set in `TicketFlags`.
+    #[error("unknown ticket flag bits set: 0x{raw:04X}")]
+    UnknownTicketFlags {
+        /// Raw flag bits containing unsupported bits.
+        raw: u16,
+    },
+    /// Ticket timestamps are invalid (`expires_at <= issued_at`).
+    #[error("invalid ticket validity window: issued_at={issued_at}, expires_at={expires_at}")]
+    InvalidTicketWindow {
+        /// Ticket issue timestamp (Unix seconds).
+        issued_at: i64,
+        /// Ticket expiration timestamp (Unix seconds).
+        expires_at: i64,
+    },
+    /// Ed25519 signature verification failed.
+    #[error("ed25519 signature verification failed")]
+    InvalidSignature,
+}

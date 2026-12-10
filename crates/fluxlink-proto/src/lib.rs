@@ -1,0 +1,14 @@
+//! Pure protocol types, wire frame codecs, audit-enhanced capability tickets,
+//! NAT profiles, and community control/governance schemas for `FluxLink`.
+//!
+//! Hard boundaries:
+//! - Pure types and deterministic byte codecs only.
+//! - Zero I/O, zero `unsafe`, zero panics on untrusted inputs.
+
+pub mod control;
+pub mod error;
+pub mod nat;
+pub mod ticket;
+pub mod wire;
+
+pub use error::{AppErrorCode, ProtoError};

@@ -1,0 +1,18 @@
+[package]
+name = "fluxlink-xfer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Protocol-agnostic streaming verified range transfer protocol (16 KiB BLAKE3 chunk groups) for FluxLink."
+
+[dependencies]
+bao-tree = { workspace = true }
+bytes = { workspace = true }
+fluxlink-path = { workspace = true }
+fluxlink-proto = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

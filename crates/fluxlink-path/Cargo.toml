@@ -1,0 +1,33 @@
+[package]
+name = "fluxlink-path"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Protocol-agnostic NAT traversal, dual-mode PeerConn policy, host injection traits, and SSDP SSRF guards for FluxLink."
+
+[features]
+default = []
+# Optional built-in HTTP CONNECT/SOCKS5 + WebSocket 443 relay dialer (disabled by default to preserve host egress invariants).
+ws-relay = []
+# Optional first-class member Peer Relay reusing fluxlink-relay.
+peer-relay = ["dep:fluxlink-relay", "dep:bytes"]
+# Optional hybrid post-quantum key exchange (X25519MLKEM768 via noq/ring-ml-kem).
+pq-hybrid = ["noq/ring-ml-kem"]
+# Optional UPnP IGD/IGD:2 + NAT-PMP/PCP port mapping support.
+portmap = ["dep:igd-next", "dep:crab_nat"]
+
+[dependencies]
+bytes = { workspace = true, optional = true }
+crab_nat = { workspace = true, optional = true }
+fluxlink-proto = { workspace = true }
+fluxlink-relay = { workspace = true, optional = true }
+fluxlink-sock = { workspace = true }
+igd-next = { workspace = true, optional = true }
+noq = { workspace = true }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

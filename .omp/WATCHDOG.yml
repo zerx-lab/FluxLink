@@ -1,0 +1,16 @@
+instructions: |
+  以 .omp/WATCHDOG.md 与 .omp/RULES.md 为准，仅在有确凿代码或输出证据时发声，不发空泛建议。
+
+advisors:
+  - name: RustSafetyAndIntegrity
+    enabled: true
+    reviewMode: agent-end
+    reviewInterval: 1
+    tools: [read, grep, glob]
+    instructions: |
+      重点核查：
+      1) 零 unsafe 与零 panic（含网络输入解码边界与受检索引/算术）；
+      2) 热路径是否出现可避免的 .clone() 或冗余堆分配；
+      3) 依赖变更是否经用户确认且满足活跃维护/宽松许可要求；
+      4) 测试是否真实检验行为，严防 #[ignore]、cfg!(test) 后门、弱化断言或消音 lint；
+      5) 是否使用 cargo nextest run 完成了实际验证。

@@ -1,0 +1,17 @@
+[package]
+name = "fluxlink-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Pure protocol types, wire frame codecs, audit tickets, NAT profiles, and governance schemas for FluxLink."
+
+[dependencies]
+blake3 = { workspace = true }
+bytes = { workspace = true }
+ed25519-dalek = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

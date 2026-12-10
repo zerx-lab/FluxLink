@@ -1,0 +1,71 @@
+# FluxLink 依赖合规、安全与维护活跃度门禁（cargo deny check）
+# 对应 ADR D1（Apache-2.0 宽松许可白名单）与项目依赖治理红线。
+
+[graph]
+all-features = false
+no-default-features = false
+
+[output]
+feature-depth = 1
+
+[advisories]
+# 严禁已撤回、已弃维护或存在安全公告/unsound 漏洞的 crate
+yanked = "deny"
+ignore = []
+
+[licenses]
+# 仅允许宽松开源许可；严禁 GPL / LGPL / AGPL / MPL / SSPL 或未声明许可的依赖
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "BSL-1.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+# 多版本重复依赖告警，禁止通配符版本
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# 显式禁止已停止维护、被标准库取代或与架构红线冲突的 crate
+deny = [
+    { crate = "lazy_static", reason = "已停止维护，请使用标准库 std::sync::LazyLock" },
+    { crate = "once_cell", wrappers = ["rustls", "tracing-core", "netdev", "dlopen2"], reason = "已由标准库 std::sync::{OnceLock, LazyLock} 取代（仅允许上游已审计 crate 传递依赖）" },
+    { crate = "failure", reason = "已停止维护，请使用 thiserror / anyhow" },
+    { crate = "error-chain", reason = "已停止维护，请使用 thiserror" },
+    { crate = "atty", reason = "已弃维护且存在未修复 unsound 公告，请使用 std::io::IsTerminal" },
+    { crate = "ansi_term", reason = "已停止维护，请使用 anstyle / owo-colors 等活跃替代" },
+    { crate = "serde_yaml", reason = "上游已归档停止维护，请使用活跃替代（如 serde_yml / toml / serde_json）" },
+    { crate = "openssl", reason = "传输层统一走 rustls / noq，不引入 OpenSSL 系统 C 依赖" },
+    { crate = "openssl-sys", reason = "传输层统一走 rustls / noq，不引入 OpenSSL 系统 C 依赖" },
+    { crate = "easytier-core", reason = "ADR D1 明确禁止引入 LGPL-3.0 的 EasyTier 内核" },
+]
+skip = []
+skip-tree = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[sources.allow-org]
+github = []
+gitlab = []
+bitbucket = []

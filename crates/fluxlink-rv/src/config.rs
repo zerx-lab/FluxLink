@@ -1,0 +1,248 @@
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+
+/// Default primary UDP listener address (QUIC control + `0x0C` 17B UDP relay).
+pub const DEFAULT_UDP_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443);
+/// Default alternate UDP port used for authenticated `0x0D` NAT filtering probes.
+pub const DEFAULT_UDP_ALT_LISTEN: SocketAddr =
+    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 3479);
+/// Default TCP 443 listener address for TLS 1.3 + `WebSocket` relay fallback.
+pub const DEFAULT_WS_LISTEN: SocketAddr = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443);
+/// Default bounded in-memory ticket replay ledger ceiling.
+pub const DEFAULT_MAX_REPLAY_ENTRIES: usize = 65_536;
+/// Default active relay session ceiling.
+pub const DEFAULT_MAX_SESSIONS: usize = 16_384;
+
+/// Errors produced when parsing or validating `fluxlink-rv` CLI configuration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// Unknown CLI option encountered.
+    #[error("unknown argument: {0}")]
+    UnknownArgument(String),
+    /// Flag expected a following value that was omitted.
+    #[error("missing value for {0}")]
+    MissingValue(&'static str),
+    /// Socket address argument could not be parsed.
+    #[error("invalid socket address for {flag}: {value}")]
+    InvalidSocketAddr {
+        /// CLI flag name.
+        flag: &'static str,
+        /// Raw string provided.
+        value: String,
+    },
+    /// Numeric argument could not be parsed or was zero.
+    #[error("invalid positive integer for {flag}: {value}")]
+    InvalidNumber {
+        /// CLI flag name.
+        flag: &'static str,
+        /// Raw string provided.
+        value: String,
+    },
+    /// Primary and alternate UDP listener addresses conflict.
+    #[error(
+        "primary UDP listen ({primary}) and alternate NAT-probe UDP listen ({alternate}) must use distinct ports"
+    )]
+    ConflictingUdpPorts {
+        /// Primary listener address.
+        primary: SocketAddr,
+        /// Alternate probe listener address.
+        alternate: SocketAddr,
+    },
+}
+
+/// Runtime configuration for the stateless `fluxlink-rv` server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RvConfig {
+    /// Primary UDP listen socket (QUIC control with `grease_quic_bit(false)` + `0x0C` UDP relay).
+    pub udp_listen: SocketAddr,
+    /// Secondary UDP listen socket on an alternate port for `0x0D` NAT filtering probes.
+    pub udp_alt_listen: SocketAddr,
+    /// TCP 443 listen socket for HTTPS `WebSocket` relay fallback (optional if disabled).
+    pub ws_listen: Option<SocketAddr>,
+    /// Explicitly advertised static public endpoints (e.g. cloud NLB / VPC elastic IPs).
+    pub static_endpoints: Vec<SocketAddr>,
+    /// Hard memory ceiling on `TicketReplayLedger` entries.
+    pub max_replay_entries: usize,
+    /// Hard memory ceiling on concurrent active `RelaySessionTable` entries.
+    pub max_sessions: usize,
+}
+
+impl Default for RvConfig {
+    fn default() -> Self {
+        Self {
+            udp_listen: DEFAULT_UDP_LISTEN,
+            udp_alt_listen: DEFAULT_UDP_ALT_LISTEN,
+            ws_listen: Some(DEFAULT_WS_LISTEN),
+            static_endpoints: Vec::new(),
+            max_replay_entries: DEFAULT_MAX_REPLAY_ENTRIES,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+        }
+    }
+}
+
+impl RvConfig {
+    /// Validates listener separation and bounded memory ceilings.
+    pub const fn validate(&self) -> Result<(), ConfigError> {
+        if self.udp_listen.port() == self.udp_alt_listen.port() {
+            return Err(ConfigError::ConflictingUdpPorts {
+                primary: self.udp_listen,
+                alternate: self.udp_alt_listen,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Action decoded from `fluxlink-rv` command-line arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CliAction {
+    /// Print CLI help usage text and exit cleanly.
+    PrintHelp,
+    /// Print binary version and exit cleanly.
+    PrintVersion,
+    /// Validate configuration and exit without binding sockets.
+    CheckConfig(RvConfig),
+    /// Run the rendezvous/relay daemon with the validated configuration.
+    Run(RvConfig),
+}
+
+/// Renders CLI usage text for `fluxlink-rv`.
+pub const fn usage_text() -> &'static str {
+    "fluxlink-rv — stateless rendezvous and quota-enforced relay server\n\n\
+     USAGE:\n  \
+       fluxlink-rv [OPTIONS]\n\n\
+     OPTIONS:\n  \
+       --udp-listen <ADDR>          Primary UDP listen address (default [::]:443)\n  \
+       --udp-alt-listen <ADDR>      Alternate UDP port for 0x0D NAT probes (default [::]:3479)\n  \
+       --ws-listen <ADDR>           TCP listen address for HTTPS WebSocket 443 fallback\n  \
+       --disable-ws                 Disable TCP WebSocket fallback listener\n  \
+       --static-endpoint <ADDR>     Repeatable static public endpoint (NLB/VPC)\n  \
+       --max-replay-entries <N>     Bounded ticket replay ledger capacity (default 65536)\n  \
+       --max-sessions <N>           Bounded active relay session capacity (default 16384)\n  \
+       --check-config               Validate configuration and exit\n  \
+       -h, --help                   Show this help message\n  \
+       -V, --version                Show version\n"
+}
+
+/// Parses CLI arguments (excluding argv[0]) into a validated [`CliAction`].
+pub fn parse_args<I, S>(args: I) -> Result<CliAction, ConfigError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut cfg = RvConfig::default();
+    let mut check_only = false;
+    let mut iter = args.into_iter();
+
+    while let Some(raw_arg) = iter.next() {
+        let arg = raw_arg.as_ref();
+        match arg {
+            "-h" | "--help" => return Ok(CliAction::PrintHelp),
+            "-V" | "--version" => return Ok(CliAction::PrintVersion),
+            "--check-config" => check_only = true,
+            "--disable-ws" => cfg.ws_listen = None,
+            "--udp-listen" => {
+                cfg.udp_listen = parse_addr_arg(&mut iter, "--udp-listen")?;
+            }
+            "--udp-alt-listen" => {
+                cfg.udp_alt_listen = parse_addr_arg(&mut iter, "--udp-alt-listen")?;
+            }
+            "--ws-listen" => {
+                cfg.ws_listen = Some(parse_addr_arg(&mut iter, "--ws-listen")?);
+            }
+            "--static-endpoint" => {
+                cfg.static_endpoints
+                    .push(parse_addr_arg(&mut iter, "--static-endpoint")?);
+            }
+            "--max-replay-entries" => {
+                cfg.max_replay_entries = parse_positive_usize(&mut iter, "--max-replay-entries")?;
+            }
+            "--max-sessions" => {
+                cfg.max_sessions = parse_positive_usize(&mut iter, "--max-sessions")?;
+            }
+            other => return Err(ConfigError::UnknownArgument(other.to_owned())),
+        }
+    }
+
+    cfg.validate()?;
+    if check_only {
+        Ok(CliAction::CheckConfig(cfg))
+    } else {
+        Ok(CliAction::Run(cfg))
+    }
+}
+
+fn parse_addr_arg<I, S>(iter: &mut I, flag: &'static str) -> Result<SocketAddr, ConfigError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let next = iter.next().ok_or(ConfigError::MissingValue(flag))?;
+    let val = next.as_ref();
+    val.parse().map_err(|_| ConfigError::InvalidSocketAddr {
+        flag,
+        value: val.to_owned(),
+    })
+}
+
+fn parse_positive_usize<I, S>(iter: &mut I, flag: &'static str) -> Result<usize, ConfigError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    let next = iter.next().ok_or(ConfigError::MissingValue(flag))?;
+    let val = next.as_ref();
+    let parsed: usize = val.parse().map_err(|_| ConfigError::InvalidNumber {
+        flag,
+        value: val.to_owned(),
+    })?;
+    if parsed == 0 {
+        return Err(ConfigError::InvalidNumber {
+            flag,
+            value: val.to_owned(),
+        });
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_validates_listeners_and_static_endpoints()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let action = parse_args([
+            "--udp-listen",
+            "0.0.0.0:443",
+            "--udp-alt-listen",
+            "0.0.0.0:3479",
+            "--static-endpoint",
+            "203.0.113.10:443",
+            "--max-sessions",
+            "4096",
+            "--check-config",
+        ])?;
+
+        match action {
+            CliAction::CheckConfig(cfg) => {
+                assert_eq!(cfg.udp_listen.port(), 443);
+                assert_eq!(cfg.udp_alt_listen.port(), 3479);
+                assert_eq!(cfg.static_endpoints.len(), 1);
+                assert_eq!(cfg.max_sessions, 4096);
+            }
+            other => return Err(format!("unexpected action: {other:?}").into()),
+        }
+
+        // Same port for primary and alternate UDP must be rejected.
+        let conflict = parse_args(["--udp-listen", "[::]:443", "--udp-alt-listen", "[::]:443"]);
+        assert!(matches!(
+            conflict,
+            Err(ConfigError::ConflictingUdpPorts { .. })
+        ));
+
+        // Zero capacity ceiling must be rejected.
+        let zero_cap = parse_args(["--max-replay-entries", "0"]);
+        assert!(matches!(zero_cap, Err(ConfigError::InvalidNumber { .. })));
+        Ok(())
+    }
+}
