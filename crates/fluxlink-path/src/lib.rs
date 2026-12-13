@@ -22,14 +22,15 @@ pub mod session;
 pub use authorization::{PeerPair, SessionAuthorization};
 pub use budget::BudgetedUdpSocket;
 pub use error::PathError;
+pub use fluxlink_proto::{PolicyDecision, PolicyGuard};
 #[cfg(feature = "peer-relay")]
 pub use peer_relay::peer_relay;
 #[cfg(feature = "portmap")]
 pub use portmap::PortMapDiscoveryConfig;
 pub use ports::{
-    AuthDecision, ObservabilitySink, PolicyDecision, PolicyGuard, PortMapper, PortMappingLease,
-    PortMappingProtocol, PortMappingRequest, RelayControl, RelayTransport, SessionAuthorizer,
-    open_hosted_relay_control, validate_ssdp_location,
+    AuthDecision, ObservabilitySink, PortMapper, PortMappingLease, PortMappingProtocol,
+    PortMappingRequest, RelayControl, RelayTransport, SessionAuthorizer, open_hosted_relay_control,
+    validate_ssdp_location,
 };
 pub use protocol::{ProtocolVersion, QUIC_ALPN};
 pub use quic::{

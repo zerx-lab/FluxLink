@@ -3,9 +3,9 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use fluxlink_path::{PolicyDecision, PolicyGuard};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::ticket::{ContentBinding, SignedTicket};
+use fluxlink_proto::{PolicyDecision, PolicyGuard};
 use fluxlink_xfer::{
     CommittedRange, DownloadPolicyGuard, DownloadSnapshot, DownloadTask, IndependentVerifier,
     RootTrust, XferError, compute_outboard, encode_validated_range,

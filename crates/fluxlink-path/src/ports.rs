@@ -1,11 +1,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{ContentId, ObservabilityEvent, TransferReceipt};
+use fluxlink_proto::control::{ObservabilityEvent, TransferReceipt};
 use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags};
 
 use crate::authorization::{check_policy, deny};
-use crate::{PathError, ProtocolVersion};
+use crate::{PathError, PolicyGuard, ProtocolVersion};
 
 /// Result of verifying a [`SignedTicket`] and its opaque `app_claims`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,29 +24,6 @@ pub trait SessionAuthorizer: Send + Sync {
     /// Verifies `ticket` against trusted signing keys, `presented_peer` RPK identity,
     /// and host-specific `app_claims`.
     fn authorize(&self, ticket: &SignedTicket, presented_peer: PeerId) -> AuthDecision;
-}
-
-/// Result of a real-time governance check via [`PolicyGuard`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PolicyDecision {
-    /// Operation permitted under current governance policy.
-    Allow,
-    /// Operation denied or active stream must be aborted with `code`.
-    Deny {
-        /// Wire application error code (`ERR_CONTENT_REVOKED` or `ERR_POLICY_DENIED`).
-        code: AppErrorCode,
-        /// Audit reason.
-        reason: String,
-    },
-}
-
-/// Host-injected real-time governance and hot-revocation guard.
-pub trait PolicyGuard: Send + Sync {
-    /// Checks whether a capability ticket satisfies `min_policy_epoch` and revocation rules.
-    fn check_ticket(&self, ticket: &SignedTicket) -> PolicyDecision;
-
-    /// Checks whether transferring `content_id` is currently permitted.
-    fn check_content(&self, content_id: &ContentId) -> PolicyDecision;
 }
 
 /// Host-injected structured observability & transfer receipt sink.

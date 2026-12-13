@@ -1,7 +1,7 @@
-use fluxlink_path::{PolicyDecision, PolicyGuard};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::ContentBinding;
+use fluxlink_proto::{PolicyDecision, PolicyGuard};
 
 use crate::XferError;
 

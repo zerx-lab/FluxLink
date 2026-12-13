@@ -10,7 +10,9 @@ mod codec;
 pub mod control;
 pub mod error;
 pub mod nat;
+pub mod policy;
 pub mod ticket;
 pub mod wire;
 
 pub use error::{AppErrorCode, ProtoError};
+pub use policy::{PolicyDecision, PolicyGuard};
