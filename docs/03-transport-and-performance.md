@@ -1,6 +1,6 @@
 # 03 · 高速传输、拥塞控制与多源调度设计
 
-本层对应 `fluxlink-path` 数据面调优、`fluxlink-xfer`（协议无关的大文件流式校验层）与多协议宿主多源调度层（如 FluxDown 引擎的 HTTP/FTP 统一调度、`rqbit` BT 外部加速源及未来社区客户端）。
+本层对应 `fluxlink-path` 的传输契约、`fluxlink-sock` 的出口预算、`fluxlink-xfer` 的大文件流式校验，以及多协议宿主的下载调度。库内已实现版本与授权检查、宿主控制通道接口、路径生命周期、出站预算及多源提交边界。文中的宿主调度算法、TCP/代理适配、真实网络接管耗时与吞吐数据属于接入或验收目标。
 
 ---
 
@@ -8,7 +8,7 @@
 
 P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者**：
 
-1. **群体侧（主要瓶颈）**：中国大陆家庭宽带上下行严重不对称，主流上行带宽为 30–50 Mbps（单做种者上限仅 4–6 MB/s，且还要扣减用户自留余量）。要跑满 1 Gbps（~125 MB/s）下行，需要同时从 **20–30 个可直连且不跨网拥塞的做种者**拉取。因此：可连数量 × 地域/运营商匹配质量，决定了实际速度的天花板。
+1. **群体侧（主要瓶颈）**：做种者单连接贡献受主机共享上行预算、同时服务的其他任务、互联网链路与协议开销共同限制。按每个对端实际贡献 1、2、4 MB/s 估计，默认 8–16 个活跃对端的理想聚合分别为 8–16、16–32、32–64 MB/s。仅依靠 P2P 达到 125 MB/s 至少分别需要 125、63、32 个同等贡献的对端，实际还取决于可达性和调度效率。30–50 Mbps 的家庭上行若取 30% 上限，整台主机的做种额度约为 1.125–1.875 MB/s，仍需扣减开销并与其他做种任务共享。千兆可作为引擎能力测试，产品收益按源站基准加速比、首个有效对端耗时、源站流量节省、额外资源成本以及热门与长尾分布衡量。
 2. **单链路侧（高速源 / 千兆汇聚瓶颈）**：根据 WWW'24 论文《[QUIC is not Quick Enough over Fast Internet](https://arxiv.org/abs/2310.09423)》，带宽超过 500 Mbps 后 QUIC 开始落后于 TCP+TLS，1 Gbps 时吞吐下降 **45.2%**。根因全部在接收端：
    - 未启用 UDP GRO，内核收包次数（`netif_receive_skb`）远高于 TCP；
    - 用户态高频生成 ACK（实验中下载 1 GB 文件仅生成 ACK 就消耗 2.97s CPU）。
@@ -38,7 +38,7 @@ P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者*
 
 其他必开与关键参数：
 - **双端禁用 QUIC Bit Greasing**：`EndpointConfig::grease_quic_bit(false)`（RFC 9443 同端口解复用硬前提，客户端与中继服务端两端均须设置）。
-- **路径 MTU 发现（DPLPMTUD，RFC 8899）与 Path 0 保护**：直连路径通过 `mtu_discovery_config`（默认开启）探测至 1452–1472B；**中继虚拟路径（Path 0，`0x0C` 17B 外层封装）**锁定内层 UDP 负载上限 `<= 1200B` 且 `MagicSock` 拆分 GSO 逐包加头，防止外层包在 IPv6 1280B、NAT64（+20B）与 PPPoE（1492B）链路上触发黑洞。
+- **路径 MTU 发现（DPLPMTUD，RFC 8899）与 Path 0 限界**。直连动态取传输层报告的有效上限。UDP 中继每个内层 QUIC 包上限 1200 B，GSO 分段分别增加 17 B 的 `0x0C` 封装。1217 B 可放入无额外头部的 IPv6 最小 MTU UDP 负载预算 1232 B，其他隧道、扩展头与更低路径 MTU 须按实际有效上限处理。`PeerConn` 对中继路径的应用 DATAGRAM 上限取当前协商值与 1152 B 的较小值，预留至少 48 B 的 QUIC 包与帧开销。
 - **ACK 频率控制**：配置 `TransportConfig::ack_frequency_config(Some(...))`（`noq` 实装 `draft-ietf-quic-ack-frequency-04`），设定 `ack_eliciting_threshold` 为 10–20 包、配合合理的 `max_ack_delay` 与 `reordering_threshold = packet_threshold - 1`，将 1 Gbps 下行对应的上行 ACK 压缩至 2–4 Mbps。
 - **大流控窗口**：按目标 BDP 动态放大 `receive_window`（如单连接 16–32 MiB）与 `stream_receive_window`（单流 4–8 MiB），避免高延迟跨区链路被流控卡死。
 - **DATAGRAM 缓冲**：按业务场景配置 `datagram_receive_buffer_size` / `datagram_send_buffer_size`（纯文件传输可关闭节省内存；组网/串流场景开启并控制队列上限防延迟积压）。
@@ -47,23 +47,21 @@ P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者*
 ### 2.3 拥塞控制、上行防缓冲膨胀与 0-RTT 安全恢复
 
 - **下载方 / 跨网链路**：`noq::congestion` 内置 `Cubic`、`NewReno` 与实验性 `Bbr3`（可自定义 `pacing_gains`/`cwnd_gains`）。Phase 0 在仿真与真实国内跨网（1%–3% 丢包）场景下实测对照 `Bbr3` 与 `Cubic` 的吞吐、公平性与尾部延迟后再定默认项。
-- **做种方上行（防家宽 4–6 秒深缓冲膨胀 — 自定义 `Controller` 包装层）**：
-  - 实测显示国内家宽上行存在极深缓冲（超发时零丢包、延迟飙至 4.3–6.5 秒），纯基于丢包的 Cubic 会把整家宽带拖卡。
-  - **源码核实纠错**：`noq 1.7.0` 的 `TransportConfig::max_outgoing_bytes_per_second` 在 `Pacer::new` 时拷贝为**私有静态只读字段**，无法在运行期按连接数或 RTT 动态修改。
-  - **可执行方案（利用 `noq` 逐包生效的 `ControllerMetrics.pacing_rate`）**：实现轻量 `YieldingController<C: Controller>` + `ControllerFactory`（包装底层 `Cubic` 或 `Bbr3`）：
-    1. 宿主通过共享 `Arc<AtomicU64>` 向各活跃连接动态下发实时上行速率配额；
-    2. 在 `Controller::on_ack(..., rtt: &RttEstimator)` 内维护滑动窗口基准 `min_rtt`，当排队延迟增量 `latest_rtt - min_rtt` 持续超过阈值（如 50ms）时按 LEDBAT++ / RFC 9840 rLEDBAT 思路线性下调目标速率，延迟回落后缓慢恢复；
-    3. 每次 `Pacer::delay()` 读取 `Controller::metrics()` 时返回 `min(inner_rate, host_budget, ledbat_rate)` 作为 `ControllerMetrics.pacing_rate`（同步钳制 `window()`），`max_outgoing_bytes_per_second` 仅保留作可选静态硬上限。
-- **快速重连、0-RTT 安全边界与 Careful Resume**：
-  - **v1（`Connecting::into_0rtt` 严格安全门控）**：缓存的 TLS 会话票据寿命强制截断至 `<= min(active SignedTicket.expires_at, 300s)` 且严格按 `(peer_pk, app_scope, content_id)` 作用域隔离；服务端必须启用单次 0-RTT 防重放（`BloomTokenLog` / strike register）并在接受早期数据前核查本地撤销名单；**禁止在 `Connection::authenticated().await` 完成前触发重型磁盘寻道、BLAKE3 计算或超过 16 KiB 的区间响应**（防止 0-RTT 重放放大 DoS 与过期/撤销票据绕过）。
-  - **Phase 5 演进（RFC 9959 Careful Resume）**：经源码核实，`noq 1.7.0` **尚未内置** RFC 9959（上游追踪 `n0-computer/noq#815`）；后续可基于同一自定义 `ControllerFactory` 注入初始安全估计或随上游版本升级启用。
-- **单对端多路径（RFC 10069）**：同一 `PeerConn` 同时持有 IPv4/IPv6 或多网卡路径时，可按 `PathStatus::{Available, Backup}` 实现主备热切或异构并发聚合。
+- **主机级上行预算已实现**。宿主创建一个共享 `UplinkBudget`，在最终出口以完整发送批次扣减，同一份额度覆盖所有连接与路径。`BudgetedUdpSocket` 可包装 `noq` 的 UDP 出口，因而将业务包、QUIC ACK、重传和同出口的控制包一并计入。GSO 按每个段计入 IP/UDP 头与配置的额外封装，批准总字节满足 `突发额度 + 速率 × 时间`。配置的突发额度须至少覆盖最大批次。TCP、代理与由宿主直接发送的其他流量需在各自出口接入同一预算并计入各自封装与开销，避免在多个封装层重复计费。该预算按实际发送竞争，空闲连接不占配额。每个对端的公平调度和日配额的持久计量由宿主负责。
+- **拥塞控制调优目标**。`noq 1.7.0` 的 `max_outgoing_bytes_per_second` 是静态的单连接上限。未来可通过 `ControllerMetrics.pacing_rate` 下发逐连接的速率建议、结合 RTT 排队延迟抑制缓冲膨胀。需要测试长期拥塞抬高最小 RTT 基线的影响，以及公平性和接管后的尾部延迟。主机出口预算独立执行硬速率约束。
+- **应用请求等完整认证**。`configure_client_tls` 与 `configure_server_tls` 禁用 QUIC 0-RTT 应用数据。宿主在端到端身份确认后验票，首个业务请求和后续区间需处于有效租约内。RFC 9959 Careful Resume 仍是演进目标。
 
-### 2.4 双模承载边界、运行时 UDP QoS 逃逸与 TCP/代理兜底数据面
+### 2.4 承载边界、备用路径与重连恢复
 
-- **QUIC 主数据面（默认）**：`PeerConn` 同时暴露可靠多路复用流（Stream）与不可靠数据报（DATAGRAM）。大文件传输走独立双向流，未来三层组网 TUN 包与实时音视频走 DATAGRAM，彻底避免 TCP-over-TCP 队头阻塞。
-- **运行时 UDP QoS 限速 / 断流逃逸**：实网中常见“UDP 握手能通但长流被运营商 QoS 锁死 1–2 Mbps 或 30s 断流”。`fluxlink-path` 持续监控 `noq::PathStats` 丢包与有效吞吐：检测到异常持续劣化时，① 优先切换 IPv6 路径，或新建临时本地 UDP socket 并在 `MagicSock` 分配新 `MappedAddr` 经 `open_path_ensure` 触发单连接 **QUIC Connection Migration**（逃离基于五元组的流控且不影响其他连接）；② 若仍无改善，自动探测并无缝降级至阶梯 13 三级 TCP/代理兜底。
-- **TCP / 企业代理兜底数据面**：当任一端 UDP 被封禁、处于强制 HTTP `CONNECT`/SOCKS5 代理企业网或 UDP QoS 逃逸失败时，经三级 TCP/代理兜底建立直连或 HTTPS WebSocket 443 中继（客户端经宿主注入 `RelayTransport` 或可选 `ws-relay` feature）。TCP 直连上跑 **TLS 1.3（同 Raw Public Key 双向认证）+ 极简长度前缀多路复用帧**（不引入 QUIC-over-TCP 双重可靠阻塞）；HTTPS WebSocket 443 中继以二进制帧透明承运内层加密 QUIC 包。处于 TCP 直连兜底时 `PeerConn` 显式标记 `TransportMode::TcpFallback`：可靠流业务无感复用，DATAGRAM 业务由上层感知并按需降级或走帧隧道适配器。同局域网高速链路（10G/2.5G）同样允许择优走最优栈。
+- **控制通道独立启动**。`NetworkPolicy::allow_native_udp` 禁止原生 UDP 时，候选收集与直连、UDP 中继路由均拒绝。`open_hosted_relay_control` 经票据、策略及宿主可用性检查后调用注入的 `RelayTransport`。宿主按组织出口政策建立非 UDP 控制通道，在同一认证会话内校验中继身份、启动实例、协议版本与 `SessionAttach`。HTTPS 放行、代理鉴权、WebSocket 升级、空闲超时及数据通道可用性需要分别验证。实际代理拨号与线路协议由适配器提供。
+- **同一 QUIC 连接内可保留流身份**。宿主消费 `noq` 已验证路径和失败事件，驱动 `PeerConn` 的状态。`Ephemeral` 在直连接管时释放中继。`Persistent` 可保留经确认的备用中继，默认每 15 秒要求一次具体数据路径的维护确认，响应超时为 5 秒。控制连接存活不能代替数据路径确认。只有近期通过认证、仍有有效中继资源且宿主成功更新 QUIC 路径的备用中继可以接管。测量主路径故障发现耗时、备用维护开销、接管 P50/P95/P99、可靠流停顿时间与 DATAGRAM 丢失比例。
+- **跨协议须重新建连**。从 QUIC 切到 TCP 或反向切换时，`ReconnectRequired` 立即退役旧代次。宿主取消旧流，验证新连接版本、身份与业务授权，再在 `Reconnected` 后恢复。传输流 ID、字节偏移、ACK 和半关闭状态都只属于旧连接。文件下载从已验证且已提交的区间继续，对未完成区间重新申请。其他业务需定义自己的幂等请求或恢复凭证，无法安全重试的请求交付明确失败。TCP 可靠流共享连接级队头阻塞。
+- **DATAGRAM 容量随路径与 MTU 变化**。宿主用传输层最新容量更新 `PeerConn`，接收 `DatagramLimitChanged` 或路径切换事件后重新读取 `max_datagram_size`。发送入口拒绝超出有效上限的包。TCP 返回不支持。RFC 9221 不保证顺序、可靠交付或分片，TUN 与实时业务在上层决定降低 MTU、协议级分片或丢弃。
+
+### 2.5 版本与授权租约
+
+- `fluxlink/2` 是 v2 的 QUIC TLS ALPN。宿主检查 `ProtocolVersion::from_quic`。TCP 与代理控制适配器在认证的握手中协商数值版本并拒绝不匹配连接，`ProtocolVersion` 校验双方共同支持的安全版本。本版本仅实现 v2，v1 或未知版本无法作为回退。同一票据使用 v2 规范编码验签，未知票据能力位拒绝，DATAGRAM 等可选能力按实际传输协商结果启用。混合部署时应先启用 v2 票据签发和对应实例，再将 v2 客户端路由到支持 v2 的节点。
+- 端到端传输身份、业务访问和中继资源各有独立生命周期。有效业务票据期限至多 300 秒，`expires_at` 时刻即停止业务操作，宿主在流打开和传输分块前调用 `check_business`，并按截止时间取消阻塞中的业务流。允许 `ALLOW_REFRESH` 的有效租约可在到期前换为同应用、同端点、同内容、同映射和同业务声明的新票据。`Ephemeral` 直连也可经宿主控制面获取并在线更新。过期连接上继续业务需要重新建立并授权。中继的会话与配额单独续期。
 
 ## 3. 校验传输协议与多源调度
 
@@ -75,11 +73,12 @@ P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者*
 
 每个区间请求对应一条独立 QUIC 双向流（避免单流队头阻塞），采用流水线预取（每连接保持 2–4 个在途区间请求），**全过程与来源下载协议（HTTP / FTP / BT / ED2K）完全解耦**：
 
-- **请求帧**：`content_id (40B: blake3_root_hash [32B] + total_bytes [u64])`、`start_group (u64)`、`group_count (u32)`、`omit_proof (bool，仅当下载方已持有并验真该区间 outboard 时允许置 true，否则强制携带最小 Merkle 证明)`。
+- **请求帧**：`content_id (40B: blake3_root_hash [32B] + total_bytes [u64])`、`start_group (u64)`、`group_count (u32)`、保留的 `omit_proof`。当前实现要求 `omit_proof=false` 并携带证明。
 - **响应帧**：按 `bao-tree` 16 KiB 分组粒度交替输出最小 Merkle 证明节点与原始数据块。
 - **治理与异常应用错误码（`RESET_STREAM` 语义严格分离）**：
   - `ERR_LOCAL_DATA_CHANGED`：发送端 `encode_ranges_validated` 检出本地文件被改/静默坏道，优雅中止流并下架自身做种；下载方仅重调度该区间，**不误拉黑做种者**；
-  - `ERR_CONTENT_REVOKED`：任一端 `PolicyGuard` 收到社区热撤销（该 `content_id` 被下架或冻结），立即切断流并摘除本地做种；下载方中止该 `content_id` 的全部 P2P 拉取并回退原协议源站；
+  - `ERR_CONTENT_REVOKED`：任一端 `PolicyGuard` 确认的内容热撤销立即切断流并摘除受影响的做种与下载。中止对应下载快照，回源使用独立的原协议任务与临时文件。
+  - `ERR_MAPPING_REVOKED`（`0x464C0004`）仅终止指定映射的下载快照。宿主核实签名策略后，对空闲任务也调用 `revoke_mapping`，持久化旧快照失效状态。解禁后重新建任务并递增 epoch，旧租约不得继续提交。同内容的其他合法映射仍可用。
   - `ERR_POLICY_DENIED`：票据 `policy_epoch` 过期、节点/宿主被限制或越权访问，立即拒绝并向 `ObservabilitySink` 发射结构化治理事件。
 - **自适应区间粒度**：按该对端实测 EWMA 速率动态调整单次请求大小（目标 1–2 秒内完成一个区间：慢速对端 256 KiB–512 KiB，高速对端 2–4 MiB），既降低往返占比，又避免慢节点长尾拖累。
 
@@ -95,11 +94,14 @@ P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者*
 1. **按速分配**：按各源 EWMA 吞吐与失败衰减评分（沿用 `node_pool.rs:151` 的确定性评分思想）分配待下载区间；并发活跃对端默认上限 8–16（随本机下行目标自适应，防止单机连接数爆炸触发运营商风控）。
 2. **动态尾部窃取（Work Stealing）**：当某高速源（源站或快对端）空闲时，从当前预计完成时间最晚的慢源尾部切分未下载区间接管。
 3. **末段对冲请求（Endgame / Hedged Requests）**：剩余未完成字节低于 1%–2% 或剩余估计耗时 <3 秒时，对尾部剩余区间向 2 个最快源发起冗余请求，先通过校验者落盘并立即取消另一条流（`STOP_SENDING`）。
-4. **慢源与异常源淘汰及审计回执**：连续超时、吞吐长期低于中位数阈值、或出现首个校验失败的对端立即断流；校验失败的对端拉黑其公钥与 IP 组，并通过 `ObservabilitySink` 产出带 `audit_trace_id` 与坏块归因 `peer_pk` 的结构化 `TransferReceipt` 上报社区治理面。
+4. **异常源隔离与审计回执**。连续超时或长期低速可降权。区间校验失败时丢弃该响应、隔离本地任务中的对应对端并重新调度。`TransferReceipt` 可记录上传输轨迹和本机观察到的对端身份。单方坏块声明仅用于本地隔离，社区收到的回执按客户端声明留档，永久封禁须有独立证据。
 
-### 3.4 零冗余重算与防静默损坏磁盘流水线
+### 3.4 多源快照、整树终验与防静默损坏磁盘流水线
 
-- **下载方**：网络接收 → 16 KiB 对齐缓冲 → `bao-tree` BLAKE3 子树校验通过 → 异步 `pwrite` 写入已预分配目标文件的对应偏移（如 FluxDown 复用 `disk_space.rs` / `sparse.rs`）。**未通过校验的数据绝不写入任务文件**，也不推进已完成区间进度。
+- **固定内容快照**。每个下载任务绑定 `DownloadSnapshot` 的 `content_id`、源站表示版本和 `content_epoch`。HTTP 使用稳定字节表示与强版本验证器，例如固定内容编码并校验强 ETag 与条件区间响应。弱 ETag、时间戳及 FTP `SIZE + MDTM` 不能为不变字节表示背书。宿主发现版本漂移时失效旧快照且停止其调度，丢弃迟到响应，再为新快照开启独立临时文件。撤销也使相关快照停止提交。
+- **验真与提交分开**。对端响应附带 Merkle 证明，原协议区间用快照对应的 outboard 校验。只有仍持有本 epoch 区间提交权的响应可以修改任务临时文件。取消或对冲淘汰后丢弃迟到结果。已提交进度在对应写入持久化后才可保存，重启时重新验证磁盘区间，再恢复进度。
+- 每个任务最多保留 256 个活跃区间租约。取消、消费或丢弃租约均会归还槽位，重复取消和迟到响应不会二次释放。异步请求取消时应同时释放所持租约。
+- **逐区间与整树同时验证**。覆盖全部区间后重新读取临时文件，检查字节长度和整个 BLAKE3 树根，与快照内容主键及所需的独立可信摘要核对。仅终验成功后原子发布目标文件，任何验证失败都禁止发布并废弃对应快照。
 - **做种方（防本地文件静默损坏误封 + 减少随机寻道）**：
   - 文件下载完成并启用共享时，后台一次性生成轻量 `PreOrderOutboard`（16 KiB 分组约占原文件体积 **0.39%**，1 GB 文件仅 ~4 MB，可存 SQLite 或旁路 `.fxb` 缓存）；对活跃做种任务在内存中缓存 outboard 顶层节点（有界 LRU），避免机械盘 NAS 并发读原文件与 outboard 产生双倍随机寻道。
   - **发送端默认使用 `bao_tree::io::fsm::encode_ranges_validated`**（家宽 30–50 Mbps 上行下 BLAKE3 边读边验 CPU 占比 <1%；高速 1G/10G LAN 可信内网可按策略配置，但公网 P2SP 强制开启）：若本地文件被用户编辑或出现磁盘静默坏道，发送端在发出前即捕获 `EncodeError`，立即通过专用 QUIC `RESET_STREAM` 应用错误码 **`ERR_LOCAL_DATA_CHANGED`** 优雅中止该流并通知宿主下架该文件做种索引——下载方收到 `ERR_LOCAL_DATA_CHANGED` 后仅重新调度该区间，**不会误拉黑无辜做种者的 `peer_pk`**。
@@ -124,7 +126,7 @@ $$\text{Score}(\text{peer}) = w_{\text{nat}} \cdot S_{\text{nat}}(\text{NAT}_A, 
 | 控制项 | 建议默认值 | 目的 |
 |---|---|---|
 | 做种总开关 | **默认关闭** | 显式同意，不静默消耗用户上行 |
-| 上行速率上限 | 如 2–4 MB/s（或实测上行的 30%） | 避免长时间跑满上行触发运营商 PCDN 模型 |
+| 上行速率上限 | 全主机共享，取用户上限与实测上行的安全占比（例如 30%）中较低者 | 给交互与其他应用保留带宽 |
 | 每日上传流量上限 | 如 20–50 GB/日 | 限制上下行流量比异常 |
 | 分享率上限 | 单任务如 1.0–2.0 | 避免冷门/热门单文件无限刷流 |
 | 最大并发拉取对端数 | 4–6 | 避免高连接数特征 |

@@ -41,7 +41,7 @@
   - 扩展多协议调度接入：
     - **单文件字节流协议（HTTP / FTP）**：将 `NodePool` / `segment_coordinator` 中面向源站的拉取逐步抽象为通用源拉取接口（HTTP `Range` 与后续 FTP `REST` 共用），`NodeLease` 新增对等端源分支（与 `ClientRoute` 平行，不强行伪装成 `reqwest::Client`），通过 `PeerProvider` 租用由 daemon 维护的 `PeerConn`；
     - **BT 协议（`zerx-lab/rqbit`，后续协议扩展阶段）**：不替换原生 BT 线协议，而在 `rqbit` 中预留**外部加速源（External Piece Source / 虚拟 WebSeed）插槽**，按公共非私有种子（`private == false`）的 `BtFile → content_id` 经 `PeerProvider` 拉取字节喂入 `rqbit`，由种子自带 SHA-1/SHA-256 哈希做终验；**`private == true`（PT 私有种子）在协议适配层硬禁止接入**；
-    - `segment_coordinator` worker 依源类型分支：原协议源走 `OriginFetcher`/`lease.client()`，Peer 走 `fluxlink-xfer` 流式校验拉取，校验通过后再落盘并计入 `src_p2p_bytes`（收到 `ERR_LOCAL_DATA_CHANGED` 仅重调度区间不误拉黑；收到 `ERR_CONTENT_REVOKED` 立即中止该 `content_id` 的全部 P2P 拉取并安全退回原协议源站）；
+    - `segment_coordinator` 为各来源共享同一内容快照，按 [04 §1–2](04-security-integrity-and-privacy.md) 处理版本和原子发布。持久化 `epoch`、映射与内容、表示版本、已同步区间及归属。对冲请求仅计入胜出并提交的字节。远端错误先暂停该来源，核实本地策略后按撤销范围处理。版本变化或终验失败必须废弃旧快照。
   - 新增 DB 列：`tasks.src_p2p_bytes BIGINT NOT NULL DEFAULT 0`（同步 `SQLITE_SCHEMA`、`POSTGRES_SCHEMA` 与 `add_column_if_missing`）；新增本地做种索引表 `p2p_seed_items(task_id, content_id, resource_key_json, total_bytes, outboard_path, enabled, uploaded_bytes, ...)`；
   - 新增 `SourceBytes.p2p` 与 `TaskSourceBytesDto.p2p_bytes`（同步 `mirror-wire-protocol` 与 `mirror-downloads`）。
   - **高风险路径提示**：`segment_coordinator.rs`、`downloader.rs`、`download_manager.rs`、`db.rs`、`native/daemon/**`、`native/protocol/**` 均为 FluxDown 高风险路径，必须由主会话亲自实现，不委派普通子代理。
@@ -54,6 +54,8 @@
   - 负责：向社区控制面查询多协议 `ResourceKey` 索引/候选与申请审计能力票据、上报纯回源完成后的内容元数据与 `ResourceKey` 映射、拉取并经 `signed_envelope.rs` + `tlog_*` 验签透明日志 Checkpoint 与 `PolicyEnvelope`（实时撤销/策略名单）并下推 daemon、定期拉取 daemon `ObservabilitySink` 产出的 `TransferReceipt` 与校验归因事件经统一出口上报治理面；
   - **统一出口**：agent 全部公网 HTTPS 请求走 `native/agent/src/egress.rs`；P2SP daemon 默认构建不含任何公网 HTTP/WebSocket 客户端。
   - **未来复用（Phase 6）**：`native/agent/src/link.rs` 的 L2 跨网设备直连复用同一套 `fluxlink-path`，切为 `SessionPolicy::Persistent`（Path 0 转 `PathStatus::Backup` 热备 + 在线续期票据）并按需开启 `pq-hybrid` 混合后量子密钥交换；企业代理环境下由 agent 经 `egress.rs` 注入 `RelayTransport` 提供合规的 HTTPS WebSocket 443 隧道。
+
+**接入门禁**由 agent 在首次目录请求前检查授权、公开性和全部重定向，在路由、解析或凭据变化时重新评估。禁止以摘要查询绕开隐私条件。daemon 按 v2 校验票据与 `binding`，直连后仍由 agent 续业务授权。策略全量与增量按 [07 §3.2](07-community-governance-and-protocol-extensibility.md) 同步。`audit.drain` 只交付待签声明，agent 用对应端点密钥生成 `SignedReceipt`，回执队列去重、限制容量并在用户关闭时清空。D7 未批准前禁止实际社区数据流。
 
 ### 2.2 平台与编译期门控
 
@@ -87,8 +89,9 @@
 | **目录查询与透明日志** | `POST /catalog/lookup`、`GET /tlog/{checkpoint,tile/...}` | 登录用户 / `app_id` | 按 `ResourceKey`（或跨协议 `StrongDigest`）查询处于 `Active` 状态的 `content_id`、元数据、收录证明与见证人联署 Checkpoint（采用 `tlog_tiles` / `tlog_checkpoint` / `tlog_cosignature`） |
 | **做种者公告** | `POST /peers/announce`、`DELETE /peers/announce` | `UserAuth` + `dev` + `app_id` | 内容集合变化时推送 + 低频续期；提交 NAT 画像、归属会合节点与持有 `content_id` 列表；更新 `peer_registry` 并标注 GeoIP 运营商/省份桶 |
 | **候选匹配与审计签票** | `POST /peers/match` | `UserAuth` + `dev` + `app_id` | 实时核查内容状态、映射状态、节点信誉与宿主配额；按 NAT × 运营商/省份挑出 Top-K 候选，签发带 `app_id`、`policy_epoch`、`audit_trace_id`、`content_id` 与单一 `relay_target` 的 `SignedTicket`，同步落库 `ticket_audit` |
-| **全链路审计与传输回执** | `POST /audit/receipts` | `UserAuth` + `dev` + `app_id` | 接收宿主 `ObservabilitySink` 合批上报的 `TransferReceipt`（穿透路径、交付字节、吞吐、坏块归因 `peer_pk`、`ERR_LOCAL_DATA_CHANGED`/`ERR_CONTENT_REVOKED`），与 `fluxlink-rv` 中继审计流按 `audit_trace_id` 关联写入 `transfer_audit` |
-| **策略与实时撤销下发** | `GET /policy/envelope` | 匿名 / `AppId`（ETag 304） | 下发带 `sequence` 防回滚的 Ed25519 签名 `PolicyEnvelope`（按 `content_id`、`ResourceKey` 规则、`peer_pk`、`app_id`、`key_id` 与全局熔断），同时推送全部 `fluxlink-rv` 与活跃宿主 `PolicyGuard` |
+| **回执** | `POST /audit/receipts` | `UserAuth` + `dev` + `app_id` | 核对 `SignedReceipt` 与签票记录。按 `audit_trace_id` 关联中继计量，单方声明与争议分开存储 |
+| **策略** | `GET /policy/envelope` | 签名快照或连续增量 | 缺口请求全量。新鲜度不因 304 延长，支持在线推送与确认 |
+| **中继激活** | `POST /relays/activate` | 认证中继 | 分配唯一代次、策略水位与可信密钥表，账本丢失必须重新激活 |
 | **治理与可查管理台（内部）** | `/admin/fluxlink/{contents,mappings,peers,apps,audits,governance}` | 管理员 RBAC | 面向社区运营/合规团队提供五大台账检索、内容审核、举报处理、版权下架、节点/宿主封禁与全链路会话追踪 |
 
 > **水平扩展与独立拆分提醒**：FluxCloud 当前为单进程架构（`FluxCloud/README.md:1117`）。早期在线做种表可落内存 + Postgres 定时快照，所有 `fluxlink_*` 治理台账表使用独立前缀/Schema；社区规模扩大或开放外部第三方宿主时，可将控制与治理面整包拆出为独立服务，零协议变更。
@@ -100,4 +103,4 @@
   - 大陆节点 B（不同地域/不同公网 IP，如华东/华南，双栈）——**至少 2 个不同公网 IP 是主动 NAT 映射分类的硬前提**；
   - 海外节点 C（如新加坡/日本/美西，双栈）。
 - **DNS 配置**：`rv-cn-1.fluxdown.com`、`rv-cn-2.fluxdown.com`、`rv-ap-1.fluxdown.com` 等均配 **仅 DNS（DNS-only）A + AAAA 记录**，绕过 ESA/Cloudflare。
-- **协议、成本与中继可观测**：采用“QUIC 控制面 + 17B 认证 `0x0C` 轻帧 UDP 数据面 + 标准 HTTPS WebSocket 443 兜底”与 `ticket_id` 内存防重放账本（由共享库 `fluxlink-relay` 实现）；同时实时加载社区 `PolicyEnvelope` 执行秒级熔断，并将带 `audit_trace_id` 的中继审计日志导出至社区治理面 `transfer_audit`；P2SP 场景票据中继配额严格锁定为 64 KiB（仅够完成 TLS 握手与候选交换，单次建连中继消耗 <15 KiB），千并发建连带宽成本可忽略。
+- **部署与计量**使用一次激活对应一个账本的中继实例。转发授权覆盖不透明负载，64 KiB 是待测预算，不能证明载荷用途。分别测量内层计费、真实出口、并发与重试开销。代理场景必须支持宿主许可的独立控制通道，受限时明确报告不可用。当前 RV 命令只提供配置和套接字诊断，生产部署须满足 [06](06-roadmap-and-decisions.md) 的接入门禁。

@@ -5,9 +5,9 @@
 本项目以**独立仓库、零业务依赖的 crate 集合**形态存在，核心传输层同时面向可靠多路复用流（Stream）与不可靠低延迟数据报（RFC 9221 DATAGRAM），旨在支撑**面向多宿主、多下载协议的开放 P2P 加速社区**，并原生保留向上扩展跨网设备直连、私有制品分发与虚拟组网（Mesh VPN）的架构空间：
 
 1. **多协议 P2P 加速社区（跨 HTTP / FTP / BT / ED2K 等）**：底层传输与流式校验仅识别内容主键 `content_id = (blake3_root_hash, total_bytes)`，天然协议无关且支持**跨协议互助**（例如 BT/FTP 下载完成的文件可直接加速 HTTP 下载，反之亦然）。各宿主客户端（FluxDown 为首个旗舰宿主，未来开放社区节点 `fluxlink-node` 与第三方客户端接入）经统一多协议 `ResourceKey` 目录接入社区网络。
-2. **内容可控、可观与全链路可管可查**：核心库原生内置审计增强票据（`app_id` / `policy_epoch` / `audit_trace_id`）、强制策略与热撤销守卫（`PolicyGuard` / `RevocationStore`）及全生命周期结构化可观测事件流（`ObservabilitySink`），支撑社区治理面对内容资产、资源映射、节点归属、票据会话、传输回执与合规下架实施全量可管、可控、可查与秒级熔断。
+2. **授权与分级审计**。v2 票据绑定内容、映射、双方身份与中继代次。控制面记录授权，中继计量转发，直连使用端点签名回执。缺失和争议单独记录，独立内容验证是发布前提。
 3. **跨网设备直连（如 FluxDown `native/link` L2）**：补齐局域网直连（mDNS + HTTP/TCP，明确不做穿透）的跨网发现、打洞与长连接热切中继兜底能力（坐标：`FluxDown/.omp/knowledge/ops.md:154`）。
-4. **会合与限额中继服务（`fluxlink-rv`）**：部署于多地域的独立无状态二进制，与客户端及自托管 Peer Relay 共享同一份线协议与实时撤销/审计原语，不依赖业务数据库。
+4. **会合与限额中继服务（`fluxlink-rv`）**。目标部署不依赖业务数据库。每个激活实例独占易失的会话与配额账本，重启后必须重新激活并签票。
 5. **预留扩展（非 v1 核心）**：私有大模型/制品分发、跨公网目录同步、基于 QUIC DATAGRAM 的三层虚拟组网（`fluxlink-tun` / `fluxlink-mesh`）及远程桌面/联机隧道。
 ---
 
@@ -17,9 +17,9 @@
 - **站在标准化 QUIC 能力上（`noq >= 1.7.0`），自研只做标准未覆盖的三块**：
   1. 面向中国大陆与全球复杂网络的穿透增强：主动 NAT 画像（含 Hairpin 随机 nonce 自测、多离散端口块聚类与端口漂移率）、Trickle ICE / Happy Eyeballs 错峰并行竞速、拓扑感知免 root 串行多 TTL 预热、`PreserveSym` 零搜索直打、单向偏置端口预测、CGNAT 端口块内生日攻击与 ADM/APDM 分层交叉打洞、IGD:2 IPv6 防火墙开孔、RFC 7050 NAT64 感知、运行时 UDP QoS 逃逸与可选 `ws-relay` 企业代理穿透；
   2. 双模、可热切的通用传输连接：通过 `MagicSock` 虚拟 `MappedAddr` 映射表统一管理多 OS socket 与 `noq` 路径，暴露 Stream + RFC 9221 DATAGRAM、一等 `Peer Relay`（与 `fluxlink-rv` 共用 `fluxlink-relay` 库）以及短会话（`Ephemeral`）与长会话（`Persistent` `Backup` 热切 + 在线续期）两类策略；
-  3. **多协议社区目录、内容信任链与治理可观测原语**：社区控制面负责多协议 `ResourceKey ↔ content_id` 目录、内容审核与可管可查台账、群体配对与审计签票；`fluxlink-*` 核心库内建 `PolicyGuard`、`RevocationStore` 与 `ObservabilitySink` 标准原语，既保证全链路可控可查，又保持核心库与具体业务后端严格解耦。
-- **群体连通优先于单对极限**：P2P 加速不要求任意两台设备必定互通，只要求每次下载能连上足够多的做种者。$n$ 个候选各自以概率 $p$ 连通时，至少连上一个的概率为 $1 - (1-p)^n$（$p=0.5, n=5$ 即达 96.9%）。因此 tracker 侧按 NAT 与运营商挑对，结构性优于 VPN 类产品的单对硬打。
-- **传输吞吐的真实上限在做种者聚合**：国内家宽上行常见 30–50 Mbps（单做种者 4–6 MB/s），跑满千兆下行需要 20–30 个并发可连做种者；单链路则通过收发批量卸载（GSO/GRO）、降低 ACK 频率、BBR 拥塞控制与多路径消除 QUIC 在高速链路下的接收端瓶颈。
+  3. **多协议社区目录和治理**。社区控制面维护 `ResourceKey ↔ content_id` 目录、审核记录、匹配与签票。核心库通过 `PolicyGuard`、`RevocationStore` 与 `ObservabilitySink` 执行宿主策略并记录可观测事实。
+- **群体连通率按实测统计**。仅当候选独立同分布时，至少连上一人的概率才是 $1-(1-p)^n$。共享出口、控制面和实现会带来共同故障。按网络类型和任务统计实际分母、可用来源数与首个有效数据时间。
+- **吞吐按有效贡献估算**。16 个 Peer 各贡献 2 MB/s 时，理想总量为 32 MB/s。达到 125 MB/s 至少需 63 个这样的来源，还未扣除协议开销。千兆是传输实验目标。产品指标看相对纯回源的加速比、节省字节和资源成本。
 
 ---
 
@@ -45,7 +45,7 @@ flowchart TB
 
   subgraph INFRA["社区控制与治理面 / 会合基础设施"]
     CTRL["FluxLink 社区控制与治理面（早期可与 FluxCloud 共部署，按独立边界设计）:<br/>多协议内容资产目录 / 审核与合规处置 / 节点与宿主台账 / Tracker 签票 / 全链路审计可观测"]
-    RV["fluxlink-rv（无状态二进制，复用 fluxlink-relay）: QUIC 控制面 + 17B 认证 UDP + HTTPS/WS 443 + 实时撤销与审计"]
+    RV["fluxlink-rv 部署目标<br/>实例独占账本、控制通道与计量转发"]
   end
 
   ADP --> XFER
@@ -62,14 +62,16 @@ flowchart TB
 
 ## Workspace 与职责边界
 
+下表描述目标架构。当前可用范围见文末状态说明。
+
 | Crate | 定位 | 核心内容 | 依赖约束 |
 |---|---|---|---|
 | `fluxlink-proto` | 线协议、审计票据与治理 Schema | RFC 9443 私有帧（`0x04..=0x0F`）、NAT 画像、候选集合、审计增强型通用票据（`app_id` / `policy_epoch` / `audit_trace_id` / 不透明 `app_claims` / `RelayTarget`）、`ResourceKey` / `PolicyEnvelope` / `ObservabilityEvent` / `TransferReceipt` 纯类型 | 纯类型，零 I/O，零 `unsafe` |
 | `fluxlink-sock` | 底层套接字抽象 | `MagicSock`（实现 `noq::AsyncUdpSocket`、虚拟 `MappedAddr` 映射表规避 `noq#738` 并支持多 OS socket、IPv4/IPv6 双主 socket、生日攻击池、RAII 串行多 TTL 预热、RFC 9443 零歧义分流）、受控 TCP 兜底句柄、宿主 `NetworkPolicy` 跨平台绑卡/过滤 | 零 `unsafe`（`socket2` `"all"` / `noq-udp` / `netdev` 安全接口）；**默认零公网 HTTP/WS 客户端** |
 | `fluxlink-relay` | 共享中继引擎库 | 17B 认证 `0x0C` 轻帧转发状态机（防伪造配额 DoS + NAT 重绑定热更新）、`ticket_id` 有界 TTL 防重放账本、速率限制器、`SessionAttach` 编排、`RevocationStore` 热撤销阻断与结构化中继 `AuditSink` | 无业务 DB 依赖，零 `unsafe`；被 `fluxlink-rv` 与 `fluxlink-path`（`peer-relay` feature）共用 |
 | `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；`ws-relay` 与 `peer-relay` 均为可选 feature |
-| `fluxlink-xfer` | 校验传输层（可选） | `bao-tree` 0.17+ BLAKE3 16 KiB 分组流式校验（发送端默认 `encode_ranges_validated` + `ERR_LOCAL_DATA_CHANGED` 优雅中止）、治理级实时撤流（`ERR_CONTENT_REVOKED` / `ERR_POLICY_DENIED`）、热 outboard 顶层内存缓存、区间请求多路复用 | 协议无关，可被任意多协议下载器/社区节点/模型分发宿主复用；组网/隧道场景无需引入 |
-| `fluxlink-rv` | 会合与限额中继服务 | 独立无状态二进制（复用 `fluxlink-relay`）：双端 `grease_quic_bit(false)` QUIC 控制面（Retry 抗放大 + 多 IP QAD + 离线验票 + `SessionAttach`）、17B 认证 `0x0C` UDP 转发、标准 HTTPS WebSocket 443 兜底、热加载 `PolicyEnvelope` 秒级熔断与结构化 JSON/OTel 中继审计输出；预留可选浏览器 WebTransport/WS 边缘桥接位 | 不连接业务数据库，部署于大陆 ≥2 节点（不同公网 IP）+ 海外节点 |
+| `fluxlink-xfer` | 校验传输层（可选） | `bao-tree` 0.17+ BLAKE3 16 KiB 分组校验、区间租约自动回收、内容及映射分别撤销（`ERR_CONTENT_REVOKED` / `ERR_MAPPING_REVOKED`）、授权拒绝（`ERR_POLICY_DENIED`）、本地数据变化时中止（`ERR_LOCAL_DATA_CHANGED`） | 协议无关，可被多协议下载器、社区节点和模型分发宿主复用 |
+| `fluxlink-rv` | 会合与限额中继服务 | 共享中继核心，可信激活、签名策略同步、独立控制通道与结构化审计 | 不连接业务数据库，按实例隔离账本 |
 | `fluxlink-lab` | 仿真与基准 | Linux network namespace 全 NAT 矩阵仿真（含 Hairpin/NAT64/多端口块/UDP QoS/企业代理/1280B MTU）、弱网与缓冲膨胀仿真、与 EasyTier/iroh 对照基准测试 | 仅开发与 CI 使用 |
 | *(未来扩展)* `fluxlink-tun` / `fluxlink-mesh` | 组网扩展层（非 v1） | 跨平台 TUN 设备、IP 包走 `PeerConn` DATAGRAM 封装、Peer Relay 编排、路由与 IPAM | 独立可选 crate，不反向侵入核心传输层；浏览器互通亦不侵入核心层，仅在边缘节点桥接 |
 
@@ -98,4 +100,6 @@ flowchart TB
 
 ## 状态说明
 
-本仓库当前落地经源码与标准核验后的完整调研结论、解耦架构规范、协议设计与实施方案（**Apache-2.0** 许可与 `noq 1.7+` / `bao-tree` 核心引擎已定型），**尚未初始化代码骨架**。待 [`docs/06-roadmap-and-decisions.md`](docs/06-roadmap-and-decisions.md) 中剩余产品/法务/基础设施待拍板项确认后，从 Phase 0（NAT 仿真矩阵 + `noq 1.7+` 性能/BBR3 基准 + EasyTier/iroh 实机对照）启动实现。
+工作区包含七个 crate。已实现协议类型、签名与策略状态机、中继会话与配额、传输配置、内容校验和本地契约测试。`fluxlink-rv` 当前提供配置和 UDP 绑定诊断。生产控制面、真实网络接管、外部宿主接入和运营商性能均需按[路线图](docs/06-roadmap-and-decisions.md)验收。FluxDown 社区数据流例外 D7 仍待确认。
+
+v2 不兼容原有票据和撤销信封。部署时隔离旧版本，重新签发带实例代次和授权绑定的票据，先加载有效签名快照，再开放会话。详细规则见[安全契约](docs/04-security-integrity-and-privacy.md)与[治理契约](docs/07-community-governance-and-protocol-extensibility.md)。

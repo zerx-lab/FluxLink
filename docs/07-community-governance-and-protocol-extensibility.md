@@ -69,59 +69,48 @@ ResourceKey (版本化可扩展枚举):
   Custom       { namespace: String, key: String, total_bytes: u64 }
 ```
 
-### 2.2 分协议接入规范、信任锚与红线
+### 2.2 分协议准入
 
-| 协议 | 调度接入模式 | `ResourceKey → content_id` 信任锚 | 协议专属安全与隐私硬红线 |
-|---|---|---|---|
-| **HTTP(S)** | 单文件字节流统一调度（`OriginFetcher` + `PeerProvider`） | 锚 1（`Repr-Digest`/平台摘要/`checksum`）+ 锚 2（纯回源共识 + C2SP 透明日志）+ 锚 3（HTTP `Range` 随机抽查） | 禁带 `Cookie` / `Authorization` / 临时签名参数 / 私网地址 / 走代理或跳过 TLS 校验任务 |
-| **FTP / FTPS** | 与 HTTP 共享单文件字节流调度（源站实现 FTP `REST` 区间拉取） | 优先锚 1（若服务器支持校验命令或用户提供摘要）；否则锚 2（`FtpUrl + SIZE + MDTM` 纯回源共识 + 透明日志）+ 锚 3（**低并发克制版** FTP `REST` 首尾/随机抽查，规避 FTP 站点并发连接限制） | **非匿名带账密 FTP（非 `anonymous`）与内网 FTP 一律硬禁止**上报与参与 P2P |
-| **BT / Magnet** | **外部加速源注入模式**（在 `rqbit` 等 BT 内核中挂载虚拟外部 Piece 源，保留原 BT 协议连公网 Swarm，**不替换 BT 线协议**） | **原生零信任强锚（等价锚 1）**：种子自带权威 SHA-1（v1）或 SHA-256（v2）Piece 哈希。控制面仅做 `BtFile → content_id` 查找加速；拉回字节先过 `bao-tree` 定位坏块归因 `peer_pk`，落盘前再过种子原哈希终验，**防投毒不依赖 URL 共识** | ① **私有种子（`private=1`，PT 站）绝对硬禁止**上报、查询与加速（防止触发 PT 作弊封号）；② v1 多文件种子**跨文件边界的首尾 Piece** 默认由原生 BT 拉取（或由相邻文件 `content_id` 拼接凑齐整 Piece 后验真），禁止脏写破坏 Piece 校验 |
-| **ED2K / 强摘要源** | 外部区间源或单文件调度 | `StrongDigest`（SHA-256/512/BLAKE3）直接等价锚 1；ED2K MD4 属弱哈希，须叠加共识门槛或回源抽查，不得单独作为可执行文件唯一信任锚 | 仅限公开内容；高危可执行后缀须满足高共识或强摘要门槛 |
-| **社区认证发布源** | 任意协议或纯 `content_id` 直发 | **社区认证发布者签名锚（Publisher Signature）**：经社区实名/组织认证的开源项目、镜像站或制品发布方直接签名发布 `(content_id, metadata, resource_keys)`，免冷启动共识即可入池 | 发布者密钥受透明日志与撤销名单约束，违规可整链吊销 |
+以 [04 §2、§5](04-security-integrity-and-privacy.md) 的信任等级和隐私门禁为准。资格检查先于目录查询、签票、下载和公告。跨协议共享字节时，原任务的限制始终有效。
+
+|来源|宿主必须验证的条件|
+|---|---|
+|HTTP、FTP|完整重定向链和连接地址均公开、无凭据或临时秘密，版本与内容表示稳定。只有独立强锚允许自动加速|
+|BT|读取并验证元数据后才能判定为公共种子。未知或 `private=1` 一律拒绝。按文件注入外部源，跨文件 Piece 由原协议处理或收齐相邻数据再验。v1 片哈希只适用原协议|
+|ED2K、Custom|独立认证的强摘要与长度。MD4 仅供检索|
+|认证发布者|核实签名权限、绑定的资源、版本与内容，并检查撤销。禁止仅凭目录给出的摘要认定可信|
+
+目录对内部 `ResourceKey` 分配不可复用的非零 128 位 `mapping_id`。同一内容的不同来源独立编号，变更版本重新分配。公开日志只保存加随机盐的承诺及必要的版本信息，证明材料由有权的查询方获取。禁止把公开日志作为私密 URL 的存储位置。
 
 ---
 
-## 3. 内容可控、可观与“所有信息可管可查”体系
+## 3. 授权、撤销与审计
 
-为确保 P2P 社区在长期开放运营中**内容可控、流向可观、违规可追责、所有信息可管可查**，系统确立以下架构原则：
+### 3.1 五类台账及证据边界
 
-> **核心边界（加密与可管可查兼容原则）**：
-> - **数据面**保持端到端 TLS 1.3 RPK 加密与 `bao-tree` 流式校验，防止运营商劫持、中间人投毒或恶意中继篡改文件内容；
-> - **控制面、目录面、中继面与审计面**对所有业务与网络元信息实行**全量结构化登记、关联追踪、实时可查与强制策略执行**——不存在脱离治理面的“匿名黑盒公共转发”。
+|台账|可信记录与限制|
+|---|---|
+|`content_registry`|内容标识、大小、风险分类、证据等级、发布者、审核状态与来源。未取得独立证据的候选不能自动签票|
+|`resource_mappings`|内部来源、版本、映射 ID、状态、历史、承诺与证明。来源规则由目录解析为受影响的映射 ID|
+|`app_registry`、`peer_registry`|凭证、所属成员、应用配额与状态。节点声明的持有内容、NAT 和上报流量单独标记为自报|
+|`ticket_audit`、`transfer_audit`|按票据与追踪 ID 关联已签授权、实例计量及端点签名回执，分别记录缺失、单报、一致和争议|
+|`governance_audit`|操作主体、工单、依据、范围、策略序号、应送达数、确认数和未确认对象|
 
-### 3.1 五大可管可查资产台账（Governance & Observability Data Model）
+签票证明授权事实。官方中继可验证自身计量，成员中继和端点报送的数字各自注明来源。每张票每端一份最终 `SignedReceipt`，按 `(ticket_id, local_peer)` 幂等接收，冲突版本保留供复核。回执绑定双方身份、内容、票据、应用和追踪 ID。双方一致也无法证明密文内容。客户端拒报、回执丢失或禁用后清空队列须记录为缺失。隔离本任务的失败来源，单方报告不得自动触发全局封禁。治理面无法强制不受信任客户端执行本地策略或阻止社区外连接。
 
-社区治理面必须持久维护以下五张可查询、可检索、可导出的核心台账（均通过唯一键互相关联）：
+### 3.2 策略同步和在途处理
 
-| # | 台账 | 主键与核心字段 | 可查能力 |
-|---|---|---|---|
-| **1** | **内容资产台账** (`content_registry`) | `content_id (blake3_root, total_bytes)`、规范文件名、MIME/内容分类、文件头特征指纹、多算法强摘要集合（SHA-256/SHA-512/MD5/infohash/ED2K）、关联协议集合、来源类型（纯回源共识/认证发布者）、风险等级、审核状态（`Pending / Active / Restricted / Blocked / Takedown`）、创建时间、活跃做种数、累计加速流量 | 按 `content_id`、任一强摘要、文件名/分类、协议、风险等级、合规状态、热度排行精确或组合检索 |
-| **2** | **多协议资源映射台账** (`resource_mappings`) | `mapping_id`、`ResourceKey`（规范化 URL / FTP / `BtFile` / `Ed2k` / `Custom`）、目标 `content_id`、信任锚等级、上报宿主 `app_id` 分布、独立贡献样本数、透明日志树叶序号、状态（`Active / Frozen / Blocked`） | 查任意 URL/域名/`infohash` 映射到的内容及全部历史版本；支持单条映射精准冻结而不误伤合法镜像 |
-| **3** | **宿主应用与节点台账** (`app_registry` & `peer_registry`) | 宿主：`app_id`、名称/版本、签发公钥/准入配额、策略状态；节点：`peer_id (sha256(peer_pk))`、绑定社区成员/账号 ID、所属 `app_id`、最近 NAT 画像、运营商/省域桶、在线状态、当前宣告持有的 `content_id` 列表、累计上传/下载量、信誉分、坏块投毒计数、举报与封禁状态 | 查任意节点当前做种清单、历史活跃、所属账号/宿主、信誉与违规记录；按 `content_id` 反查全网全部做种者分布 |
-| **4** | **会话、票据与传输事件台账** (`ticket_audit` & `transfer_audit`) | 以 `audit_trace_id` + `ticket_id` 串联三方日志：① **控制面签票记录**（谁 `initiator_pk` 在何时、通过哪个 `app_id`、凭哪条 `mapping_id`/`ResourceKey`、向谁 `responder_pk` 请求了哪份 `content_id`、分配的 `relay_target` 与 `policy_epoch`）；② **中继面日志**（`fluxlink-rv`/Peer Relay 的建连结果、耗用中继字节、NAT 组合、MAC 拒绝/配额耗尽）；③ **客户端回执**（穿透胜出阶梯与耗时、传输模式 `QuicDirect/TcpFallback/Relay`、实际交付字节、平均速率、校验结果、坏块归因 `peer_pk`、`ERR_LOCAL_DATA_CHANGED` / `ERR_CONTENT_REVOKED`） | 还原任意一次加速会话的完整端到端时间线；实时可观测全网直连率、各 NAT/运营商命中率、加速比、故障与投毒热力图 |
-| **5** | **治理、审核与处置台账** (`governance_audit`) | 工单 ID、触发源（自动策略/巡检/用户举报/版权或法规下架）、处置目标（`content_id` / `ResourceKey` / URL 域名 / `infohash` / `peer_pk` / 账号 / `app_id` / 地域）、操作人、生效原因、生成的 `PolicyFeed` / 撤销信封 `sequence`、全网 RV 与活跃节点送达确认状态 | 完整留痕、不可篡改审计追踪，满足版权下架与合规举证要求 |
-
-### 3.2 内容“可控”的三道技术强制闭环（不可绕过）
-
-1. **非黑盒准入（No Uncatalogued Content in Community Pool）**：
-   - 公共社区池拒绝只报孤立哈希、无来源元数据与无校验锚的“黑盒内容”；
-   - 新内容入池按风险等级走策略流：高危后缀（可执行文件/安装包）、未知来源或命中敏感规则的内容默认进入 `Pending` / `Restricted` 状态，需满足锚 1 强摘要、高共识门槛或社区审核放行后才允许签票加速。
-2. **签票即治理（Mandatory Control-Plane Authorization）**：
-   - 社区模式下所有 P2P 建连（含中继与直拨隔离槽）默认**无票拒连**；
-   - 票据新增 **`app_id`**、**`policy_epoch`** 与 **`audit_trace_id`** 字段，签票前控制面实时检查 5 项状态：`content_status == Active`、`mapping_status == Active`、`initiator/responder` 均未封禁、`app_id` 合法、地域/合规策略放行；任一项不满足即拒签并落审计日志。
-3. **秒级全网熔断与在途断流（Real-Time Policy & Revocation Enforcement）**：
-   - 治理面将封禁/下架/急停指令打包为带单调递增 `sequence` 与 Ed25519 签名的 **`PolicyEnvelope`**（覆盖按 `content_id`、按 `ResourceKey` 规则、按 `peer_pk`、按 `app_id`、按 `key_id` 及全局熔断）；
-   - `fluxlink-rv`、Peer Relay 与客户端内置的 **`PolicyGuard` / `RevocationStore`** 热加载该信封：
-     - **中继层**：立即注销受影响 `session_id` / `ticket_id` 并拒收后续 `SessionAttach`；
-     - **做种端**：立即从内存/本地做种索引摘除被撤销 `content_id`，并以专用应用错误码 **`ERR_CONTENT_REVOKED`**（或 `ERR_POLICY_DENIED`）中止所有进行中的流；
-     - **下载端**：收到撤销或 `ERR_CONTENT_REVOKED` 后立即停止该 `content_id` 的 P2P 拉取，安全退回原协议源站下载（不误伤正常用户原协议下载，同时彻底停止社区分发）。
+1. 仅对 `Active` 内容和映射、有效身份和获准地域签票。审批不能替代独立终验。签发端为每次中继激活分配唯一代次和可信策略水位。数据许可、业务租约、重启行为见 [04 §3.3](04-security-integrity-and-privacy.md)。
+2. 启动时拒绝服务，取得至少达到可信水位的签名全量快照后才能参与。`PolicyRevision` 包含 `sequence`、`base_sequence`、`min_policy_epoch`、`issued_at` 与 `expires_at`。全量以空基序号标识并替换旧集合。增量要求基序号等于当前序号且新序号严格加一。缺口须暂停并拉取覆盖缺失变更的全量快照。禁止降低策略下限。持久化最高水位或每次冷启动重新向可信控制面取得水位。更换密钥时通过独立信任根更新验签表。
+3. 策略有效期最长 60 秒，使用可信时间，失效后拒绝挂接并中止转发和业务读写。缓存命中、HTTP 304、网络心跳均不得延长签名期限。宿主定时清理空闲会话。控制面健康时分别报告签发到接收、验证到断流的 P50/P95/P99，在线 P99 目标 5 秒。分区时按本地截止时间停止并报告未确认。
+4. 规则覆盖全局、票据、签发密钥、应用、双方节点、内容和映射。映射冻结仅停止该映射的访问。内容下架停止所有关联映射和做种。控制面停止签票，中继同步逐出，宿主在每次提交和发布前检查策略。远端重置码只能中断该来源，独立核实签名策略后再采取全局处置。原协议可按原权限重新下载。
 
 ### 3.3 FluxLink 核心库提供的标准可管可查原语（保持内核纯净）
 
 为了做到“**FluxLink 核心库支持所有信息的可管可查能力**，同时又不把核心库写死成某个固定云端私有 SDK”，`fluxlink-*` 核心层内置以下四组一等 trait / 结构，由接入社区的宿主直接挂接标准实现：
 
 1. **审计增强型通用票据（`fluxlink-proto::TicketPayload`）**：
-   - 原生携带 `ticket_id`、`app_id`、`app_scope`、`policy_epoch`、`audit_trace_id`、`initiator_pk`、`responder_pk`、`relay_target`、`app_claims`（P2SP 场景内含 `content_id` 与可选 `mapping_ref`）。
+   - v2 票据独立签入 `relay_instance` 和 `binding`。P2SP 绑定内容及映射，`app_claims` 仅供宿主解释。
 2. **强制策略守卫与热撤销接口（`fluxlink-path::PolicyGuard` & `fluxlink-relay::RevocationStore`）**：
    - 建连前、直拨隔离槽验票时、流开启前、以及在途传输中（收到新 `PolicyEnvelope` 推送时）均同步触发策略评估，支持原子撤流与下架回调。
 3. **全生命周期结构化可观测事件流（`fluxlink-proto::ObservabilityEvent` + `ObservabilitySink` trait）**：
@@ -138,7 +127,7 @@ ResourceKey (版本化可扩展枚举):
 任何客户端（包括 FluxDown、未来官方社区节点 `fluxlink-node` 及第三方软件）接入 FluxLink 公共社区网络，必须满足以下硬准入契约：
 
 1. **宿主登记（`app_id`）**：向社区平台注册获得 `app_id`、客户端公钥/证书及配额等级，禁止伪造或冒用他方 `app_id`。
-2. **强制治理同步**：启动与在线期间必须挂载社区 `PolicyGuard`，按周期或长连接同步并验签 `PolicyEnvelope`（含 `sequence` 防回滚）；离线超过最大策略宽限期（如 24 小时未刷新有效 `policy_epoch`）时自动暂停参与社区做种，防止失联节点持续分发已下架内容。
+2. **强制治理同步**按 §3.2 执行。策略过期后停止社区服务，恢复需有效快照。
 3. **遵守协议与隐私准入红线**：严禁上报带登录态/私密签名的 HTTP/FTP 链接、内网地址及 `private=1` 的私有 BT 种子；面向普通家宽用户默认开启上行克制（显式同意开关默认关、默认限速与日配额）。
-4. **标准审计回执**：按社区控制协议回传带 `audit_trace_id` 的会话/传输回执与坏块归因证据，支撑全链路可观测与恶意节点自动处置。
+4. **标准审计回执**由端点签名后上报，明确区分报告、佐证与争议，处置须有独立证据。
 5. **合规披露与用户知情**：宿主 UI 须向用户明确披露加入 FluxLink P2P 社区后的共享行为、公网 IP 暴露、可管可查审计元信息范围及运营商上行风险。
