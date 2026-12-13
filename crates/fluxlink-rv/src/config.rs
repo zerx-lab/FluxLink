@@ -49,7 +49,7 @@ pub enum ConfigError {
     },
 }
 
-/// Runtime configuration for the stateless `fluxlink-rv` server.
+/// Listener configuration and limits for one `fluxlink-rv` activation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RvConfig {
     /// Primary UDP listen socket (QUIC control with `grease_quic_bit(false)` + `0x0C` UDP relay).
@@ -107,7 +107,8 @@ pub enum CliAction {
 
 /// Renders CLI usage text for `fluxlink-rv`.
 pub const fn usage_text() -> &'static str {
-    "fluxlink-rv — stateless rendezvous and quota-enforced relay server\n\n\
+    "fluxlink-rv — configuration and UDP binding diagnostics\n\
+     No active control plane, WebSocket listener or forwarding in diagnostic mode.\n\n\
      USAGE:\n  \
        fluxlink-rv [OPTIONS]\n\n\
      OPTIONS:\n  \
@@ -229,6 +230,12 @@ mod tests {
                 assert_eq!(cfg.udp_alt_listen.port(), 3479);
                 assert_eq!(cfg.static_endpoints.len(), 1);
                 assert_eq!(cfg.max_sessions, 4096);
+                let relay = cfg.activate("test-region".into(), [8; 16], 5, 1)?;
+                assert_eq!(
+                    relay.policy().ensure_current(100),
+                    Err(fluxlink_relay::RelayError::PolicyUnavailable)
+                );
+                assert!(cfg.activate("test-region".into(), [0; 16], 5, 1).is_err());
             }
             other => return Err(format!("unexpected action: {other:?}").into()),
         }

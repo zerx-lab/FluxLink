@@ -1,7 +1,6 @@
 use std::process::ExitCode;
 
 use fluxlink_proto::wire::MAX_RELAY_INNER_PAYLOAD;
-use fluxlink_relay::{RelaySessionTable, RevocationStore, TicketReplayLedger};
 use fluxlink_rv::config::{CliAction, RvConfig, parse_args, usage_text};
 use fluxlink_sock::{bind_udp_socket, probe_udp_offload_caps};
 use tokio::net::UdpSocket;
@@ -50,17 +49,13 @@ async fn run_daemon(cfg: &RvConfig) -> Result<(), Box<dyn std::error::Error>> {
     let primary = UdpSocket::from_std(primary_std)?;
     let alt = UdpSocket::from_std(alt_std)?;
 
-    let _ledger = TicketReplayLedger::new(cfg.max_replay_entries);
-    let _sessions = RelaySessionTable::new(cfg.max_sessions);
-    let _revocations = RevocationStore::new();
-
     tracing::info!(
         udp_listen = %primary.local_addr()?,
         udp_alt_listen = %alt.local_addr()?,
         gso_segments = caps.max_gso_segments,
         gro_segments = caps.gro_segments,
         max_relay_inner_payload = MAX_RELAY_INNER_PAYLOAD,
-        "fluxlink-rv UDP sockets bound; waiting for shutdown signal"
+        "UDP sockets bound in diagnostic mode. No control-plane activation or forwarding"
     );
 
     tokio::signal::ctrl_c().await?;
