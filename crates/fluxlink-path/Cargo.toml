@@ -9,11 +9,9 @@ description = "Protocol-agnostic NAT traversal, dual-mode PeerConn policy, host 
 
 [features]
 default = []
-# Optional built-in HTTP CONNECT/SOCKS5 + WebSocket 443 relay dialer (disabled by default to preserve host egress invariants).
-ws-relay = []
 # Optional first-class member Peer Relay reusing fluxlink-relay.
 peer-relay = ["dep:fluxlink-relay", "dep:bytes"]
-# Optional hybrid post-quantum key exchange (X25519MLKEM768 via noq/ring-ml-kem).
+# Expose the audited ring hybrid TLS key exchange group for host TLS configuration.
 pq-hybrid = ["noq/ring-ml-kem"]
 # Optional UPnP IGD/IGD:2 + NAT-PMP/PCP port mapping support.
 portmap = ["dep:igd-next", "dep:crab_nat"]

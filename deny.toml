@@ -2,7 +2,7 @@
 # 对应 ADR D1（Apache-2.0 宽松许可白名单）与项目依赖治理红线。
 
 [graph]
-all-features = false
+all-features = true
 no-default-features = false
 
 [output]
