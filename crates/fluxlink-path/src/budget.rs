@@ -18,6 +18,7 @@ pub struct BudgetedUdpSocket {
     runtime: Arc<dyn Runtime>,
     budget: Arc<UplinkBudget>,
     encapsulation_bytes_per_packet: usize,
+    segment_cap: NonZeroUsize,
 }
 
 impl BudgetedUdpSocket {
@@ -28,13 +29,30 @@ impl BudgetedUdpSocket {
         runtime: Arc<dyn Runtime>,
         budget: Arc<UplinkBudget>,
         encapsulation_bytes_per_packet: usize,
-    ) -> Self {
-        Self {
+        max_udp_payload: u16,
+    ) -> io::Result<Self> {
+        let cost = udp_egress_bytes(
+            usize::from(max_udp_payload),
+            None,
+            true,
+            encapsulation_bytes_per_packet,
+        )
+        .filter(|cost| max_udp_payload >= 1200 && *cost <= budget.burst_bytes())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "burst must admit one maximum QUIC datagram",
+            )
+        })?;
+        let segments = usize::try_from(budget.burst_bytes() / cost).unwrap_or(usize::MAX);
+        let segment_cap = NonZeroUsize::new(segments).ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Self {
             inner,
             runtime,
             budget,
             encapsulation_bytes_per_packet,
-        }
+            segment_cap,
+        })
     }
 }
 
@@ -46,6 +64,7 @@ impl AsyncUdpSocket for BudgetedUdpSocket {
             budget: Arc::clone(&self.budget),
             encapsulation_bytes_per_packet: self.encapsulation_bytes_per_packet,
             timer: Mutex::new(None),
+            segment_cap: self.segment_cap,
         })
     }
 
@@ -77,6 +96,7 @@ struct BudgetedSender {
     runtime: Arc<dyn Runtime>,
     budget: Arc<UplinkBudget>,
     encapsulation_bytes_per_packet: usize,
+    segment_cap: NonZeroUsize,
     // AsyncTimer is Send. Mutex makes the timer slot Sync, and poll_send owns it exclusively.
     timer: Mutex<Option<Pin<Box<dyn AsyncTimer>>>>,
 }
@@ -106,15 +126,11 @@ impl UdpSender for BudgetedSender {
         {
             Ok(result) => result,
             Err(UplinkError::Wait(wait)) => {
-                let deadline = this
-                    .runtime
-                    .now()
-                    .checked_add(wait)
-                    .ok_or_else(|| io::Error::other("uplink retry deadline overflow"))?;
+                let deadline = this.runtime.now() + wait.min(std::time::Duration::from_secs(3600));
                 let timer = this
                     .timer
                     .get_mut()
-                    .map_err(|_| io::Error::other("uplink retry timer poisoned"))?;
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let timer = timer.get_or_insert_with(|| this.runtime.new_timer(deadline));
                 timer.as_mut().reset(deadline);
                 if timer.as_mut().poll(cx).is_ready() {
@@ -122,14 +138,12 @@ impl UdpSender for BudgetedSender {
                 }
                 Poll::Pending
             }
-            Err(err @ UplinkError::AboveBurst { .. }) => {
-                Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidInput, err)))
-            }
-            Err(err @ UplinkError::Poisoned) => Poll::Ready(Err(io::Error::other(err))),
+            // Oversized datagrams violate the configured MTU. Drop as UDP loss.
+            Err(UplinkError::AboveBurst { .. }) => Poll::Ready(Ok(())),
         }
     }
 
     fn max_transmit_segments(&self) -> NonZeroUsize {
-        self.inner.max_transmit_segments()
+        self.inner.max_transmit_segments().min(self.segment_cap)
     }
 }

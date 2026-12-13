@@ -259,6 +259,10 @@ fn backup_requires_fresh_path_validation_and_recomputes_datagram_limit() -> Test
     );
     conn.send_datagram(0, 1_000, 25, &network, &governance, send)?;
     assert!(dispatched.get());
+    conn.direct_promoted(0, t30, Some(1400), true, &network)?;
+    assert_eq!(conn.retire_backup(0)?, Some(PathEvent::BackupRetired));
+    assert_eq!(conn.status(), (PathStatus::Active, PathStatus::Closed));
+    assert_eq!(conn.retire_backup(0)?, None);
     Ok(())
 }
 

@@ -4,7 +4,6 @@ use fluxlink_proto::ticket::{SignedTicket, TicketFlags};
 use fluxlink_proto::wire::MAX_RELAY_INNER_PAYLOAD;
 use fluxlink_sock::{NetworkPolicy, TransportMode};
 
-use crate::authorization::deny;
 use crate::{PathError, PolicyGuard, SessionAuthorization, SessionAuthorizer};
 
 /// Relay/direct lifecycle strategy for a `PeerConn`.
@@ -91,6 +90,8 @@ pub enum PathEvent {
     ReconnectRequired(Reconnect),
     /// The replacement transport is admitted. Application streams can now be reopened.
     Reconnected(Reconnect),
+    /// The host must release the retained relay allocation.
+    BackupRetired,
     /// The live application DATAGRAM payload limit changed.
     DatagramLimitChanged(Option<usize>),
 }
@@ -152,10 +153,7 @@ impl PeerConn {
         policy: &dyn PolicyGuard,
     ) -> Result<Self, PathError> {
         config.validate()?;
-        let ticket = auth.check(now_unix_secs, policy)?;
-        if ticket.payload.policy_epoch < config.min_policy_epoch {
-            return Err(deny("ticket policy epoch is below the connection minimum"));
-        }
+        auth.check(now_unix_secs, policy)?;
         route.check(network, &auth)?;
         Ok(Self {
             config,
@@ -386,6 +384,12 @@ impl PeerConn {
         Ok(PathEvent::FallbackToBackupRelay)
     }
 
+    /// Releases the standby slot while the active route remains usable.
+    pub fn retire_backup(&mut self, generation: u64) -> Result<Option<PathEvent>, PathError> {
+        self.ensure_active(generation)?;
+        Ok(self.backup.take().map(|_| PathEvent::BackupRetired))
+    }
+
     /// Stops admissions when the transport is lost and immediate takeover is unavailable.
     pub fn mark_disconnected(&mut self, generation: u64) -> Result<(), PathError> {
         self.ensure_active(generation)?;
@@ -500,10 +504,6 @@ pub struct PeerConnConfig {
     pub session_policy: SessionPolicy,
     /// Direct-dial quarantine invariants.
     pub quarantine: QuarantineConfig,
-    /// Minimum accepted governance `policy_epoch`.
-    pub min_policy_epoch: u64,
-    /// Enable optional `X25519MLKEM768` hybrid post-quantum key exchange (requires `pq-hybrid` feature).
-    pub enable_pq_hybrid: bool,
 }
 
 impl Default for PeerConnConfig {
@@ -511,8 +511,6 @@ impl Default for PeerConnConfig {
         Self {
             session_policy: SessionPolicy::Ephemeral,
             quarantine: QuarantineConfig::default(),
-            min_policy_epoch: 0,
-            enable_pq_hybrid: false,
         }
     }
 }

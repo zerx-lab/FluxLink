@@ -26,8 +26,18 @@ pub fn build_endpoint_config() -> EndpointConfig {
 
 /// Builds a baseline `noq::TransportConfig` for dual-mode (`Stream` + optional RFC 9221 `DATAGRAM`)
 /// `PeerConn` connections.
-pub fn build_transport_config(enable_datagrams: bool) -> Result<TransportConfig, PathError> {
+pub fn build_transport_config(
+    enable_datagrams: bool,
+    route: crate::ConnectionPath,
+) -> Result<TransportConfig, PathError> {
     let mut cfg = TransportConfig::default();
+    if matches!(
+        route,
+        crate::ConnectionPath::UdpRelay | crate::ConnectionPath::HostedRelay
+    ) {
+        cfg.initial_mtu(1200);
+        cfg.mtu_discovery_config(None);
+    }
     let idle =
         IdleTimeout::try_from(Duration::from_secs(DEFAULT_IDLE_TIMEOUT_SECS)).map_err(|_| {
             PathError::InvalidQuarantineConfig {
@@ -45,6 +55,16 @@ pub fn build_transport_config(enable_datagrams: bool) -> Result<TransportConfig,
         cfg.datagram_send_buffer_size(0);
     }
     Ok(cfg)
+}
+
+/// Prefer hybrid key exchange in the host's TLS provider, preserving its fallback groups.
+#[cfg(feature = "pq-hybrid")]
+pub fn prefer_hybrid_key_exchange(provider: &mut rustls::crypto::CryptoProvider) {
+    let hybrid = noq::crypto::rustls::X25519MLKEM768;
+    provider
+        .kx_groups
+        .retain(|group| group.name() != hybrid.name());
+    provider.kx_groups.insert(0, hybrid);
 }
 
 /// Sets the v2 ALPN on the host's QUIC TLS client config. App data starts after authentication.
@@ -88,8 +108,8 @@ mod tests {
     #[test]
     fn endpoint_config_and_rpk_sni_are_valid() -> Result<(), Box<dyn std::error::Error>> {
         let _ep = build_endpoint_config();
-        let _tr_dual = build_transport_config(true)?;
-        let _tr_stream_only = build_transport_config(false)?;
+        let _tr_dual = build_transport_config(true, crate::ConnectionPath::UdpRelay)?;
+        let _tr_stream_only = build_transport_config(false, crate::ConnectionPath::Direct)?;
 
         let sni = rpk_sni_for_peer(PeerId([0xAB; 32]))?;
         assert_eq!(
