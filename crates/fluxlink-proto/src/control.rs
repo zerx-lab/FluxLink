@@ -1,10 +1,10 @@
 use bytes::{BufMut, Bytes, BytesMut};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::ProtoError;
 use crate::ticket::{AuditTraceId, PeerId, TicketId};
 
-const POLICY_ENVELOPE_SIGN_DOMAIN: &[u8] = b"fluxlink-policy-envelope-v1";
+const POLICY_ENVELOPE_SIGN_DOMAIN: &[u8] = b"fluxlink-policy-envelope-v2";
 
 /// Wire length of [`ContentId`] (`32B blake3_root_hash + 8B total_bytes`).
 pub const CONTENT_ID_WIRE_LEN: usize = 40;
@@ -22,8 +22,9 @@ impl ContentId {
     /// Encodes `ContentId` into its fixed 40-byte wire form.
     pub fn encode(&self) -> [u8; CONTENT_ID_WIRE_LEN] {
         let mut out = [0u8; CONTENT_ID_WIRE_LEN];
-        out[..32].copy_from_slice(&self.blake3_root_hash);
-        out[32..40].copy_from_slice(&self.total_bytes.to_be_bytes());
+        let mut dst = out.as_mut_slice();
+        dst.put_slice(&self.blake3_root_hash);
+        dst.put_u64(self.total_bytes);
         out
     }
 
@@ -40,11 +41,15 @@ impl ContentId {
             }
         })?;
 
-        let mut blake3_root_hash = [0u8; 32];
-        blake3_root_hash.copy_from_slice(&raw[..32]);
-        let total_bytes = u64::from_be_bytes([
-            raw[32], raw[33], raw[34], raw[35], raw[36], raw[37], raw[38], raw[39],
-        ]);
+        let (root, length) = raw
+            .split_first_chunk::<32>()
+            .ok_or(ProtoError::EmptyBuffer)?;
+        let blake3_root_hash = *root;
+        let total_bytes =
+            u64::from_be_bytes(length.try_into().map_err(|_| ProtoError::InvalidLength {
+                expected: 8,
+                actual: length.len(),
+            })?);
         Ok(Self {
             blake3_root_hash,
             total_bytes,
@@ -186,8 +191,9 @@ pub enum PolicyTarget {
     AppId(u32),
     /// Revoked ticket signing `key_id`.
     SigningKeyId(String),
-    /// Specific resource key rule.
-    ResourceKey(ResourceKey),
+    /// Opaque directory mapping ID. Resource rules are expanded by the issuer.
+    Mapping([u8; 16]),
+    Ticket(TicketId),
 }
 
 /// Action enforced for a [`PolicyTarget`].
@@ -210,15 +216,20 @@ pub struct RevocationEntry {
     pub reason: String,
 }
 
-/// Signed, monotonically sequenced governance envelope hot-loaded by `RevocationStore` and `PolicyGuard`.
+/// Unix seconds, validity interval `[issued_at, expires_at)`. Only a full snapshot
+/// (`base_sequence == None`) can initialize or resynchronize a consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PolicyRevision {
+    pub sequence: u64,
+    pub base_sequence: Option<u64>,
+    pub min_policy_epoch: u64,
+    pub issued_at: i64,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyEnvelope {
-    /// Monotonically increasing anti-rollback sequence number.
-    pub sequence: u64,
-    /// Minimum accepted `TicketPayload::policy_epoch` after applying this envelope.
-    pub min_policy_epoch: u64,
-    /// Unix timestamp (seconds) when the envelope was issued.
-    pub issued_at: i64,
+    pub revision: PolicyRevision,
     /// Directives applied atomically in order.
     pub entries: Vec<RevocationEntry>,
     /// Signing key identifier.
@@ -233,9 +244,16 @@ impl PolicyEnvelope {
         let mut buf = BytesMut::with_capacity(128 + self.entries.len() * 64);
         buf.put_slice(POLICY_ENVELOPE_SIGN_DOMAIN);
         put_len_prefixed(&mut buf, self.key_id.as_bytes());
-        buf.put_u64(self.sequence);
-        buf.put_u64(self.min_policy_epoch);
-        buf.put_i64(self.issued_at);
+        buf.put_u64(self.revision.sequence);
+        if let Some(base) = self.revision.base_sequence {
+            buf.put_u8(1);
+            buf.put_u64(base);
+        } else {
+            buf.put_u8(0);
+        }
+        buf.put_u64(self.revision.min_policy_epoch);
+        buf.put_i64(self.revision.issued_at);
+        buf.put_i64(self.revision.expires_at);
         buf.put_u32(u32::try_from(self.entries.len()).unwrap_or(u32::MAX));
         for entry in &self.entries {
             encode_policy_target(&mut buf, &entry.target);
@@ -250,17 +268,13 @@ impl PolicyEnvelope {
 
     /// Constructs and Ed25519-signs a [`PolicyEnvelope`].
     pub fn sign(
-        sequence: u64,
-        min_policy_epoch: u64,
-        issued_at: i64,
+        revision: PolicyRevision,
         entries: Vec<RevocationEntry>,
         key_id: String,
         signing_key: &SigningKey,
     ) -> Self {
         let mut envelope = Self {
-            sequence,
-            min_policy_epoch,
-            issued_at,
+            revision,
             entries,
             key_id,
             signature: [0; 64],
@@ -275,7 +289,7 @@ impl PolicyEnvelope {
         let msg = self.canonical_sign_bytes();
         let sig = Signature::from_bytes(&self.signature);
         verifying_key
-            .verify(&msg, &sig)
+            .verify_strict(&msg, &sig)
             .map_err(|_| ProtoError::InvalidSignature)
     }
 }
@@ -304,108 +318,13 @@ fn encode_policy_target(buf: &mut BytesMut, target: &PolicyTarget) {
             buf.put_u8(4);
             put_len_prefixed(buf, key_id.as_bytes());
         }
-        PolicyTarget::ResourceKey(rk) => {
+        PolicyTarget::Mapping(id) => {
             buf.put_u8(5);
-            encode_resource_key(buf, rk);
+            buf.put_slice(id);
         }
-    }
-}
-
-fn encode_resource_key(buf: &mut BytesMut, key: &ResourceKey) {
-    match key {
-        ResourceKey::HttpUrl {
-            normalized_url,
-            total_bytes,
-            validator,
-        } => {
-            buf.put_u8(1);
-            put_len_prefixed(buf, normalized_url.as_bytes());
-            buf.put_u64(*total_bytes);
-            match validator {
-                HttpValidator::ETag(etag) => {
-                    buf.put_u8(1);
-                    put_len_prefixed(buf, etag.as_bytes());
-                }
-                HttpValidator::LastModified(lm) => {
-                    buf.put_u8(2);
-                    put_len_prefixed(buf, lm.as_bytes());
-                }
-                HttpValidator::Both {
-                    etag,
-                    last_modified,
-                } => {
-                    buf.put_u8(3);
-                    put_len_prefixed(buf, etag.as_bytes());
-                    put_len_prefixed(buf, last_modified.as_bytes());
-                }
-            }
-        }
-        ResourceKey::FtpUrl {
-            normalized_url,
-            total_bytes,
-            mdtm,
-        } => {
-            buf.put_u8(2);
-            put_len_prefixed(buf, normalized_url.as_bytes());
-            buf.put_u64(*total_bytes);
-            match mdtm {
-                Some(ts) => {
-                    buf.put_u8(1);
-                    buf.put_i64(*ts);
-                }
-                None => buf.put_u8(0),
-            }
-        }
-        ResourceKey::BtFile {
-            infohash,
-            file_index,
-            file_size,
-        } => {
-            buf.put_u8(3);
-            match infohash {
-                BtInfoHash::V1(h) => {
-                    buf.put_u8(1);
-                    buf.put_slice(h);
-                }
-                BtInfoHash::V2(h) => {
-                    buf.put_u8(2);
-                    buf.put_slice(h);
-                }
-            }
-            buf.put_u32(*file_index);
-            buf.put_u64(*file_size);
-        }
-        ResourceKey::Ed2k {
-            ed2k_md4,
-            file_size,
-        } => {
-            buf.put_u8(4);
-            buf.put_slice(ed2k_md4);
-            buf.put_u64(*file_size);
-        }
-        ResourceKey::StrongDigest {
-            algo,
-            digest,
-            total_bytes,
-        } => {
-            buf.put_u8(5);
-            buf.put_u8(match algo {
-                StrongDigestAlgo::Sha256 => 1,
-                StrongDigestAlgo::Sha512 => 2,
-                StrongDigestAlgo::Blake3 => 3,
-            });
-            put_len_prefixed(buf, digest);
-            buf.put_u64(*total_bytes);
-        }
-        ResourceKey::Custom {
-            namespace,
-            key,
-            total_bytes,
-        } => {
+        PolicyTarget::Ticket(id) => {
             buf.put_u8(6);
-            put_len_prefixed(buf, namespace.as_bytes());
-            put_len_prefixed(buf, key.as_bytes());
-            buf.put_u64(*total_bytes);
+            buf.put_slice(&id.0);
         }
     }
 }
@@ -459,7 +378,7 @@ pub struct ObservabilityEvent {
     pub kind: ObservabilityEventKind,
 }
 
-/// Standardized end-of-session transfer audit receipt reported by hosts participating in the community.
+/// A reporter's statement. Even corroboration does not prove the content of a direct transfer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferReceipt {
     /// End-to-end audit trace identifier.
@@ -498,7 +417,7 @@ mod tests {
 
         assert_eq!(ContentId::decode(&[]), Err(ProtoError::EmptyBuffer));
         assert_eq!(
-            ContentId::decode(&encoded[..39]),
+            ContentId::decode(encoded.get(..39).ok_or("short content identifier")?),
             Err(ProtoError::InvalidLength {
                 expected: 40,
                 actual: 39,
@@ -513,9 +432,13 @@ mod tests {
         let verifying_key = signing_key.verifying_key();
 
         let mut env = PolicyEnvelope::sign(
-            12,
-            3,
-            1_700_000_000,
+            PolicyRevision {
+                sequence: 12,
+                base_sequence: None,
+                min_policy_epoch: 3,
+                issued_at: 1_700_000_000,
+                expires_at: 1_700_000_060,
+            },
             vec![RevocationEntry {
                 target: PolicyTarget::AppId(99),
                 action: PolicyAction::Revoke,
@@ -526,7 +449,7 @@ mod tests {
         );
         env.verify(&verifying_key)?;
 
-        env.sequence = 13;
+        env.revision.sequence = 13;
         assert_eq!(
             env.verify(&verifying_key),
             Err(ProtoError::InvalidSignature)

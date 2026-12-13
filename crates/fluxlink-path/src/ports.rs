@@ -2,9 +2,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ContentId, ObservabilityEvent, TransferReceipt};
-use fluxlink_proto::ticket::{PeerId, SignedTicket};
+use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags};
 
-use crate::PathError;
+use crate::authorization::{check_policy, deny};
+use crate::{PathError, ProtocolVersion};
 
 /// Result of verifying a [`SignedTicket`] and its opaque `app_claims`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,8 +106,55 @@ pub trait RelayTransport: Send + Sync {
     /// Diagnostic name of the transport implementation.
     fn name(&self) -> &'static str;
 
-    /// Returns `true` if this transport is currently enabled and ready to dial.
+    /// Whether the host currently permits this transport and can attempt a connection.
     fn is_available(&self) -> bool;
+
+    /// Establishes an authenticated relay control channel over approved non-UDP egress,
+    /// negotiates `version`, and completes attach using `ticket` on that very channel.
+    /// The host validates the ticket issuer and local claims. It authenticates the relay/instance
+    /// before sending the ticket and handles framing, deadlines and cancellation.
+    fn open_control(
+        &self,
+        version: ProtocolVersion,
+        ticket: &SignedTicket,
+    ) -> Result<Box<dyn RelayControl>, PathError>;
+}
+
+/// Live, host-owned relay control channel. Its negotiated protocol comes from the authenticated
+/// handshake. Dropping the handle releases its attached control session.
+pub trait RelayControl: Send + Sync {
+    /// Numeric version from the authenticated relay control handshake.
+    fn negotiated_version(&self) -> u8;
+}
+
+/// Bootstraps an approved non-UDP relay control channel from a signed capability.
+/// The endpoint-to-endpoint connection may be established later using the attached relay.
+pub fn open_hosted_relay_control(
+    transport: &dyn RelayTransport,
+    ticket: &SignedTicket,
+    now_unix_secs: i64,
+    policy: &dyn PolicyGuard,
+) -> Result<Box<dyn RelayControl>, PathError> {
+    let version = ProtocolVersion::negotiate(&[ticket.payload.version], PROTOCOL_VERSION)?;
+    ticket
+        .payload
+        .validate_window()
+        .map_err(|err| deny(err.to_string()))?;
+    if !ticket.payload.is_active_at(now_unix_secs)
+        || !ticket
+            .payload
+            .flags
+            .contains(TicketFlags::ALLOW_TCP_FALLBACK)
+    {
+        return Err(deny("a current ticket permitting fallback is required"));
+    }
+    check_policy(ticket, policy)?;
+    if !transport.is_available() {
+        return Err(PathError::RelayControlUnavailable);
+    }
+    let control = transport.open_control(version, ticket)?;
+    version.require(control.negotiated_version())?;
+    Ok(control)
 }
 
 /// `CallStranger` anti-SSRF guard for SSDP `LOCATION` and `UPnP` SOAP `controlURL` endpoints.
@@ -218,7 +266,7 @@ const fn is_allowed_lan_ssdp_ip(ip: IpAddr) -> bool {
         IpAddr::V4(v4) => {
             // Explicitly block cloud metadata endpoint even within link-local space.
             let octets = v4.octets();
-            if octets[0] == 169 && octets[1] == 254 && octets[2] == 169 && octets[3] == 254 {
+            if matches!(octets, [169, 254, 169, 254]) {
                 return false;
             }
             v4.is_private() || v4.is_link_local()
@@ -227,7 +275,7 @@ const fn is_allowed_lan_ssdp_ip(ip: IpAddr) -> bool {
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return false;
             }
-            let seg0 = v6.segments()[0];
+            let [seg0, ..] = v6.segments();
             let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
             let is_ula = (seg0 & 0xFE00) == 0xFC00;
             is_link_local || is_ula
@@ -237,7 +285,11 @@ const fn is_allowed_lan_ssdp_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    use crate::PathError;
+
+    use super::validate_ssdp_location;
 
     #[test]
     fn ssdp_guard_accepts_matching_lan_literal_and_blocks_ssrf_vectors()

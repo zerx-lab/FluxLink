@@ -1,0 +1,207 @@
+use fluxlink_proto::AppErrorCode;
+use fluxlink_proto::ticket::{PeerId, SignedTicket, TicketFlags};
+
+use crate::{
+    AuthDecision, PathError, PolicyDecision, PolicyGuard, ProtocolVersion, SessionAuthorizer,
+};
+
+/// The authenticated transport peers, in their actual dialing roles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerPair {
+    /// Initiator of this authenticated transport connection.
+    pub initiator: PeerId,
+    /// Responder of this authenticated transport connection.
+    pub responder: PeerId,
+    /// The remote authenticated identity presented to the host verifier.
+    pub remote: PeerId,
+}
+
+/// Short-lived authorization independent of transport connectivity and relay allocation.
+#[derive(Debug)]
+pub struct SessionAuthorization {
+    ticket: SignedTicket,
+    peers: PeerPair,
+    version: ProtocolVersion,
+    min_policy_epoch: u64,
+}
+
+impl SessionAuthorization {
+    /// Admits a ticket after host verification of its signature, scope claims and peer identity.
+    pub fn authorize(
+        ticket: SignedTicket,
+        peers: PeerPair,
+        version: ProtocolVersion,
+        min_policy_epoch: u64,
+        now_unix_secs: i64,
+        authorizer: &dyn SessionAuthorizer,
+        policy: &dyn PolicyGuard,
+    ) -> Result<Self, PathError> {
+        let lease = Self {
+            ticket,
+            peers,
+            version,
+            min_policy_epoch,
+        };
+        lease.verify_identity(&lease.ticket, authorizer)?;
+        lease.check(now_unix_secs, policy)?;
+        Ok(lease)
+    }
+
+    /// Current version agreed by both transport peers.
+    pub const fn version(&self) -> ProtocolVersion {
+        self.version
+    }
+
+    /// Exclusive deadline for the current business lease, also when the transport stays up.
+    pub const fn expires_at(&self) -> i64 {
+        self.ticket.payload.expires_at
+    }
+
+    /// Rechecks time and live governance before admitting a business operation or transferring a chunk.
+    pub fn check(
+        &self,
+        now_unix_secs: i64,
+        policy: &dyn PolicyGuard,
+    ) -> Result<&SignedTicket, PathError> {
+        self.check_ticket(&self.ticket, now_unix_secs, policy)?;
+        Ok(&self.ticket)
+    }
+
+    /// Atomically installs a fresh ticket with the same business scope before expiration.
+    /// This has no effect on any separate relay allocation, including its quota or expiry.
+    pub fn renew(
+        &mut self,
+        replacement: SignedTicket,
+        now_unix_secs: i64,
+        authorizer: &dyn SessionAuthorizer,
+        policy: &dyn PolicyGuard,
+    ) -> Result<(), PathError> {
+        self.check(now_unix_secs, policy)?;
+        self.require_flag(TicketFlags::ALLOW_REFRESH)?;
+        let old = &self.ticket.payload;
+        let new = &replacement.payload;
+        if old.ticket_id == new.ticket_id
+            || new.issued_at < old.issued_at
+            || new.expires_at <= old.expires_at
+            || new.policy_epoch < old.policy_epoch
+            || old.app_id != new.app_id
+            || old.app_scope != new.app_scope
+            || old.binding != new.binding
+            || old.app_claims != new.app_claims
+        {
+            return Err(deny(
+                "replacement must extend the lease without changing its business scope",
+            ));
+        }
+        self.verify_identity(&replacement, authorizer)?;
+        self.check_ticket(&replacement, now_unix_secs, policy)?;
+        self.ticket = replacement;
+        Ok(())
+    }
+
+    pub(crate) fn require_reconnect_scope(&self, replacement: &Self) -> Result<(), PathError> {
+        self.version.require(replacement.version.get())?;
+        let old = &self.ticket.payload;
+        let new = &replacement.ticket.payload;
+        if self.peers.remote != replacement.peers.remote
+            || !old.matches_peers(replacement.peers.initiator, replacement.peers.responder)
+            || old.app_id != new.app_id
+            || old.app_scope != new.app_scope
+            || old.binding != new.binding
+            || old.app_claims != new.app_claims
+            || new.policy_epoch < old.policy_epoch
+        {
+            return Err(deny(
+                "reconnected transport changes the authenticated business scope",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_flag(&self, flag: TicketFlags) -> Result<(), PathError> {
+        if self.ticket.payload.flags.contains(flag) {
+            Ok(())
+        } else {
+            Err(deny(
+                "required transport capability missing from signed ticket",
+            ))
+        }
+    }
+
+    fn verify_identity(
+        &self,
+        ticket: &SignedTicket,
+        authorizer: &dyn SessionAuthorizer,
+    ) -> Result<(), PathError> {
+        self.version.require(ticket.payload.version)?;
+        let PeerPair {
+            initiator,
+            responder,
+            remote,
+        } = self.peers;
+        if initiator == responder
+            || (remote != initiator && remote != responder)
+            || !ticket.payload.matches_peers(initiator, responder)
+        {
+            return Err(deny(
+                "authenticated transport peers do not match the ticket",
+            ));
+        }
+        ticket
+            .payload
+            .validate_window()
+            .map_err(|err| deny(err.to_string()))?;
+        match authorizer.authorize(ticket, remote) {
+            AuthDecision::Allow => Ok(()),
+            AuthDecision::Deny { reason } => Err(PathError::AuthorizationDenied {
+                code: AppErrorCode::PolicyDenied,
+                reason,
+            }),
+        }
+    }
+
+    fn check_ticket(
+        &self,
+        ticket: &SignedTicket,
+        now_unix_secs: i64,
+        policy: &dyn PolicyGuard,
+    ) -> Result<(), PathError> {
+        let p = &ticket.payload;
+        if !p.is_active_at(now_unix_secs) {
+            return Err(deny(
+                "ticket is outside the short business authorization window",
+            ));
+        }
+        if p.policy_epoch < self.min_policy_epoch {
+            return Err(deny("ticket policy epoch is below the local minimum"));
+        }
+        check_policy(ticket, policy)
+    }
+}
+
+pub(crate) fn check_policy(
+    ticket: &SignedTicket,
+    policy: &dyn PolicyGuard,
+) -> Result<(), PathError> {
+    permit(policy.check_ticket(ticket))?;
+    if let Some(binding) = &ticket.payload.binding {
+        permit(policy.check_content(&binding.content_id))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn deny(reason: impl Into<String>) -> PathError {
+    PathError::AuthorizationDenied {
+        code: AppErrorCode::PolicyDenied,
+        reason: reason.into(),
+    }
+}
+
+fn permit(decision: PolicyDecision) -> Result<(), PathError> {
+    match decision {
+        PolicyDecision::Allow => Ok(()),
+        PolicyDecision::Deny { code, reason } => {
+            Err(PathError::AuthorizationDenied { code, reason })
+        }
+    }
+}

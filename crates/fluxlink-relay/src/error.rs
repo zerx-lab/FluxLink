@@ -6,6 +6,20 @@ pub enum RelayError {
     /// Underlying wire or cryptographic verification error.
     #[error("protocol error: {0}")]
     Proto(#[from] ProtoError),
+    #[error("no current, complete signed policy snapshot")]
+    PolicyUnavailable,
+    #[error("policy sequence gap: a new snapshot is required")]
+    PolicyGap,
+    #[error("relay target, instance, identities, or capabilities do not match")]
+    Unauthorized,
+    #[error("relay address change requires a fresh, validated control path")]
+    UnconfirmedAddress,
+    #[error("ticket quota or expiry changed without issuing a new ticket ID")]
+    ConflictingLease,
+    #[error("ticket already has a live relay session")]
+    TicketInUse,
+    #[error("relay clock moved backwards")]
+    ClockRollback,
     /// Per-hop 8-byte keyed BLAKE3 authentication tag failed verification (zero quota deducted).
     #[error("invalid 0x0C keyed BLAKE3 authentication tag")]
     InvalidMacTag,

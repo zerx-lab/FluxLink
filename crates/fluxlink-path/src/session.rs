@@ -1,14 +1,18 @@
-use fluxlink_sock::TransportMode;
+use std::time::{Duration, Instant};
 
-use crate::PathError;
+use fluxlink_proto::ticket::{SignedTicket, TicketFlags};
+use fluxlink_proto::wire::MAX_RELAY_INNER_PAYLOAD;
+use fluxlink_sock::{NetworkPolicy, TransportMode};
+
+use crate::authorization::deny;
+use crate::{PathError, PolicyGuard, SessionAuthorization, SessionAuthorizer};
 
 /// Relay/direct lifecycle strategy for a `PeerConn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionPolicy {
     /// Short-lived transfer session (e.g. P2SP): closes Path 0 relay immediately once direct Path 1 succeeds.
     Ephemeral,
-    /// Long-lived interactive session (e.g. `DeviceLink` / Mesh): demotes Path 0 relay to
-    /// `PathStatus::Backup` (zero idle traffic, instant failover on direct drop, online ticket refresh).
+    /// Long-lived session that keeps a recently validated relay as standby.
     Persistent,
 }
 
@@ -17,26 +21,433 @@ pub enum SessionPolicy {
 pub enum PathStatus {
     /// Actively carrying data traffic.
     Active,
-    /// Standby hot-backup path (`Persistent` relay) carrying zero idle traffic until failover.
+    /// Standby relay carrying maintenance traffic until takeover.
     Backup,
     /// Path closed and reclaimed.
     Closed,
 }
 
+/// A concrete route, including the egress distinction for QUIC relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnectionPath {
+    /// Direct QUIC over native UDP.
+    Direct,
+    /// QUIC over the native UDP relay.
+    UdpRelay,
+    /// QUIC over the host's approved non-UDP relay.
+    HostedRelay,
+    /// Independent authenticated TCP transport.
+    TcpFallback,
+}
+
+impl ConnectionPath {
+    /// Application-facing transport mode.
+    pub const fn mode(self) -> TransportMode {
+        match self {
+            Self::Direct => TransportMode::QuicDirect,
+            Self::UdpRelay | Self::HostedRelay => TransportMode::Relay,
+            Self::TcpFallback => TransportMode::TcpFallback,
+        }
+    }
+
+    fn check(
+        self,
+        network: &dyn NetworkPolicy,
+        auth: &SessionAuthorization,
+    ) -> Result<(), PathError> {
+        if matches!(self, Self::Direct | Self::UdpRelay) && !network.allow_native_udp() {
+            return Err(PathError::NativeUdpForbidden);
+        }
+        match self {
+            Self::Direct => Ok(()),
+            Self::UdpRelay => auth.require_flag(TicketFlags::ALLOW_RELAY_DATA),
+            Self::HostedRelay => auth
+                .require_flag(TicketFlags::ALLOW_TCP_FALLBACK.union(TicketFlags::ALLOW_RELAY_DATA)),
+            Self::TcpFallback => auth.require_flag(TicketFlags::ALLOW_TCP_FALLBACK),
+        }
+    }
+
+    fn datagram_limit(self, negotiated: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Direct => negotiated,
+            // Longest short-header overhead and DATAGRAM frame metadata fit in this reserve.
+            Self::UdpRelay | Self::HostedRelay => {
+                negotiated.map(|limit| limit.min(MAX_RELAY_INNER_PAYLOAD.saturating_sub(48)))
+            }
+            Self::TcpFallback => None,
+        }
+        .filter(|limit| *limit > 0)
+    }
+}
+
 /// Observable path state transition emitted by `PeerConn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PathEvent {
-    /// Direct path validated and promoted to primary transport.
-    DirectPromoted {
-        /// Active transport mode after promotion.
-        mode: TransportMode,
-    },
-    /// Direct path degraded or dropped; traffic seamlessly failed over to backup relay.
+    /// A validated direct path took over inside the same QUIC connection.
+    DirectPromoted,
+    /// The still-fresh relay path took over inside the same QUIC connection.
     FallbackToBackupRelay,
-    /// Runtime UDP `QoS` detector triggered single-connection port migration or IPv6 switch.
-    QosEscapeTriggered,
-    /// Connection path terminated.
-    PathClosed,
+    /// The old transport was retired. Pending business requests require explicit recovery.
+    ReconnectRequired(Reconnect),
+    /// The replacement transport is admitted. Application streams can now be reopened.
+    Reconnected(Reconnect),
+    /// The live application DATAGRAM payload limit changed.
+    DatagramLimitChanged(Option<usize>),
+}
+
+/// Identifies the replacement connection a host is required to dial and authenticate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Reconnect {
+    /// New application transport generation.
+    pub generation: u64,
+    /// Policy-approved route to establish.
+    pub route: ConnectionPath,
+}
+
+/// Opaque correlation token for the host's authenticated backup-health check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BackupProbe(u64);
+
+#[derive(Debug)]
+struct Backup {
+    route: ConnectionPath,
+    datagram_limit: Option<usize>,
+    validated_at: Instant,
+    next_check: Instant,
+    pending: Option<(BackupProbe, Instant)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionState {
+    Connected,
+    Disconnected,
+    Reconnecting,
+}
+
+/// Library state for an authenticated peer connection driven by the host's transport callbacks.
+/// The host owns the real connection, path failover and cancellation of its underlying streams.
+#[derive(Debug)]
+pub struct PeerConn {
+    config: PeerConnConfig,
+    auth: SessionAuthorization,
+    active: Reconnect,
+    state: ConnectionState,
+    datagram_limit: Option<usize>,
+    backup: Option<Backup>,
+    probe_sequence: u64,
+}
+
+const BACKUP_PROBE_INTERVAL: Duration = Duration::from_secs(15);
+const BACKUP_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+impl PeerConn {
+    /// Starts a session after the host has completed authenticated transport establishment.
+    pub fn new(
+        config: PeerConnConfig,
+        auth: SessionAuthorization,
+        route: ConnectionPath,
+        negotiated_datagram_limit: Option<usize>,
+        now_unix_secs: i64,
+        network: &dyn NetworkPolicy,
+        policy: &dyn PolicyGuard,
+    ) -> Result<Self, PathError> {
+        config.validate()?;
+        let ticket = auth.check(now_unix_secs, policy)?;
+        if ticket.payload.policy_epoch < config.min_policy_epoch {
+            return Err(deny("ticket policy epoch is below the connection minimum"));
+        }
+        route.check(network, &auth)?;
+        Ok(Self {
+            config,
+            auth,
+            active: Reconnect {
+                generation: 0,
+                route,
+            },
+            state: ConnectionState::Connected,
+            datagram_limit: route.datagram_limit(negotiated_datagram_limit),
+            backup: None,
+            probe_sequence: 0,
+        })
+    }
+
+    /// Current bonded business lease. The host can renew it over its authenticated control channel.
+    pub const fn authorization(&self) -> &SessionAuthorization {
+        &self.auth
+    }
+
+    /// Business ticket renewal does not touch the active or standby relay allocation.
+    pub fn renew_authorization(
+        &mut self,
+        generation: u64,
+        replacement: SignedTicket,
+        now_unix_secs: i64,
+        authorizer: &dyn SessionAuthorizer,
+        policy: &dyn PolicyGuard,
+    ) -> Result<(), PathError> {
+        self.ensure_active(generation)?;
+        self.auth
+            .renew(replacement, now_unix_secs, authorizer, policy)
+    }
+
+    /// Generation and route that are currently accepting application operations.
+    pub const fn active(&self) -> Option<Reconnect> {
+        if matches!(self.state, ConnectionState::Connected) {
+            Some(self.active)
+        } else {
+            None
+        }
+    }
+
+    /// Current path status pair (active route, retained relay standby slot).
+    pub fn status(&self) -> (PathStatus, PathStatus) {
+        (
+            if matches!(self.state, ConnectionState::Connected) {
+                PathStatus::Active
+            } else {
+                PathStatus::Closed
+            },
+            if self.backup.is_some() {
+                PathStatus::Backup
+            } else {
+                PathStatus::Closed
+            },
+        )
+    }
+
+    /// Current live application DATAGRAM size. Query again after any path event or MTU change.
+    pub const fn max_datagram_size(&self) -> Option<usize> {
+        self.datagram_limit
+    }
+
+    /// Admits a stream operation/chunk only for a live generation and current business lease.
+    pub fn check_business(
+        &self,
+        generation: u64,
+        now_unix_secs: i64,
+        network: &dyn NetworkPolicy,
+        policy: &dyn PolicyGuard,
+    ) -> Result<(), PathError> {
+        self.ensure_active(generation)?;
+        self.auth.check(now_unix_secs, policy)?;
+        self.active.route.check(network, &self.auth)
+    }
+
+    /// Dispatches a validated DATAGRAM to the active transport. The callback should return any
+    /// underlying QUIC error (including an MTU or availability change while sending).
+    pub fn send_datagram(
+        &self,
+        generation: u64,
+        size: usize,
+        now_unix_secs: i64,
+        network: &dyn NetworkPolicy,
+        policy: &dyn PolicyGuard,
+        send: impl FnOnce() -> Result<(), PathError>,
+    ) -> Result<(), PathError> {
+        self.check_business(generation, now_unix_secs, network, policy)?;
+        let max = self.datagram_limit.ok_or(PathError::DatagramsUnavailable)?;
+        if size > max {
+            return Err(PathError::DatagramTooLarge { size, max });
+        }
+        send()
+    }
+
+    /// Updates the active path's capacity with the host's current QUIC/path limit.
+    pub fn update_datagram_limit(
+        &mut self,
+        generation: u64,
+        negotiated: Option<usize>,
+    ) -> Result<Option<PathEvent>, PathError> {
+        self.ensure_active(generation)?;
+        let limit = self.active.route.datagram_limit(negotiated);
+        if limit == self.datagram_limit {
+            return Ok(None);
+        }
+        self.datagram_limit = limit;
+        Ok(Some(PathEvent::DatagramLimitChanged(limit)))
+    }
+
+    /// Records a verified same-QUIC direct path promotion. The host performs the actual `noq`
+    /// path update and has already confirmed the direct path and any retained relay.
+    pub fn direct_promoted(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        direct_datagram_limit: Option<usize>,
+        keep_validated_relay: bool,
+        network: &dyn NetworkPolicy,
+    ) -> Result<PathEvent, PathError> {
+        self.ensure_active(generation)?;
+        ConnectionPath::Direct.check(network, &self.auth)?;
+        let route = self.active.route;
+        if route.mode() != TransportMode::Relay {
+            return Err(PathError::InvalidPathState);
+        }
+        self.backup =
+            if keep_validated_relay && self.config.session_policy == SessionPolicy::Persistent {
+                Some(Backup {
+                    route,
+                    datagram_limit: self.datagram_limit,
+                    validated_at: now,
+                    next_check: deadline(now, BACKUP_PROBE_INTERVAL)?,
+                    pending: None,
+                })
+            } else {
+                None
+            };
+        self.active.route = ConnectionPath::Direct;
+        self.datagram_limit = ConnectionPath::Direct.datagram_limit(direct_datagram_limit);
+        Ok(PathEvent::DirectPromoted)
+    }
+
+    /// Issues a maintenance action when a standby health validation is due. The host sends it
+    /// on that specific path via its existing authenticated transport and reports the outcome.
+    /// An overdue response invalidates standby eligibility until the path is revalidated.
+    pub fn next_backup_probe(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        now_unix_secs: i64,
+        network: &dyn NetworkPolicy,
+        policy: &dyn PolicyGuard,
+    ) -> Result<Option<BackupProbe>, PathError> {
+        self.ensure_active(generation)?;
+        let Some(backup) = &mut self.backup else {
+            return Ok(None);
+        };
+        self.auth.check(now_unix_secs, policy)?;
+        backup.route.check(network, &self.auth)?;
+        if backup.pending.is_some_and(|(_, expires)| now < expires) || now < backup.next_check {
+            return Ok(None);
+        }
+        let next_check = deadline(now, BACKUP_PROBE_INTERVAL)?;
+        let expires = deadline(now, BACKUP_PROBE_TIMEOUT)?;
+        self.probe_sequence = self
+            .probe_sequence
+            .checked_add(1)
+            .ok_or(PathError::InvalidPathState)?;
+        let probe = BackupProbe(self.probe_sequence);
+        backup.next_check = next_check;
+        backup.pending = Some((probe, expires));
+        Ok(Some(probe))
+    }
+
+    /// Records a timely authenticated response on the actual standby data path.
+    pub fn confirm_backup(
+        &mut self,
+        generation: u64,
+        probe: BackupProbe,
+        now: Instant,
+        negotiated_datagram_limit: Option<usize>,
+    ) -> Result<(), PathError> {
+        self.ensure_active(generation)?;
+        let backup = self.backup.as_mut().ok_or(PathError::InvalidPathState)?;
+        let Some((pending, expires)) = backup.pending else {
+            return Err(PathError::StaleConnection);
+        };
+        let started_at = expires
+            .checked_sub(BACKUP_PROBE_TIMEOUT)
+            .ok_or(PathError::InvalidPathState)?;
+        if pending != probe || now >= expires || now < started_at {
+            return Err(PathError::StaleConnection);
+        }
+        backup.pending = None;
+        backup.validated_at = now;
+        backup.datagram_limit = backup.route.datagram_limit(negotiated_datagram_limit);
+        Ok(())
+    }
+
+    /// Promotes a fresh relay after the host reports direct path loss.
+    /// The activation callback must confirm the actual relay allocation and update the QUIC path.
+    pub fn takeover_backup(
+        &mut self,
+        generation: u64,
+        now: Instant,
+        now_unix_secs: i64,
+        network: &dyn NetworkPolicy,
+        policy: &dyn PolicyGuard,
+        activate: impl FnOnce(ConnectionPath) -> Result<(), PathError>,
+    ) -> Result<PathEvent, PathError> {
+        self.ensure_active(generation)?;
+        let backup = self.backup.as_ref().ok_or(PathError::InvalidPathState)?;
+        self.auth.check(now_unix_secs, policy)?;
+        backup.route.check(network, &self.auth)?;
+        if backup.pending.is_some_and(|(_, expires)| now >= expires)
+            || now
+                .checked_duration_since(backup.validated_at)
+                .is_none_or(|age| age >= BACKUP_PROBE_INTERVAL + BACKUP_PROBE_TIMEOUT)
+        {
+            return Err(PathError::InvalidPathState);
+        }
+        activate(backup.route)?;
+        self.active.route = backup.route;
+        self.datagram_limit = backup.datagram_limit;
+        self.backup = None;
+        Ok(PathEvent::FallbackToBackupRelay)
+    }
+
+    /// Stops admissions when the transport is lost and immediate takeover is unavailable.
+    pub fn mark_disconnected(&mut self, generation: u64) -> Result<(), PathError> {
+        self.ensure_active(generation)?;
+        self.state = ConnectionState::Disconnected;
+        self.datagram_limit = None;
+        self.backup = None;
+        Ok(())
+    }
+
+    /// Retires the current generation. The caller cancels old streams and restores only
+    /// application checkpoints whose semantics permit retry.
+    pub fn begin_reconnect(
+        &mut self,
+        route: ConnectionPath,
+        network: &dyn NetworkPolicy,
+    ) -> Result<PathEvent, PathError> {
+        route.check(network, &self.auth)?;
+        let generation = self
+            .active
+            .generation
+            .checked_add(1)
+            .ok_or(PathError::InvalidPathState)?;
+        self.active = Reconnect { generation, route };
+        self.state = ConnectionState::Reconnecting;
+        self.datagram_limit = None;
+        self.backup = None;
+        Ok(PathEvent::ReconnectRequired(self.active))
+    }
+
+    /// Admits a freshly authenticated replacement transport with a matching version and peer pair.
+    pub fn finish_reconnect(
+        &mut self,
+        attempt: Reconnect,
+        replacement: SessionAuthorization,
+        negotiated_datagram_limit: Option<usize>,
+        now_unix_secs: i64,
+        network: &dyn NetworkPolicy,
+        policy: &dyn PolicyGuard,
+    ) -> Result<PathEvent, PathError> {
+        if self.state != ConnectionState::Reconnecting || self.active != attempt {
+            return Err(PathError::StaleConnection);
+        }
+        self.auth.require_reconnect_scope(&replacement)?;
+        replacement.check(now_unix_secs, policy)?;
+        attempt.route.check(network, &replacement)?;
+        self.auth = replacement;
+        self.state = ConnectionState::Connected;
+        self.datagram_limit = attempt.route.datagram_limit(negotiated_datagram_limit);
+        Ok(PathEvent::Reconnected(attempt))
+    }
+
+    fn ensure_active(&self, generation: u64) -> Result<(), PathError> {
+        if self.state != ConnectionState::Connected || self.active.generation != generation {
+            Err(PathError::StaleConnection)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn deadline(now: Instant, delay: Duration) -> Result<Instant, PathError> {
+    now.checked_add(delay).ok_or(PathError::InvalidPathState)
 }
 
 /// Hardened quarantine limits enforced on direct-dial connections prior to Stream 0 Frame 0 ticket auth.
@@ -115,7 +526,7 @@ impl PeerConnConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{PeerConnConfig, QuarantineConfig};
 
     #[test]
     fn quarantine_invariants_reject_unsafe_settings() -> Result<(), Box<dyn std::error::Error>> {

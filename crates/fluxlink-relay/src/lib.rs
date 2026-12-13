@@ -1,4 +1,4 @@
-//! Shared stateless relay engine library for `FluxLink`.
+//! Shared relay engine with an in-memory ledger per control-plane activation.
 //!
 //! Consumed by both the standalone `fluxlink-rv` binary and `fluxlink-path`
 //! (when its optional `peer-relay` feature is enabled).
@@ -17,4 +17,4 @@ pub use audit::{AuditSink, NoopAuditSink, RelayAuditOutcome, RelayAuditRecord};
 pub use error::RelayError;
 pub use replay::{SeqReplayWindow, TicketReplayLedger};
 pub use revocation::RevocationStore;
-pub use session::{RelaySession, RelaySessionId, RelaySessionTable, SessionAttachRequest};
+pub use session::{RelaySessionId, RelaySessionTable, SessionAttachRequest};

@@ -1,11 +1,21 @@
 use std::net::SocketAddr;
 
 use bytes::{BufMut, Bytes, BytesMut};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+
+use crate::control::ContentId;
 
 use crate::ProtoError;
 
-const TICKET_SIGN_DOMAIN: &[u8] = b"fluxlink-ticket-v1";
+pub const PROTOCOL_VERSION: u8 = 2;
+const TICKET_SIGN_DOMAIN: &[u8] = b"fluxlink-ticket-v2";
+
+/// Signed governance keys independent of the host's private claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ContentBinding {
+    pub content_id: ContentId,
+    pub mapping_id: [u8; 16],
+}
 
 /// 32-byte Ed25519 public key identifying a peer endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -31,7 +41,7 @@ pub struct AuditTraceId(pub [u8; 16]);
 pub struct TicketFlags(u16);
 
 impl TicketFlags {
-    /// Allow relay forwarding of application data (when unset, control/handshake only).
+    /// Permit opaque payload forwarding. Without this bit only control RPCs are permitted.
     pub const ALLOW_RELAY_DATA: Self = Self(1 << 0);
     /// Allow online ticket/quota refresh for persistent sessions.
     pub const ALLOW_REFRESH: Self = Self(1 << 1);
@@ -120,6 +130,10 @@ pub struct TicketPayload {
     pub responder_pk: PeerId,
     /// Single bound relay target.
     pub relay_target: RelayTarget,
+    /// Fresh activation ID allocated by the control plane per ledger lifetime.
+    pub relay_instance: [u8; 16],
+    /// Mandatory for P2SP. Neither URLs nor opaque claims are parsed by relays.
+    pub binding: Option<ContentBinding>,
     /// Hard relay byte quota enforced by the relay ledger.
     pub relay_quota_bytes: u64,
     /// Maximum punch probe budget allowed for this session.
@@ -136,8 +150,18 @@ pub struct TicketPayload {
 
 impl TicketPayload {
     /// Validates structural invariants of the ticket validity window.
-    pub const fn validate_window(&self) -> Result<(), ProtoError> {
-        if self.expires_at <= self.issued_at {
+    pub fn validate_window(&self) -> Result<(), ProtoError> {
+        if self.version != PROTOCOL_VERSION {
+            return Err(ProtoError::UnsupportedVersion(self.version));
+        }
+        if self.relay_instance == [0; 16]
+            || (self.app_scope == 1 && self.binding.is_none())
+            || matches!(self.binding, Some(b) if b.mapping_id == [0; 16])
+        {
+            return Err(ProtoError::MissingBinding);
+        }
+        if self.expires_at <= self.issued_at || self.expires_at.saturating_sub(self.issued_at) > 300
+        {
             return Err(ProtoError::InvalidTicketWindow {
                 issued_at: self.issued_at,
                 expires_at: self.expires_at,
@@ -202,6 +226,14 @@ impl TicketPayload {
                 }
             }
         }
+        buf.put_slice(&self.relay_instance);
+        if let Some(binding) = self.binding {
+            buf.put_u8(1);
+            buf.put_slice(&binding.content_id.encode());
+            buf.put_slice(&binding.mapping_id);
+        } else {
+            buf.put_u8(0);
+        }
         buf.put_u64(self.relay_quota_bytes);
         buf.put_u16(self.punch_budget);
         buf.put_i64(self.issued_at);
@@ -240,13 +272,18 @@ impl SignedTicket {
         }
     }
 
+    /// Accepts the issuer's pinned Ed25519 verification key in its wire representation.
+    pub fn verify_key_bytes(&self, key: &[u8; 32]) -> Result<(), ProtoError> {
+        self.verify(&VerifyingKey::from_bytes(key).map_err(|_| ProtoError::InvalidSignature)?)
+    }
+
     /// Verifies ticket window invariants and the Ed25519 signature offline.
     pub fn verify(&self, verifying_key: &VerifyingKey) -> Result<(), ProtoError> {
         self.payload.validate_window()?;
         let msg = self.payload.canonical_sign_bytes(&self.key_id);
         let sig = Signature::from_bytes(&self.signature);
         verifying_key
-            .verify(&msg, &sig)
+            .verify_strict(&msg, &sig)
             .map_err(|_| ProtoError::InvalidSignature)
     }
 }
@@ -257,7 +294,15 @@ mod tests {
 
     fn sample_payload(flags: TicketFlags) -> TicketPayload {
         TicketPayload {
-            version: 1,
+            version: PROTOCOL_VERSION,
+            relay_instance: [3; 16],
+            binding: Some(ContentBinding {
+                content_id: ContentId {
+                    blake3_root_hash: [4; 32],
+                    total_bytes: 64,
+                },
+                mapping_id: [5; 16],
+            }),
             ticket_id: TicketId([1u8; 16]),
             audit_trace_id: AuditTraceId([2u8; 16]),
             app_id: 1,
@@ -278,9 +323,9 @@ mod tests {
     }
 
     #[test]
-    fn ticket_flags_reject_unknown_bits() {
+    fn ticket_flags_reject_unknown_bits() -> Result<(), Box<dyn std::error::Error>> {
         let valid = TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_ROLE_REVERSAL);
-        assert_eq!(TicketFlags::from_bits_strict(valid.bits()), Ok(valid));
+        assert_eq!(TicketFlags::from_bits_strict(valid.bits())?, valid);
         assert!(valid.contains(TicketFlags::ALLOW_RELAY_DATA));
         assert!(!valid.contains(TicketFlags::ALLOW_BIRTHDAY));
 
@@ -288,6 +333,7 @@ mod tests {
             TicketFlags::from_bits_strict(1 << 15),
             Err(ProtoError::UnknownTicketFlags { raw: 1 << 15 })
         );
+        Ok(())
     }
 
     #[test]
@@ -302,6 +348,32 @@ mod tests {
         );
         signed.verify(&verifying_key)?;
 
+        signed.payload.version = 1;
+        assert_eq!(
+            signed.verify(&verifying_key),
+            Err(ProtoError::UnsupportedVersion(1))
+        );
+        signed.payload.version = PROTOCOL_VERSION;
+        signed.payload.relay_instance = [8; 16];
+        assert_eq!(
+            signed.verify(&verifying_key),
+            Err(ProtoError::InvalidSignature)
+        );
+        signed.payload.relay_instance = [3; 16];
+        let binding = signed.payload.binding.take().ok_or("missing binding")?;
+        assert_eq!(
+            signed.verify(&verifying_key),
+            Err(ProtoError::MissingBinding)
+        );
+        signed.payload.binding = Some(ContentBinding {
+            mapping_id: [9; 16],
+            ..binding
+        });
+        assert_eq!(
+            signed.verify(&verifying_key),
+            Err(ProtoError::InvalidSignature)
+        );
+        signed.payload.binding = Some(binding);
         // Tampering with quota or key_id must fail Ed25519 verification.
         signed.payload.relay_quota_bytes = 999_999;
         assert_eq!(

@@ -62,6 +62,7 @@ struct TicketQuotaState {
     expires_at: i64,
     quota_bytes: u64,
     used_bytes: u64,
+    attached: bool,
 }
 
 /// Bounded in-memory TTL ledger keyed by [`TicketId`] that prevents cross-reconnect quota overspend.
@@ -98,17 +99,61 @@ impl TicketReplayLedger {
         before.saturating_sub(self.entries.len())
     }
 
-    /// Charges `charge_bytes` against `ticket_id`, returning remaining quota bytes.
-    ///
-    /// Reconnections presenting the same `ticket_id` share cumulative `used_bytes`.
-    pub fn charge(
+    pub(crate) fn charged_tickets(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.used_bytes > 0)
+            .count()
+    }
+
+    /// Reserve one slot without billing any bytes. A ticket can own one live session.
+    pub(crate) fn reserve(
         &mut self,
         ticket_id: TicketId,
         expires_at: i64,
         quota_bytes: u64,
-        charge_bytes: u64,
+        now: i64,
+    ) -> Result<(), RelayError> {
+        if quota_bytes == 0 {
+            return Err(RelayError::QuotaExhausted {
+                remaining: 0,
+                requested: 1,
+            });
+        }
+        let state = self.entry(ticket_id, expires_at, quota_bytes, now)?;
+        if state.attached {
+            return Err(RelayError::TicketInUse);
+        }
+        if state.used_bytes >= state.quota_bytes {
+            return Err(RelayError::QuotaExhausted {
+                remaining: 0,
+                requested: 1,
+            });
+        }
+        state.attached = true;
+        Ok(())
+    }
+
+    /// Unused reservations are recoverable. Spent quota survives until expiry.
+    pub(crate) fn release(&mut self, ticket_id: TicketId) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            self.entries.entry(ticket_id)
+        {
+            if entry.get().used_bytes == 0 {
+                entry.remove();
+            } else {
+                entry.get_mut().attached = false;
+            }
+        }
+    }
+
+    fn entry(
+        &mut self,
+        ticket_id: TicketId,
+        expires_at: i64,
+        quota_bytes: u64,
         now_unix_secs: i64,
-    ) -> Result<u64, RelayError> {
+    ) -> Result<&mut TicketQuotaState, RelayError> {
         if now_unix_secs >= expires_at {
             return Err(RelayError::TicketExpired {
                 expires_at,
@@ -116,7 +161,7 @@ impl TicketReplayLedger {
             });
         }
 
-        if !self.entries.contains_key(&ticket_id) && self.entries.len() >= self.max_entries {
+        if self.entries.len() >= self.max_entries && !self.entries.contains_key(&ticket_id) {
             let _ = self.prune_expired(now_unix_secs);
             if self.entries.len() >= self.max_entries {
                 return Err(RelayError::LedgerCapacityExceeded {
@@ -129,8 +174,26 @@ impl TicketReplayLedger {
             expires_at,
             quota_bytes,
             used_bytes: 0,
+            attached: false,
         });
 
+        if state.expires_at != expires_at || state.quota_bytes != quota_bytes {
+            return Err(RelayError::ConflictingLease);
+        }
+        Ok(state)
+    }
+
+    /// Charges `charge_bytes` against `ticket_id`, returning remaining quota bytes.
+    /// Reconnections presenting the same `ticket_id` share cumulative `used_bytes`.
+    pub fn charge(
+        &mut self,
+        ticket_id: TicketId,
+        expires_at: i64,
+        quota_bytes: u64,
+        charge_bytes: u64,
+        now_unix_secs: i64,
+    ) -> Result<u64, RelayError> {
+        let state = self.entry(ticket_id, expires_at, quota_bytes, now_unix_secs)?;
         let remaining = state.quota_bytes.saturating_sub(state.used_bytes);
         if charge_bytes > remaining {
             return Err(RelayError::QuotaExhausted {
@@ -185,6 +248,10 @@ mod tests {
                 remaining: 400,
                 requested: 500,
             })
+        );
+        assert_eq!(
+            ledger.charge(t1, 1200, 1000, 100, 910),
+            Err(RelayError::ConflictingLease)
         );
         // Capacity full while t1 is active.
         assert_eq!(

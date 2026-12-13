@@ -4,7 +4,7 @@ use fluxlink_proto::ticket::PeerId;
 use noq::{EndpointConfig, IdleTimeout, TransportConfig};
 use rustls::pki_types::ServerName;
 
-use crate::PathError;
+use crate::{PathError, QUIC_ALPN};
 
 /// Default maximum idle timeout for `FluxLink` QUIC connections (60 seconds).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
@@ -42,8 +42,21 @@ pub fn build_transport_config(enable_datagrams: bool) -> Result<TransportConfig,
         cfg.datagram_send_buffer_size(DEFAULT_DATAGRAM_SEND_BUF);
     } else {
         cfg.datagram_receive_buffer_size(None);
+        cfg.datagram_send_buffer_size(0);
     }
     Ok(cfg)
+}
+
+/// Sets the v2 ALPN on the host's QUIC TLS client config. App data starts after authentication.
+pub fn configure_client_tls(config: &mut rustls::ClientConfig) {
+    config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    config.enable_early_data = false;
+}
+
+/// Sets the v2 ALPN on the host's QUIC TLS server config and rejects early application data.
+pub fn configure_server_tls(config: &mut rustls::ServerConfig) {
+    config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    config.max_early_data_size = 0;
 }
 
 /// Builds the deterministic RFC 7250 Raw Public Key placeholder SNI (`<hex>.rpk.fluxlink.invalid`)
@@ -52,7 +65,7 @@ pub fn rpk_sni_for_peer(peer_id: PeerId) -> Result<ServerName<'static>, PathErro
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut sni = String::with_capacity(32 + ".rpk.fluxlink.invalid".len());
     // Encode the first 16 bytes (32 hex chars, well within 63-byte DNS label limit).
-    for &byte in &peer_id.as_bytes()[..16] {
+    for &byte in peer_id.as_bytes().iter().take(16) {
         let hi = usize::from(byte >> 4);
         let lo = usize::from(byte & 0x0F);
         if let (Some(&c1), Some(&c2)) = (HEX.get(hi), HEX.get(lo)) {
@@ -68,7 +81,9 @@ pub fn rpk_sni_for_peer(peer_id: PeerId) -> Result<ServerName<'static>, PathErro
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use fluxlink_proto::ticket::PeerId;
+
+    use super::{build_endpoint_config, build_transport_config, rpk_sni_for_peer};
 
     #[test]
     fn endpoint_config_and_rpk_sni_are_valid() -> Result<(), Box<dyn std::error::Error>> {

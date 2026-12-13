@@ -12,6 +12,8 @@ pub enum AppErrorCode {
     ContentRevoked = 0x464C_0002,
     /// Rejected due to stale `policy_epoch`, missing authorization, or policy denial.
     PolicyDenied = 0x464C_0003,
+    /// The source mapping is revoked. Other mappings of the same content remain independent.
+    MappingRevoked = 0x464C_0004,
 }
 
 impl AppErrorCode {
@@ -26,6 +28,7 @@ impl AppErrorCode {
             0x464C_0001 => Some(Self::LocalDataChanged),
             0x464C_0002 => Some(Self::ContentRevoked),
             0x464C_0003 => Some(Self::PolicyDenied),
+            0x464C_0004 => Some(Self::MappingRevoked),
             _ => None,
         }
     }
@@ -37,6 +40,7 @@ impl fmt::Display for AppErrorCode {
             Self::LocalDataChanged => f.write_str("ERR_LOCAL_DATA_CHANGED"),
             Self::ContentRevoked => f.write_str("ERR_CONTENT_REVOKED"),
             Self::PolicyDenied => f.write_str("ERR_POLICY_DENIED"),
+            Self::MappingRevoked => f.write_str("ERR_MAPPING_REVOKED"),
         }
     }
 }
@@ -85,7 +89,15 @@ pub enum ProtoError {
         /// Raw flag bits containing unsupported bits.
         raw: u16,
     },
-    /// Ticket timestamps are invalid (`expires_at <= issued_at`).
+    #[error("receipt is inconsistent with the authorized endpoints or content")]
+    InvalidReceipt,
+    #[error("reserved protocol field must be zero")]
+    NonzeroReserved,
+    #[error("unsupported protocol version {0}")]
+    UnsupportedVersion(u8),
+    #[error("missing relay instance or content binding")]
+    MissingBinding,
+    /// Ticket lifetime must be within 1..=300 seconds.
     #[error("invalid ticket validity window: issued_at={issued_at}, expires_at={expires_at}")]
     InvalidTicketWindow {
         /// Ticket issue timestamp (Unix seconds).

@@ -2,253 +2,262 @@ use std::collections::HashSet;
 
 use ed25519_dalek::VerifyingKey;
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{ContentId, PolicyAction, PolicyEnvelope, PolicyTarget, ResourceKey};
-use fluxlink_proto::ticket::{PeerId, SignedTicket};
+use fluxlink_proto::control::{
+    ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget,
+};
+use fluxlink_proto::ticket::{ContentBinding, SignedTicket, TicketPayload};
 
 use crate::RelayError;
 
-/// In-memory governance & hot-revocation store fed by monotonically sequenced `PolicyEnvelope`s.
-#[derive(Debug, Default)]
+/// A fresh signed snapshot is mandatory at startup and after any missing delta.
+#[derive(Debug)]
 pub struct RevocationStore {
-    last_sequence: u64,
-    min_policy_epoch: u64,
-    global_kill_switch: bool,
-    revoked_contents: HashSet<ContentId>,
-    revoked_peers: HashSet<PeerId>,
-    revoked_apps: HashSet<u32>,
-    revoked_key_ids: HashSet<String>,
-    revoked_resources: HashSet<ResourceKey>,
+    sequence: u64,
+    min_epoch: u64,
+    current: Option<PolicyRevision>,
+    revoked: HashSet<PolicyTarget>,
+    revoked_keys: HashSet<String>,
 }
 
 impl RevocationStore {
-    /// Creates an empty revocation store at sequence 0.
-    pub fn new() -> Self {
-        Self::default()
+    /// Supply the minimum snapshot revision from the authenticated activation or a durable checkpoint.
+    pub fn new(min_sequence: u64, min_epoch: u64) -> Self {
+        Self {
+            sequence: min_sequence.saturating_sub(1),
+            min_epoch,
+            current: None,
+            revoked: HashSet::new(),
+            revoked_keys: HashSet::new(),
+        }
     }
 
-    /// Returns the highest applied `PolicyEnvelope::sequence`.
     pub const fn last_sequence(&self) -> u64 {
-        self.last_sequence
+        self.sequence
     }
 
-    /// Returns the minimum accepted `TicketPayload::policy_epoch`.
-    pub const fn min_policy_epoch(&self) -> u64 {
-        self.min_policy_epoch
+    pub fn ensure_current(&self, now: i64) -> Result<(), RelayError> {
+        if self
+            .current
+            .is_some_and(|r| r.issued_at <= now && now < r.expires_at)
+        {
+            Ok(())
+        } else {
+            Err(RelayError::PolicyUnavailable)
+        }
     }
 
-    /// Returns `true` if the global emergency kill-switch is active.
-    pub const fn is_global_kill_switch_active(&self) -> bool {
-        self.global_kill_switch
-    }
-
-    /// Verifies `envelope`'s Ed25519 signature against `verifying_key` before applying it
-    /// with strict monotonic anti-rollback ordering.
+    /// The host selects a trusted governance key by `key_id`. Unauthenticated input never changes state.
     pub fn apply_verified_envelope(
         &mut self,
         envelope: PolicyEnvelope,
         verifying_key: &VerifyingKey,
+        now: i64,
     ) -> Result<(), RelayError> {
         envelope.verify(verifying_key)?;
-        self.apply_envelope(envelope)
-    }
-
-    /// Applies an already-verified [`PolicyEnvelope`] by ownership (zero deep-copy), enforcing
-    /// strict monotonic anti-rollback ordering.
-    pub fn apply_envelope(&mut self, envelope: PolicyEnvelope) -> Result<(), RelayError> {
-        if envelope.sequence <= self.last_sequence {
+        let r = envelope.revision;
+        if r.sequence <= self.sequence {
             return Err(RelayError::StalePolicyEnvelope {
-                current_sequence: self.last_sequence,
-                incoming_sequence: envelope.sequence,
+                current_sequence: self.sequence,
+                incoming_sequence: r.sequence,
             });
         }
-
-        self.last_sequence = envelope.sequence;
-        if envelope.min_policy_epoch > self.min_policy_epoch {
-            self.min_policy_epoch = envelope.min_policy_epoch;
+        if r.issued_at > now
+            || r.expires_at <= now
+            || r.expires_at.saturating_sub(r.issued_at) > 60
+            || r.min_policy_epoch < self.min_epoch
+        {
+            return Err(RelayError::PolicyUnavailable);
         }
-
+        if let Some(base) = r.base_sequence {
+            if base != self.sequence
+                || base.checked_add(1) != Some(r.sequence)
+                || self.ensure_current(now).is_err()
+            {
+                self.current = None;
+                // Resync must cover the highest authenticated revision already observed.
+                self.sequence = r.sequence.saturating_sub(1);
+                self.min_epoch = r.min_policy_epoch;
+                return Err(RelayError::PolicyGap);
+            }
+        } else {
+            self.revoked.clear();
+            self.revoked_keys.clear();
+        }
         for entry in envelope.entries {
-            match (entry.target, entry.action) {
-                (PolicyTarget::GlobalKillSwitch, PolicyAction::Revoke) => {
-                    self.global_kill_switch = true;
-                }
-                (PolicyTarget::GlobalKillSwitch, PolicyAction::Clear) => {
-                    self.global_kill_switch = false;
-                }
-                (PolicyTarget::Content(id), PolicyAction::Revoke) => {
-                    let _ = self.revoked_contents.insert(id);
-                }
-                (PolicyTarget::Content(id), PolicyAction::Clear) => {
-                    let _ = self.revoked_contents.remove(&id);
-                }
-                (PolicyTarget::Peer(peer), PolicyAction::Revoke) => {
-                    let _ = self.revoked_peers.insert(peer);
-                }
-                (PolicyTarget::Peer(peer), PolicyAction::Clear) => {
-                    let _ = self.revoked_peers.remove(&peer);
-                }
-                (PolicyTarget::AppId(app_id), PolicyAction::Revoke) => {
-                    let _ = self.revoked_apps.insert(app_id);
-                }
-                (PolicyTarget::AppId(app_id), PolicyAction::Clear) => {
-                    let _ = self.revoked_apps.remove(&app_id);
-                }
-                (PolicyTarget::SigningKeyId(key_id), PolicyAction::Revoke) => {
-                    let _ = self.revoked_key_ids.insert(key_id);
-                }
-                (PolicyTarget::SigningKeyId(key_id), PolicyAction::Clear) => {
-                    let _ = self.revoked_key_ids.remove(&key_id);
-                }
-                (PolicyTarget::ResourceKey(key), PolicyAction::Revoke) => {
-                    let _ = self.revoked_resources.insert(key);
-                }
-                (PolicyTarget::ResourceKey(key), PolicyAction::Clear) => {
-                    let _ = self.revoked_resources.remove(&key);
-                }
+            match entry.target {
+                PolicyTarget::SigningKeyId(id) => update(&mut self.revoked_keys, id, entry.action),
+                target => update(&mut self.revoked, target, entry.action),
             }
         }
-
+        self.sequence = r.sequence;
+        self.min_epoch = r.min_policy_epoch;
+        self.current = Some(r);
         Ok(())
     }
 
-    /// Evaluates whether `ticket` is currently permitted under active revocation and epoch rules.
-    pub fn check_ticket(&self, ticket: &SignedTicket) -> Result<(), RelayError> {
-        if self.global_kill_switch {
+    pub fn check_content(&self, id: ContentId, now: i64) -> Result<(), RelayError> {
+        self.ensure_current(now)?;
+        if self.revoked.contains(&PolicyTarget::GlobalKillSwitch)
+            || self.revoked.contains(&PolicyTarget::Content(id))
+        {
             return Err(RelayError::Revoked {
-                code: AppErrorCode::PolicyDenied,
-                reason: String::from("global kill-switch active"),
+                code: AppErrorCode::ContentRevoked,
+                reason: String::from("content unavailable"),
             });
         }
-        if ticket.payload.policy_epoch < self.min_policy_epoch {
+        Ok(())
+    }
+
+    pub fn check_binding(&self, binding: ContentBinding, now: i64) -> Result<(), RelayError> {
+        self.check_content(binding.content_id, now)?;
+        if self
+            .revoked
+            .contains(&PolicyTarget::Mapping(binding.mapping_id))
+        {
             return Err(RelayError::Revoked {
-                code: AppErrorCode::PolicyDenied,
-                reason: format!(
-                    "stale policy_epoch {} < min {}",
-                    ticket.payload.policy_epoch, self.min_policy_epoch
-                ),
+                code: AppErrorCode::MappingRevoked,
+                reason: String::from("mapping revoked"),
             });
         }
-        if self.revoked_key_ids.contains(&ticket.key_id) {
-            return Err(RelayError::Revoked {
-                code: AppErrorCode::PolicyDenied,
-                reason: format!("signing key_id {} revoked", ticket.key_id),
+        Ok(())
+    }
+
+    /// Policy evaluation only. Admission also verifies the ticket signature and local target.
+    pub fn check_ticket(&self, ticket: &SignedTicket, now: i64) -> Result<(), RelayError> {
+        self.check_lease(&ticket.payload, &ticket.key_id, now)
+    }
+
+    pub(crate) fn check_lease(
+        &self,
+        lease: &TicketPayload,
+        key_id: &str,
+        now: i64,
+    ) -> Result<(), RelayError> {
+        self.ensure_current(now)?;
+        if now < lease.issued_at {
+            return Err(RelayError::Unauthorized);
+        }
+        if now >= lease.expires_at {
+            return Err(RelayError::TicketExpired {
+                expires_at: lease.expires_at,
+                now,
             });
         }
-        if self.revoked_apps.contains(&ticket.payload.app_id) {
-            return Err(RelayError::Revoked {
-                code: AppErrorCode::PolicyDenied,
-                reason: format!("app_id {} revoked", ticket.payload.app_id),
-            });
+        if let Some(binding) = lease.binding {
+            self.check_binding(binding, now)?;
         }
-        if self.revoked_peers.contains(&ticket.payload.initiator_pk)
-            || self.revoked_peers.contains(&ticket.payload.responder_pk)
+        if lease.policy_epoch < self.min_epoch
+            || self.revoked_keys.contains(key_id)
+            || [
+                PolicyTarget::GlobalKillSwitch,
+                PolicyTarget::Ticket(lease.ticket_id),
+                PolicyTarget::Peer(lease.initiator_pk),
+                PolicyTarget::Peer(lease.responder_pk),
+                PolicyTarget::AppId(lease.app_id),
+            ]
+            .iter()
+            .any(|target| self.revoked.contains(target))
         {
             return Err(RelayError::Revoked {
                 code: AppErrorCode::PolicyDenied,
-                reason: String::from("peer public key revoked"),
+                reason: String::from("authorization revoked"),
             });
         }
         Ok(())
     }
+}
 
-    /// Returns `true` if `content_id` has been revoked.
-    pub fn is_content_revoked(&self, content_id: &ContentId) -> bool {
-        self.global_kill_switch || self.revoked_contents.contains(content_id)
-    }
-
-    /// Returns `true` if `peer_id` has been revoked.
-    pub fn is_peer_revoked(&self, peer_id: &PeerId) -> bool {
-        self.global_kill_switch || self.revoked_peers.contains(peer_id)
-    }
-
-    /// Returns `true` if `app_id` has been revoked.
-    pub fn is_app_revoked(&self, app_id: u32) -> bool {
-        self.global_kill_switch || self.revoked_apps.contains(&app_id)
+fn update<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, target: T, action: PolicyAction) {
+    match action {
+        PolicyAction::Revoke => {
+            set.insert(target);
+        }
+        PolicyAction::Clear => {
+            set.remove(&target);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use ed25519_dalek::SigningKey;
     use fluxlink_proto::ProtoError;
     use fluxlink_proto::control::RevocationEntry;
-    use fluxlink_proto::ticket::{AuditTraceId, RelayTarget, TicketFlags, TicketId, TicketPayload};
-
-    use super::*;
-
-    fn sample_ticket(policy_epoch: u64, app_id: u32) -> SignedTicket {
-        SignedTicket {
-            key_id: String::from("k1"),
-            payload: TicketPayload {
-                version: 1,
-                ticket_id: TicketId([1; 16]),
-                audit_trace_id: AuditTraceId([2; 16]),
-                app_id,
-                policy_epoch,
-                flags: TicketFlags::ALLOW_RELAY_DATA,
-                initiator_pk: PeerId([0xAA; 32]),
-                responder_pk: PeerId([0xBB; 32]),
-                relay_target: RelayTarget::Rv {
-                    rv_id: String::from("rv-1"),
-                },
-                relay_quota_bytes: 65_536,
-                punch_budget: 32,
-                issued_at: 100,
-                expires_at: 200,
-                app_scope: 1,
-                app_claims: Vec::new(),
-            },
-            signature: [0; 64],
-        }
-    }
 
     #[test]
-    fn revocation_store_verifies_ed25519_signature_and_monotonic_sequence()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let signing_key = SigningKey::from_bytes(&[0x19u8; 32]);
-        let verifying_key = signing_key.verifying_key();
-        let mut store = RevocationStore::new();
+    fn signed_snapshot_gap_expiry_and_recovery() -> Result<(), Box<dyn std::error::Error>> {
+        let signer = SigningKey::from_bytes(&[19; 32]);
+        let key = signer.verifying_key();
+        let mut store = RevocationStore::new(5, 10);
         let content = ContentId {
             blake3_root_hash: [0x99; 32],
             total_bytes: 4096,
         };
-
-        let make_signed = |sequence| {
+        let sign = |sequence, base_sequence, entries| {
             PolicyEnvelope::sign(
-                sequence,
-                10,
-                1000,
+                PolicyRevision {
+                    sequence,
+                    base_sequence,
+                    min_policy_epoch: 10,
+                    issued_at: 1000,
+                    expires_at: 1060,
+                },
+                entries,
+                "gov".into(),
+                &signer,
+            )
+        };
+        assert_eq!(
+            store.check_content(content, 1000),
+            Err(RelayError::PolicyUnavailable)
+        );
+        let mut forged = sign(5, None, vec![]);
+        forged.revision.expires_at = 1050;
+        assert_eq!(
+            store.apply_verified_envelope(forged, &key, 1000),
+            Err(RelayError::Proto(ProtoError::InvalidSignature))
+        );
+        assert!(matches!(
+            store.apply_verified_envelope(sign(4, None, vec![]), &key, 1000),
+            Err(RelayError::StalePolicyEnvelope { .. })
+        ));
+        store.apply_verified_envelope(sign(5, None, vec![]), &key, 1000)?;
+        store.check_content(content, 1000)?;
+        assert_eq!(
+            store.apply_verified_envelope(sign(7, Some(6), vec![]), &key, 1001),
+            Err(RelayError::PolicyGap)
+        );
+        assert_eq!(
+            store.check_content(content, 1001),
+            Err(RelayError::PolicyUnavailable)
+        );
+        store.apply_verified_envelope(
+            sign(
+                7,
+                None,
                 vec![RevocationEntry {
                     target: PolicyTarget::Content(content),
                     action: PolicyAction::Revoke,
-                    reason: String::from("takedown"),
+                    reason: "takedown".into(),
                 }],
-                String::from("gov-1"),
-                &signing_key,
-            )
-        };
-
-        // Forged signature must be rejected without advancing last_sequence.
-        let mut forged = make_signed(5);
-        forged.signature[0] ^= 0xFF;
-        assert_eq!(
-            store.apply_verified_envelope(forged, &verifying_key),
-            Err(RelayError::Proto(ProtoError::InvalidSignature))
-        );
-        assert_eq!(store.last_sequence(), 0);
-
-        store.apply_verified_envelope(make_signed(5), &verifying_key)?;
-        assert_eq!(
-            store.apply_verified_envelope(make_signed(5), &verifying_key),
-            Err(RelayError::StalePolicyEnvelope {
-                current_sequence: 5,
-                incoming_sequence: 5,
+            ),
+            &key,
+            1002,
+        )?;
+        assert!(matches!(
+            store.check_content(content, 1002),
+            Err(RelayError::Revoked {
+                code: AppErrorCode::ContentRevoked,
+                ..
             })
+        ));
+        store.apply_verified_envelope(sign(8, None, vec![]), &key, 1003)?;
+        store.check_content(content, 1059)?;
+        assert_eq!(
+            store.check_content(content, 1060),
+            Err(RelayError::PolicyUnavailable)
         );
-
-        assert!(store.is_content_revoked(&content));
-        assert!(store.check_ticket(&sample_ticket(9, 1)).is_err());
-        store.check_ticket(&sample_ticket(10, 1))?;
         Ok(())
     }
 }

@@ -1,4 +1,4 @@
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 
 use crate::ProtoError;
 
@@ -30,7 +30,7 @@ pub const RELAY_HEADER_LEN: usize = 17;
 /// Hard upper bound for the inner QUIC datagram carried inside a `0x0C` UDP relay packet.
 ///
 /// `1200 + 17 = 1217 <= 1232` (IPv6 minimum 1280B MTU minus 40B IPv6 + 8B UDP headers),
-/// ensuring zero fragmentation across IPv6-only, NAT64, and `PPPoE` links.
+/// assuming the baseline IPv6 and UDP headers without extra encapsulation.
 pub const MAX_RELAY_INNER_PAYLOAD: usize = 1200;
 
 const PROBE_MAC_DOMAIN: &[u8] = b"fluxlink-probe-v1";
@@ -151,10 +151,8 @@ impl ProbePacket {
         hasher.update(&session_tag);
         hasher.update(&seq_nonce.to_be_bytes());
         let hash = hasher.finalize();
-        let bytes = hash.as_bytes();
-        [
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
+        [b0, b1, b2, b3, b4, b5, b6, b7]
     }
 
     /// Constructs a MAC-authenticated 20-byte probe packet.
@@ -190,12 +188,12 @@ impl ProbePacket {
     /// Encodes the packet into its fixed 20-byte wire representation.
     pub fn encode(&self) -> [u8; PROBE_PACKET_LEN] {
         let mut out = [0u8; PROBE_PACKET_LEN];
-        let nonce = self.seq_nonce.to_be_bytes();
-        out[0] = self.kind.frame_byte();
-        out[1] = self.flags;
-        out[2..8].copy_from_slice(&self.session_tag);
-        out[8..12].copy_from_slice(&nonce);
-        out[12..20].copy_from_slice(&self.truncated_mac);
+        let mut dst = out.as_mut_slice();
+        dst.put_u8(self.kind.frame_byte());
+        dst.put_u8(self.flags);
+        dst.put_slice(&self.session_tag);
+        dst.put_u32(self.seq_nonce);
+        dst.put_slice(&self.truncated_mac);
         out
     }
 
@@ -212,7 +210,8 @@ impl ProbePacket {
             }
         })?;
 
-        let kind = match raw[0] {
+        let mut src = raw.as_slice();
+        let kind = match src.get_u8() {
             FRAME_PROBE_REQ => ProbeKind::Request,
             FRAME_PROBE_RESP => ProbeKind::Response,
             other => {
@@ -223,15 +222,16 @@ impl ProbePacket {
             }
         };
 
+        let flags = src.get_u8();
         let mut session_tag = [0u8; 6];
-        session_tag.copy_from_slice(&raw[2..8]);
-        let seq_nonce = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+        src.copy_to_slice(&mut session_tag);
+        let seq_nonce = src.get_u32();
         let mut truncated_mac = [0u8; 8];
-        truncated_mac.copy_from_slice(&raw[12..20]);
+        src.copy_to_slice(&mut truncated_mac);
 
         Ok(Self {
             kind,
-            flags: raw[1],
+            flags,
             session_tag,
             seq_nonce,
             truncated_mac,
@@ -267,10 +267,8 @@ impl RelayHeader {
         hasher.update(&seq.to_be_bytes());
         hasher.update(inner_payload);
         let hash = hasher.finalize();
-        let bytes = hash.as_bytes();
-        [
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
+        [b0, b1, b2, b3, b4, b5, b6, b7]
     }
 
     /// Verifies `self.tag` in constant time against `hop_key` and `inner_payload`.
@@ -306,10 +304,11 @@ impl RelayHeader {
     /// Encodes the 17-byte outer relay header.
     pub fn encode(&self) -> [u8; RELAY_HEADER_LEN] {
         let mut out = [0u8; RELAY_HEADER_LEN];
-        out[0] = FRAME_RELAY_DATA;
-        out[1..5].copy_from_slice(&self.session_id.to_be_bytes());
-        out[5..9].copy_from_slice(&self.seq.to_be_bytes());
-        out[9..17].copy_from_slice(&self.tag);
+        let mut dst = out.as_mut_slice();
+        dst.put_u8(FRAME_RELAY_DATA);
+        dst.put_u32(self.session_id);
+        dst.put_u32(self.seq);
+        dst.put_slice(&self.tag);
         out
     }
 
@@ -332,10 +331,12 @@ impl RelayHeader {
                 actual: head_slice.len(),
             })?;
 
-        if head[0] != FRAME_RELAY_DATA {
+        let mut src = head.as_slice();
+        let actual = src.get_u8();
+        if actual != FRAME_RELAY_DATA {
             return Err(ProtoError::UnexpectedFrameType {
                 expected: FRAME_RELAY_DATA,
-                actual: head[0],
+                actual,
             });
         }
         if payload.len() > MAX_RELAY_INNER_PAYLOAD {
@@ -345,10 +346,10 @@ impl RelayHeader {
             });
         }
 
-        let session_id = u32::from_be_bytes([head[1], head[2], head[3], head[4]]);
-        let seq = u32::from_be_bytes([head[5], head[6], head[7], head[8]]);
+        let session_id = src.get_u32();
+        let seq = src.get_u32();
         let mut tag = [0u8; 8];
-        tag.copy_from_slice(&head[9..17]);
+        src.copy_to_slice(&mut tag);
 
         Ok((
             Self {
@@ -378,12 +379,12 @@ impl NatProbePacket {
     /// Encodes the packet into its fixed 20-byte wire representation.
     pub fn encode(&self) -> [u8; PROBE_PACKET_LEN] {
         let mut out = [0u8; PROBE_PACKET_LEN];
-        out[0] = FRAME_NAT_PROBE;
-        out[1] = self.flags;
-        out[2] = 0;
-        out[3] = 0;
-        out[4..12].copy_from_slice(&self.challenge.to_be_bytes());
-        out[12..20].copy_from_slice(&self.auth_tag);
+        let mut dst = out.as_mut_slice();
+        dst.put_u8(FRAME_NAT_PROBE);
+        dst.put_u8(self.flags);
+        dst.put_u16(0);
+        dst.put_u64(self.challenge);
+        dst.put_slice(&self.auth_tag);
         out
     }
 
@@ -400,21 +401,24 @@ impl NatProbePacket {
             }
         })?;
 
-        if raw[0] != FRAME_NAT_PROBE {
+        let mut src = raw.as_slice();
+        let actual = src.get_u8();
+        if actual != FRAME_NAT_PROBE {
             return Err(ProtoError::UnexpectedFrameType {
                 expected: FRAME_NAT_PROBE,
-                actual: raw[0],
+                actual,
             });
         }
-
-        let challenge = u64::from_be_bytes([
-            raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
-        ]);
+        let flags = src.get_u8();
+        if src.get_u16() != 0 {
+            return Err(ProtoError::NonzeroReserved);
+        }
+        let challenge = src.get_u64();
         let mut auth_tag = [0u8; 8];
-        auth_tag.copy_from_slice(&raw[12..20]);
+        src.copy_to_slice(&mut auth_tag);
 
         Ok(Self {
-            flags: raw[1],
+            flags,
             challenge,
             auth_tag,
         })
@@ -426,7 +430,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_byte_classification_covers_all_rfc9443_buckets() {
+    fn first_byte_classification_covers_all_rfc9443_buckets()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let frame = RelayHeader::seal_frame(&[1; 32], 1, 1, &[192])?;
+        assert_eq!(
+            WireFirstByte::classify(*frame.first().ok_or("missing relay header")?),
+            WireFirstByte::RelayData
+        );
         for byte in 0u8..=u8::MAX {
             let class = WireFirstByte::classify(byte);
             match byte {
@@ -456,6 +466,7 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
@@ -478,7 +489,7 @@ mod tests {
 
         assert_eq!(ProbePacket::decode(&[]), Err(ProtoError::EmptyBuffer));
         assert_eq!(
-            ProbePacket::decode(&encoded[..19]),
+            ProbePacket::decode(encoded.get(..19).ok_or("short encoded probe")?),
             Err(ProtoError::InvalidLength {
                 expected: 20,
                 actual: 19,
@@ -528,7 +539,12 @@ mod tests {
         assert_eq!(NatProbePacket::decode(&encoded)?, packet);
 
         let mut bad = encoded;
-        bad[0] = FRAME_PROBE_REQ;
+        *bad.get_mut(2).ok_or("missing reserved field")? = 1;
+        assert_eq!(
+            NatProbePacket::decode(&bad),
+            Err(ProtoError::NonzeroReserved)
+        );
+        *bad.first_mut().ok_or("missing frame type")? = FRAME_PROBE_REQ;
         assert_eq!(
             NatProbePacket::decode(&bad),
             Err(ProtoError::UnexpectedFrameType {
