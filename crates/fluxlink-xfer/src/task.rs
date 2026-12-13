@@ -14,7 +14,7 @@ use fluxlink_proto::ticket::ContentBinding;
 
 use crate::guard::enforce_download_policy;
 use crate::merkle::{RangeData, content_tree, verify_raw_range};
-use crate::{DownloadPolicyGuard, RangeRequest, XferError, decode_and_verify_range};
+use crate::{DownloadPolicyGuard, RangeRequest, XferError, merkle::verify_range_reader};
 
 const MAX_ACTIVE_RANGES: usize = 256;
 const MAX_CONFIRMED_SPANS: usize = 4096;
@@ -303,13 +303,28 @@ impl<'a> DownloadTask<'a> {
         binding: &ContentBinding,
         encoded: &[u8],
     ) -> Result<CommittedRange, XferError> {
+        self.commit_peer_reader(lease, binding, encoded)
+    }
+
+    /// Accept a framed response as a reader. Only a completely verified range advances progress.
+    pub fn commit_peer_reader(
+        &mut self,
+        lease: &RangeLease,
+        binding: &ContentBinding,
+        encoded: impl Read,
+    ) -> Result<CommittedRange, XferError> {
         let range = self.consume(lease)?;
         self.check_space(&range)?;
         if *binding != self.snapshot.binding {
             return Err(XferError::BindingMismatch);
         }
-        let data = decode_and_verify_range(encoded, &lease.request)?;
-        self.write_confirmed(&lease.request, range, &data)
+        self.staged.seek(SeekFrom::Start(range.start))?;
+        verify_range_reader(encoded, &lease.request, |leaf| {
+            self.check_policy()?;
+            self.staged.write_all(leaf)?;
+            Ok(())
+        })?;
+        self.finish_write(&lease.request, range)
     }
 
     /// Accepts a raw origin range only for the observed version and after a Bao check against
@@ -480,6 +495,14 @@ impl<'a> DownloadTask<'a> {
         self.check_policy()?;
         self.staged.seek(SeekFrom::Start(range.start))?;
         self.staged.write_all(data)?;
+        self.finish_write(request, range)
+    }
+
+    fn finish_write(
+        &mut self,
+        request: &RangeRequest,
+        range: Range<u64>,
+    ) -> Result<CommittedRange, XferError> {
         self.staged.sync_data()?;
         self.check_policy()?;
         self.confirm(range);

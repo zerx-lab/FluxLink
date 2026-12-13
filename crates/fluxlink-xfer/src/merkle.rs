@@ -75,42 +75,51 @@ pub fn encode_validated_range(
 /// Decodes one complete Bao response against the request's root. The caller supplies a trusted
 /// request and must enforce [`RangeRequest::max_response_bytes`] when reading from the transport.
 pub fn decode_and_verify_range(encoded: &[u8], req: &RangeRequest) -> Result<Bytes, XferError> {
-    let range = req.byte_range()?;
-    let len = usize::try_from(range.end - range.start).map_err(|_| XferError::InvalidRange {
-        reason: "range exceeds addressable memory",
-    })?;
-    if encoded.len() < len {
-        return Err(XferError::TruncatedResponse);
-    }
     if encoded.len() > req.max_response_bytes()? {
         return Err(XferError::TrailingResponse);
     }
+    let mut decoded = Vec::new();
+    verify_range_reader(encoded, req, |leaf| {
+        decoded.extend_from_slice(leaf);
+        Ok(())
+    })?;
+    Ok(Bytes::from(decoded))
+}
 
+/// Verify a single EOF-delimited Bao response leaf by leaf. A consumer may stage leaves,
+/// but must wait for success before publishing or checkpointing the entire range.
+pub fn verify_range_reader(
+    mut input: impl Read,
+    req: &RangeRequest,
+    mut stage: impl FnMut(&[u8]) -> Result<(), XferError>,
+) -> Result<(), XferError> {
+    let range = req.byte_range()?;
+    let len = range.end - range.start;
     let start = range.start;
     let chunk_ranges = round_up_to_chunks(&ByteRanges::from(range));
     let tree = BaoTree::new(req.content_id.total_bytes, BAO_BLOCK_SIZE);
     let root = Hash::from(req.content_id.blake3_root_hash);
-    let mut remaining = encoded;
-    let mut decoded = Vec::with_capacity(len);
-    for item in DecodeResponseIter::new(root, tree, &mut remaining, &chunk_ranges) {
+    let mut received = 0u64;
+    for item in DecodeResponseIter::new(root, tree, &mut input, &chunk_ranges) {
         if let BaoContentItem::Leaf(leaf) = item.map_err(decode_error)? {
-            if leaf.offset != start + decoded.len() as u64
-                || leaf.data.len() > len.saturating_sub(decoded.len())
+            if leaf.offset != start + received
+                || leaf.data.len() as u64 > len.saturating_sub(received)
             {
                 return Err(XferError::InvalidRange {
                     reason: "Bao leaf outside requested range",
                 });
             }
-            decoded.extend_from_slice(&leaf.data);
+            stage(&leaf.data)?;
+            received += leaf.data.len() as u64;
         }
     }
-    if decoded.len() != len {
+    if received != len {
         return Err(XferError::TruncatedResponse);
     }
-    if !remaining.is_empty() {
+    if input.read(&mut [0u8; 1])? != 0 {
         return Err(XferError::TrailingResponse);
     }
-    Ok(Bytes::from(decoded))
+    Ok(())
 }
 
 fn decode_error(error: DecodeError) -> XferError {

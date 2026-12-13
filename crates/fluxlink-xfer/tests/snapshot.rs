@@ -134,6 +134,16 @@ fn peer_and_origin_publish_once_with_cancellation_and_overlapping_hedges()
         Err(XferError::StaleRange)
     );
 
+    let partial = task.begin_range(0, 2)?;
+    let two_groups = encode_validated_range(&data, &outboard, partial.request())?;
+    let short = two_groups
+        .get(..two_groups.len().saturating_sub(1))
+        .ok_or("short frame")?;
+    assert_eq!(
+        task.commit_peer_reader(&partial, &snapshot.binding, short),
+        Err(XferError::TruncatedResponse)
+    );
+    assert_eq!(task.publish(), Err(XferError::IncompleteDownload));
     let wire = encode_validated_range(&data, &outboard, winner.request())?;
     task.commit_peer(&winner, &snapshot.binding, &wire)?;
     assert_eq!(
