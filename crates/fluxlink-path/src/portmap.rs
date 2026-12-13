@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use crab_nat::{InternetProtocol, PortMappingOptions};
+use crab_nat::PortMappingOptions;
 use igd_next::{GatewayIpVersion, SearchOptions};
 
 /// Default SSDP / NAT-PMP / PCP discovery timeout (2 seconds).
@@ -14,8 +14,6 @@ pub struct PortMapDiscoveryConfig {
     pub timeout: Duration,
     /// Requested IP version scope for `igd-next`.
     pub ip_version: GatewayIpVersion,
-    /// Transport protocol (`UDP` or `TCP`) for `crab_nat` requests.
-    pub nat_protocol: InternetProtocol,
     /// Suggested lease duration in seconds.
     pub lease_secs: u32,
 }
@@ -25,17 +23,29 @@ impl Default for PortMapDiscoveryConfig {
         Self {
             timeout: Duration::from_secs(DEFAULT_PORTMAP_TIMEOUT_SECS),
             ip_version: GatewayIpVersion::Both,
-            nat_protocol: InternetProtocol::Udp,
             lease_secs: crab_nat::RECOMMENDED_MAPPING_LIFETIME_SECONDS,
         }
     }
 }
 
 impl PortMapDiscoveryConfig {
+    /// Validate descriptor and service destinations before issuing LAN requests.
+    pub fn service_endpoint(
+        location: &str,
+        control: &str,
+        responder: std::net::IpAddr,
+    ) -> Result<std::net::SocketAddr, crate::PathError> {
+        crate::ports::validate_control_url(
+            control,
+            crate::validate_ssdp_location(location, responder)?,
+        )
+    }
+
     /// Converts discovery settings into `igd_next::SearchOptions` (`aio_tokio` + `ipv6`).
     pub fn to_igd_search_options(&self) -> SearchOptions {
         let mut opts = SearchOptions::default();
         opts.timeout = Some(self.timeout);
+        opts.gateway_ip_version = self.ip_version;
         opts
     }
 
@@ -54,8 +64,12 @@ mod tests {
 
     #[test]
     fn portmap_discovery_config_builds_igd_and_crab_nat_options() {
-        let cfg = PortMapDiscoveryConfig::default();
+        let cfg = PortMapDiscoveryConfig {
+            ip_version: GatewayIpVersion::V6,
+            ..PortMapDiscoveryConfig::default()
+        };
         let igd_opts = cfg.to_igd_search_options();
+        assert_eq!(igd_opts.gateway_ip_version, GatewayIpVersion::V6);
         assert_eq!(igd_opts.timeout, Some(Duration::from_secs(2)));
         let nat_opts = cfg.to_crab_nat_options();
         assert_eq!(

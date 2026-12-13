@@ -144,6 +144,14 @@ pub fn validate_ssdp_location(
     location_url: &str,
     udp_source_ip: IpAddr,
 ) -> Result<SocketAddr, PathError> {
+    if location_url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+    {
+        return Err(PathError::InvalidSsdpLocation {
+            reason: "invalid URL character",
+        });
+    }
     let (rest, default_port) =
         if let Some(stripped) = strip_prefix_ascii_ci(location_url, "http://") {
             (stripped, 80u16)
@@ -163,7 +171,7 @@ pub fn validate_ssdp_location(
     }
 
     let (ip, port) = parse_literal_ip_authority(authority, default_port)?;
-    if !is_allowed_lan_ssdp_ip(ip) {
+    if port == 0 || !is_allowed_lan_ssdp_ip(ip) {
         return Err(PathError::InvalidSsdpLocation {
             reason: "literal IP is outside allowed LAN RFC1918/link-local/ULA range",
         });
@@ -176,6 +184,34 @@ pub fn validate_ssdp_location(
     }
 
     Ok(SocketAddr::new(ip, port))
+}
+
+/// Validates a SOAP control endpoint relative to an already validated LOCATION.
+/// Absolute URLs must resolve to the same literal gateway IP. Relative paths inherit its authority.
+pub fn validate_control_url(control: &str, location: SocketAddr) -> Result<SocketAddr, PathError> {
+    if control.starts_with("//")
+        || control.is_empty()
+        || control
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+    {
+        return Err(PathError::InvalidSsdpLocation {
+            reason: "invalid control URL reference",
+        });
+    }
+    if control
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|head| head.contains(':'))
+    {
+        return validate_ssdp_location(control, location.ip());
+    }
+    if !is_allowed_lan_ssdp_ip(location.ip()) || location.port() == 0 {
+        return Err(PathError::InvalidSsdpLocation {
+            reason: "invalid gateway",
+        });
+    }
+    Ok(location)
 }
 
 fn strip_prefix_ascii_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -273,6 +309,9 @@ mod tests {
         let lan_gw = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
         let ok_addr = validate_ssdp_location("http://192.168.1.1:1900/rootDesc.xml", lan_gw)?;
         assert_eq!(ok_addr, SocketAddr::new(lan_gw, 1900));
+        assert_eq!(super::validate_control_url("/ctl", ok_addr)?, ok_addr);
+        assert!(super::validate_control_url("//other/ctl", ok_addr).is_err());
+        assert!(super::validate_control_url("http://192.168.1.2/ctl", ok_addr).is_err());
 
         // Link-local IPv6 matching source is allowed.
         let lan_v6 = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1));
