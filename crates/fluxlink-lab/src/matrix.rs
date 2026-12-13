@@ -1,3 +1,4 @@
+use fluxlink_proto::nat::FilteringBehavior;
 use fluxlink_sock::TransportMode;
 
 /// Phase 0–4 NAT, firewall, weak-network, and enterprise-proxy simulation scenarios.
@@ -31,7 +32,7 @@ pub enum NatScenario {
     DoubleNat,
     /// All outbound UDP blocked by firewall.
     UdpBlocked,
-    /// UDP `QoS` throttling (1 Mbps cap + 20% packet loss) requiring escape migration.
+    /// UDP `QoS` throttling (1 Mbps cap + 20% packet loss) to measure path degradation.
     UdpQosThrottled,
     /// Forced HTTP `CONNECT` enterprise proxy.
     EnterpriseHttpConnectProxy,
@@ -54,8 +55,20 @@ pub struct ScenarioSpec {
     pub one_way_delay_ms: u16,
     /// Simulated packet loss in basis points (`100` = `1.00%`).
     pub loss_bps: u16,
-    /// Expected steady-state transport mode after traversal completes.
-    pub expected_mode: TransportMode,
+    /// Transport to exercise explicitly, when the scenario targets a specific transport contract.
+    pub target_mode: Option<TransportMode>,
+}
+
+impl ScenarioSpec {
+    /// Ground truth for scenarios that explicitly configure one of the filtering axes.
+    pub const fn expected_filtering(&self) -> Option<FilteringBehavior> {
+        match self.scenario {
+            NatScenario::FullCone => Some(FilteringBehavior::Eif),
+            NatScenario::RestrictedCone => Some(FilteringBehavior::Adf),
+            NatScenario::PortRestrictedCone => Some(FilteringBehavior::Apdf),
+            _ => None,
+        }
+    }
 }
 
 /// Static baseline Phase 0 NAT & transport simulation matrix (18 scenarios).
@@ -66,7 +79,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 10,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: Some(TransportMode::QuicDirect),
     },
     ScenarioSpec {
         id: "ipv6-stateful-fw-rfc8981",
@@ -74,7 +87,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 15,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "ipv6-only-nat64",
@@ -82,7 +95,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1280,
         one_way_delay_ms: 20,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "full-cone",
@@ -90,7 +103,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 15,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "restricted-cone",
@@ -98,7 +111,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 15,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "port-restricted-cone",
@@ -106,7 +119,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 15,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "hairpin-on",
@@ -114,7 +127,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 5,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "hairpin-off",
@@ -122,7 +135,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 5,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "preserve-sym",
@@ -130,7 +143,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 20,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "easy-sym-drift",
@@ -138,7 +151,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 25,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "block-random-dual",
@@ -146,7 +159,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 25,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "hard-sym-full-random",
@@ -154,7 +167,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 25,
         loss_bps: 0,
-        expected_mode: TransportMode::Relay,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "double-nat",
@@ -162,7 +175,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1492,
         one_way_delay_ms: 25,
         loss_bps: 0,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "udp-blocked",
@@ -170,7 +183,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 20,
         loss_bps: 0,
-        expected_mode: TransportMode::TcpFallback,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "udp-qos-throttled",
@@ -178,7 +191,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 30,
         loss_bps: 2000,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "enterprise-http-connect",
@@ -186,7 +199,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 20,
         loss_bps: 0,
-        expected_mode: TransportMode::TcpFallback,
+        target_mode: None,
     },
     ScenarioSpec {
         id: "min-ipv6-mtu-1280",
@@ -194,7 +207,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1280,
         one_way_delay_ms: 20,
         loss_bps: 0,
-        expected_mode: TransportMode::Relay,
+        target_mode: Some(TransportMode::Relay),
     },
     ScenarioSpec {
         id: "deep-bufferbloat-4s",
@@ -202,7 +215,7 @@ pub const PHASE0_MATRIX: &[ScenarioSpec] = &[
         mtu_bytes: 1500,
         one_way_delay_ms: 25,
         loss_bps: 200,
-        expected_mode: TransportMode::QuicDirect,
+        target_mode: None,
     },
 ];
 
@@ -214,13 +227,29 @@ pub const fn default_phase0_matrix() -> &'static [ScenarioSpec] {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::time::Duration;
 
-    use super::*;
+    use fluxlink_proto::nat::{
+        FilteringBehavior, FilteringEvidence, FilteringIsolation, FilteringResponse,
+        FilteringTrial, MappingBehavior, NatFinding, NatObservation, NatObservationScope,
+        NatProfile,
+    };
+
+    use super::{NatScenario, default_phase0_matrix};
 
     #[test]
-    fn phase0_matrix_ids_are_unique_and_mtu_bounds_valid() {
+    fn phase0_matrix_ids_are_unique_and_mtu_bounds_valid() -> Result<(), Box<dyn std::error::Error>>
+    {
         let matrix = default_phase0_matrix();
         assert_eq!(matrix.len(), 18);
+        assert_eq!(
+            matrix
+                .iter()
+                .map(|spec| spec.mtu_bytes)
+                .min()
+                .ok_or("empty NAT matrix")?,
+            1280
+        );
 
         let mut ids = HashSet::new();
         let mut variants = HashSet::new();
@@ -234,5 +263,221 @@ mod tests {
             assert!(spec.mtu_bytes >= 1280);
             assert!(spec.loss_bps <= 10_000);
         }
+        Ok(())
+    }
+
+    fn trial(response: FilteringResponse) -> FilteringTrial {
+        FilteringTrial {
+            isolation: FilteringIsolation::BaselineOnly,
+            response,
+        }
+    }
+
+    #[test]
+    fn filtering_requires_isolation_and_controlled_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use FilteringResponse::{AuthenticatedReply, ControlledSilence, Inconclusive};
+
+        let matrix = default_phase0_matrix();
+        for (scenario, alternate_port, alternate_ip) in [
+            (
+                NatScenario::FullCone,
+                AuthenticatedReply,
+                AuthenticatedReply,
+            ),
+            (
+                NatScenario::RestrictedCone,
+                AuthenticatedReply,
+                ControlledSilence,
+            ),
+            (
+                NatScenario::PortRestrictedCone,
+                ControlledSilence,
+                ControlledSilence,
+            ),
+        ] {
+            let spec = matrix
+                .iter()
+                .find(|spec| spec.scenario == scenario)
+                .ok_or("missing filtering scenario")?;
+            let expected = spec
+                .expected_filtering()
+                .ok_or("missing filtering ground truth")?;
+            assert_eq!(
+                FilteringEvidence {
+                    baseline_confirmed: true,
+                    alternate_port: trial(alternate_port),
+                    alternate_ip: trial(alternate_ip),
+                }
+                .finding(),
+                NatFinding::Observed(expected)
+            );
+        }
+
+        for isolation in [
+            FilteringIsolation::Contaminated,
+            FilteringIsolation::Unknown,
+        ] {
+            let untrusted = FilteringTrial {
+                isolation,
+                response: AuthenticatedReply,
+            };
+            assert_eq!(
+                FilteringEvidence {
+                    baseline_confirmed: true,
+                    alternate_port: trial(AuthenticatedReply),
+                    alternate_ip: untrusted,
+                }
+                .finding(),
+                NatFinding::Unknown
+            );
+            assert_eq!(
+                FilteringEvidence {
+                    baseline_confirmed: true,
+                    alternate_port: untrusted,
+                    alternate_ip: trial(ControlledSilence),
+                }
+                .finding(),
+                NatFinding::Unknown
+            );
+        }
+
+        assert_eq!(
+            FilteringEvidence {
+                baseline_confirmed: true,
+                alternate_port: trial(ControlledSilence),
+                alternate_ip: trial(Inconclusive),
+            }
+            .finding(),
+            NatFinding::Unknown
+        );
+        assert_eq!(
+            FilteringEvidence {
+                baseline_confirmed: true,
+                alternate_port: trial(ControlledSilence),
+                alternate_ip: trial(AuthenticatedReply),
+            }
+            .finding(),
+            NatFinding::Conflicting
+        );
+        assert_eq!(
+            FilteringEvidence {
+                baseline_confirmed: false,
+                alternate_port: trial(AuthenticatedReply),
+                alternate_ip: trial(AuthenticatedReply),
+            }
+            .finding(),
+            NatFinding::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observation_expires_and_stays_bound_to_the_sampled_socket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scope = NatObservationScope {
+            network_generation: 1,
+            socket_generation: 1,
+        };
+        let observed_at = Duration::from_secs(1);
+        let expires_at = observed_at
+            .checked_add(Duration::from_secs(1))
+            .ok_or("observation deadline overflow")?;
+        let profile = NatProfile {
+            filtering: NatObservation::Recorded {
+                scope,
+                observed_at,
+                expires_at,
+                finding: FilteringEvidence {
+                    baseline_confirmed: true,
+                    alternate_port: trial(FilteringResponse::AuthenticatedReply),
+                    alternate_ip: trial(FilteringResponse::ControlledSilence),
+                }
+                .finding(),
+            },
+            ..NatProfile::default()
+        };
+        assert_eq!(
+            profile.filtering.finding_at(scope, observed_at),
+            NatFinding::Observed(&FilteringBehavior::Adf)
+        );
+        assert_eq!(
+            profile.filtering.finding_at(scope, Duration::ZERO),
+            NatFinding::Unknown
+        );
+        assert_eq!(
+            profile.filtering.finding_at(scope, expires_at),
+            NatFinding::Unknown
+        );
+        for other_scope in [
+            NatObservationScope {
+                network_generation: 2,
+                ..scope
+            },
+            NatObservationScope {
+                socket_generation: 2,
+                ..scope
+            },
+        ] {
+            assert_eq!(
+                profile.filtering.finding_at(other_scope, observed_at),
+                NatFinding::Unknown
+            );
+        }
+        assert_eq!(
+            profile.mapping.finding_at(scope, observed_at),
+            NatFinding::Unknown
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_mapping_evidence_does_not_outlive_its_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let scope = NatObservationScope {
+            network_generation: 1,
+            socket_generation: 2,
+        };
+        let observed_at = Duration::from_secs(1);
+        let early_expiry = observed_at
+            .checked_add(Duration::from_secs(1))
+            .ok_or("early deadline overflow")?;
+        let late_expiry = early_expiry
+            .checked_add(Duration::from_secs(1))
+            .ok_or("late deadline overflow")?;
+        let records = [
+            NatObservation::Recorded {
+                scope,
+                observed_at,
+                expires_at: early_expiry,
+                finding: NatFinding::Observed(MappingBehavior::Eim),
+            },
+            NatObservation::Recorded {
+                scope,
+                observed_at,
+                expires_at: late_expiry,
+                finding: NatFinding::Observed(MappingBehavior::Apdm),
+            },
+            NatObservation::Recorded {
+                scope,
+                observed_at,
+                expires_at: late_expiry,
+                finding: NatFinding::Observed(MappingBehavior::Apdm),
+            },
+        ];
+
+        assert_eq!(
+            NatObservation::resolve_at(&records, scope, observed_at),
+            NatFinding::Conflicting
+        );
+        assert_eq!(
+            NatObservation::resolve_at(&records, scope, early_expiry),
+            NatFinding::Observed(&MappingBehavior::Apdm)
+        );
+        assert_eq!(
+            NatObservation::resolve_at(&records, scope, late_expiry),
+            NatFinding::Unknown
+        );
+        Ok(())
     }
 }
