@@ -1,8 +1,23 @@
 use fluxlink_path::{PolicyDecision, PolicyGuard};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
+use fluxlink_proto::ticket::ContentBinding;
 
 use crate::XferError;
+
+/// Host policy for a download snapshot. Map-level revocations must also be enforced.
+pub trait DownloadPolicyGuard: PolicyGuard {
+    /// Checks the current authorization of the opaque resource mapping bound to this download.
+    fn check_mapping(&self, binding: &ContentBinding) -> PolicyDecision;
+}
+
+pub(crate) fn enforce_download_policy(
+    guard: &dyn DownloadPolicyGuard,
+    binding: &ContentBinding,
+) -> Result<(), XferError> {
+    enforce_content_policy(guard, &binding.content_id)?;
+    enforce_decision(&guard.check_mapping(binding))
+}
 
 /// Evaluates `content_id` against a host-injected [`PolicyGuard`], mapping governance denials
 /// to the corresponding wire stream termination error (`ERR_CONTENT_REVOKED` or `ERR_POLICY_DENIED`).
@@ -10,10 +25,15 @@ pub fn enforce_content_policy(
     guard: &dyn PolicyGuard,
     content_id: &ContentId,
 ) -> Result<(), XferError> {
-    match guard.check_content(content_id) {
+    enforce_decision(&guard.check_content(content_id))
+}
+
+fn enforce_decision(decision: &PolicyDecision) -> Result<(), XferError> {
+    match decision {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny { code, .. } => match code {
             AppErrorCode::ContentRevoked => Err(XferError::ContentRevoked),
+            AppErrorCode::MappingRevoked => Err(XferError::MappingRevoked),
             AppErrorCode::PolicyDenied | AppErrorCode::LocalDataChanged => {
                 Err(XferError::PolicyDenied)
             }
@@ -25,7 +45,9 @@ pub fn enforce_content_policy(
 mod tests {
     use fluxlink_proto::ticket::SignedTicket;
 
-    use super::*;
+    use super::{
+        AppErrorCode, ContentId, PolicyDecision, PolicyGuard, XferError, enforce_content_policy,
+    };
 
     struct StaticDenyGuard {
         blocked: ContentId,

@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use bytes::Buf;
 use fluxlink_proto::ProtoError;
 use fluxlink_proto::control::{CONTENT_ID_WIRE_LEN, ContentId};
 
@@ -7,6 +8,12 @@ use crate::XferError;
 
 /// Fixed 16 KiB `bao-tree` chunk group size (`16 * 1024` bytes = 16 × 1 KiB BLAKE3 leaves).
 pub const CHUNK_GROUP_SIZE_BYTES: u64 = 16 * 1024;
+
+/// Maximum size of a single buffered request, in groups (4 MiB of payload).
+pub const MAX_RANGE_GROUPS: u32 = 256;
+
+/// Largest supported object. Keep rounded Bao tree offsets within `u64`.
+pub const MAX_CONTENT_BYTES: u64 = 1 << 62;
 
 /// Fixed wire length of [`RangeRequest`]:
 /// `40B content_id + 8B start_group + 4B group_count + 1B omit_proof = 53B`.
@@ -19,9 +26,9 @@ pub struct RangeRequest {
     pub content_id: ContentId,
     /// Zero-based starting 16 KiB chunk group index.
     pub start_group: u64,
-    /// Number of contiguous 16 KiB chunk groups requested (must be `>= 1`).
+    /// Number of contiguous 16 KiB chunk groups requested (between 1 and [`MAX_RANGE_GROUPS`]).
     pub group_count: u32,
-    /// Whether the receiver requests omitting proof nodes (only valid when receiver already holds verified outboard).
+    /// Reserved proof omission flag. Current implementations require `false`.
     pub omit_proof: bool,
 }
 
@@ -29,9 +36,17 @@ impl RangeRequest {
     /// Computes the exact byte range `[start, end)` clamped to `content_id.total_bytes`,
     /// rejecting empty, overflowing, or out-of-bounds chunk group requests.
     pub fn byte_range(&self) -> Result<Range<u64>, XferError> {
-        if self.group_count == 0 {
+        if self.omit_proof {
+            return Err(XferError::ProofRequired);
+        }
+        if !(1..=MAX_RANGE_GROUPS).contains(&self.group_count) {
             return Err(XferError::InvalidRange {
-                reason: "group_count must be >= 1",
+                reason: "group_count must be between 1 and MAX_RANGE_GROUPS",
+            });
+        }
+        if self.content_id.total_bytes > MAX_CONTENT_BYTES {
+            return Err(XferError::InvalidRange {
+                reason: "content length exceeds supported Bao tree size",
             });
         }
         if self.content_id.total_bytes == 0 {
@@ -63,36 +78,64 @@ impl RangeRequest {
         Ok(start_byte..end_byte)
     }
 
+    /// Bounds the response before the caller buffers it from an untrusted transport.
+    pub fn max_response_bytes(&self) -> Result<usize, XferError> {
+        let range = self.byte_range()?;
+        // A contiguous range needs at most one branching proof per requested group
+        // and at most two unary paths from the ends up to the root.
+        let max_proof_bytes = (u64::from(self.group_count) + 128) * 64;
+        usize::try_from(range.end - range.start + max_proof_bytes).map_err(|_| {
+            XferError::InvalidRange {
+                reason: "response exceeds addressable memory",
+            }
+        })
+    }
+
     /// Encodes the request into its fixed 53-byte wire layout.
     pub fn encode(&self) -> [u8; RANGE_REQUEST_WIRE_LEN] {
-        let mut out = [0u8; RANGE_REQUEST_WIRE_LEN];
-        let id_bytes = self.content_id.encode();
-        out[..40].copy_from_slice(&id_bytes);
-        out[40..48].copy_from_slice(&self.start_group.to_be_bytes());
-        out[48..52].copy_from_slice(&self.group_count.to_be_bytes());
-        out[52] = u8::from(self.omit_proof);
-        out
+        let bytes = self
+            .content_id
+            .encode()
+            .into_iter()
+            .chain(self.start_group.to_be_bytes())
+            .chain(self.group_count.to_be_bytes())
+            .chain([u8::from(self.omit_proof)]);
+        let mut encoded = [0; RANGE_REQUEST_WIRE_LEN];
+        for (target, source) in encoded.iter_mut().zip(bytes) {
+            *target = source;
+        }
+        encoded
     }
 
     /// Decodes a fixed 53-byte [`RangeRequest`] and validates its boolean flag and range bounds.
     pub fn decode(bytes: &[u8]) -> Result<Self, XferError> {
-        let raw: &[u8; RANGE_REQUEST_WIRE_LEN] = bytes.try_into().map_err(|_| {
-            if bytes.is_empty() {
-                XferError::Proto(ProtoError::EmptyBuffer)
+        if bytes.len() != RANGE_REQUEST_WIRE_LEN {
+            return Err(if bytes.is_empty() {
+                ProtoError::EmptyBuffer
             } else {
-                XferError::Proto(ProtoError::InvalidLength {
+                ProtoError::InvalidLength {
                     expected: RANGE_REQUEST_WIRE_LEN,
                     actual: bytes.len(),
-                })
+                }
             }
-        })?;
+            .into());
+        }
 
-        let content_id = ContentId::decode(&raw[..40])?;
-        let start_group = u64::from_be_bytes([
-            raw[40], raw[41], raw[42], raw[43], raw[44], raw[45], raw[46], raw[47],
-        ]);
-        let group_count = u32::from_be_bytes([raw[48], raw[49], raw[50], raw[51]]);
-        let omit_proof = match raw[52] {
+        let (id, mut range) =
+            bytes
+                .split_at_checked(CONTENT_ID_WIRE_LEN)
+                .ok_or(ProtoError::InvalidLength {
+                    expected: RANGE_REQUEST_WIRE_LEN,
+                    actual: bytes.len(),
+                })?;
+        let content_id = ContentId::decode(id)?;
+        let invalid_wire = |_| ProtoError::InvalidLength {
+            expected: RANGE_REQUEST_WIRE_LEN,
+            actual: bytes.len(),
+        };
+        let start_group = range.try_get_u64().map_err(invalid_wire)?;
+        let group_count = range.try_get_u32().map_err(invalid_wire)?;
+        let omit_proof = match range.try_get_u8().map_err(invalid_wire)? {
             0 => false,
             1 => true,
             _ => {
@@ -108,7 +151,7 @@ impl RangeRequest {
             group_count,
             omit_proof,
         };
-        let _ = req.byte_range()?;
+        req.byte_range()?;
         Ok(req)
     }
 }
@@ -117,7 +160,10 @@ impl RangeRequest {
 mod tests {
     use fluxlink_proto::AppErrorCode;
 
-    use super::*;
+    use super::{
+        ContentId, MAX_CONTENT_BYTES, MAX_RANGE_GROUPS, RANGE_REQUEST_WIRE_LEN, RangeRequest,
+        XferError,
+    };
 
     #[test]
     fn range_request_roundtrip_and_tail_group_clamping() -> Result<(), Box<dyn std::error::Error>> {
@@ -159,9 +205,12 @@ mod tests {
     }
 
     #[test]
-    fn local_data_changed_does_not_penalize_peer() {
+    fn local_data_changed_does_not_penalize_peer() -> Result<(), Box<dyn std::error::Error>> {
+        let code = XferError::LocalDataChanged
+            .app_error_code()
+            .ok_or("missing wire error")?;
         assert_eq!(
-            XferError::LocalDataChanged.app_error_code(),
+            AppErrorCode::from_u32(code.as_u32()),
             Some(AppErrorCode::LocalDataChanged)
         );
         assert!(!XferError::LocalDataChanged.should_penalize_peer());
@@ -172,5 +221,33 @@ mod tests {
             }
             .should_penalize_peer()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_proof_omission_and_unbounded_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut req = RangeRequest {
+            content_id: ContentId {
+                blake3_root_hash: [0; 32],
+                total_bytes: MAX_CONTENT_BYTES,
+            },
+            start_group: 0,
+            group_count: MAX_RANGE_GROUPS,
+            omit_proof: false,
+        };
+        assert_eq!(req.byte_range()?, 0..4_194_304);
+        req.omit_proof = true;
+        assert_eq!(
+            RangeRequest::decode(&req.encode()),
+            Err(XferError::ProofRequired)
+        );
+        req.omit_proof = false;
+        req.group_count = MAX_RANGE_GROUPS + 1;
+        assert!(RangeRequest::decode(&req.encode()).is_err());
+        req.group_count = 1;
+        req.content_id.total_bytes = u64::MAX;
+        assert!(req.max_response_bytes().is_err());
+        Ok(())
     }
 }

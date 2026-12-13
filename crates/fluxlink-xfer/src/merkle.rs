@@ -1,49 +1,64 @@
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 
 use bao_tree::blake3::Hash;
 use bao_tree::io::outboard::PreOrderOutboard;
-use bao_tree::io::sync::{CreateOutboard, decode_ranges, encode_ranges_validated};
-use bao_tree::io::{DecodeError, EncodeError, round_up_to_chunks};
+use bao_tree::io::sync::{
+    CreateOutboard, DecodeResponseIter, Outboard, ReadAt, encode_ranges_validated,
+};
+use bao_tree::io::{BaoContentItem, DecodeError, EncodeError, round_up_to_chunks};
 use bao_tree::{BaoTree, BlockSize, ByteRanges};
 use bytes::Bytes;
 use fluxlink_proto::control::ContentId;
 
-use crate::{RangeRequest, XferError};
+use crate::{MAX_CONTENT_BYTES, RangeRequest, XferError};
 
-/// `bao-tree` block size: `chunk_log = 4` => `16 * 1024 = 16 KiB` chunk groups (~0.39% outboard overhead).
+/// `bao-tree` block size: `chunk_log = 4` => 16 KiB chunk groups.
 pub const BAO_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
 
-/// Computes the canonical 16 KiB BLAKE3 Merkle [`ContentId`] and `PreOrderOutboard` for `data`.
+/// Computes the canonical BLAKE3 [`ContentId`] and 16 KiB `PreOrderOutboard` for `data`.
 pub fn compute_outboard(data: &[u8]) -> Result<(ContentId, PreOrderOutboard<Vec<u8>>), XferError> {
-    let ob =
-        PreOrderOutboard::<Vec<u8>>::create(Cursor::new(data), BAO_BLOCK_SIZE).map_err(|err| {
-            XferError::Io {
-                detail: err.to_string(),
-            }
-        })?;
-    let root_bytes = *ob.root.as_bytes();
+    let len = data.len() as u64;
+    content_tree(len)?;
+    let outboard =
+        PreOrderOutboard::<Vec<u8>>::create_sized(Cursor::new(data), len, BAO_BLOCK_SIZE)?;
     let content_id = ContentId {
-        blake3_root_hash: root_bytes,
-        total_bytes: data.len() as u64,
+        blake3_root_hash: *outboard.root.as_bytes(),
+        total_bytes: len,
     };
-    Ok((content_id, ob))
+    Ok((content_id, outboard))
 }
 
-/// Encodes a validated verified-streaming range using `bao_tree::io::sync::encode_ranges_validated`.
-///
-/// If the local backing data mutated or resized relative to `outboard`, returns
-/// [`XferError::LocalDataChanged`] (`ERR_LOCAL_DATA_CHANGED`) BEFORE emitting corrupt bytes so
-/// receivers abort cleanly without mis-blacklisting `peer_pk`.
+pub(crate) fn content_tree(len: u64) -> Result<BaoTree, XferError> {
+    if len > MAX_CONTENT_BYTES {
+        return Err(XferError::InvalidRange {
+            reason: "content length exceeds supported Bao tree size",
+        });
+    }
+    Ok(BaoTree::new(len, BAO_BLOCK_SIZE))
+}
+
+fn matches_outboard(outboard: &impl Outboard, id: &ContentId) -> bool {
+    outboard.root().as_bytes() == &id.blake3_root_hash
+        && outboard.tree() == BaoTree::new(id.total_bytes, BAO_BLOCK_SIZE)
+}
+
+/// Encodes a bounded range after verifying local bytes against the requested root and outboard.
+/// A stale or changed backing file returns [`XferError::LocalDataChanged`] without a payload.
 pub fn encode_validated_range(
     data: &[u8],
     outboard: &PreOrderOutboard<Vec<u8>>,
     req: &RangeRequest,
 ) -> Result<Bytes, XferError> {
     let byte_range = req.byte_range()?;
-    let byte_ranges = ByteRanges::from(byte_range);
-    let chunk_ranges = round_up_to_chunks(&byte_ranges);
+    if data.len() as u64 != req.content_id.total_bytes
+        || !matches_outboard(outboard, &req.content_id)
+        || outboard.data.len() as u64 != outboard.tree.outboard_size()
+    {
+        return Err(XferError::LocalDataChanged);
+    }
 
-    let mut encoded = Vec::new();
+    let chunk_ranges = round_up_to_chunks(&ByteRanges::from(byte_range));
+    let mut encoded = Vec::with_capacity(req.max_response_bytes()?);
     match encode_ranges_validated(data, outboard, &chunk_ranges, &mut encoded) {
         Ok(()) => Ok(Bytes::from(encoded)),
         Err(
@@ -51,77 +66,116 @@ pub fn encode_validated_range(
             | EncodeError::ParentHashMismatch(_)
             | EncodeError::SizeMismatch,
         ) => Err(XferError::LocalDataChanged),
-        Err(
-            err @ (EncodeError::ParentWrite(_) | EncodeError::LeafWrite(_) | EncodeError::Io(_)),
-        ) => Err(XferError::Io {
+        Err(err) => Err(XferError::Io {
             detail: err.to_string(),
         }),
     }
 }
 
-/// Decodes and cryptographically verifies a `bao-tree` encoded range stream against `req.content_id`.
-///
-/// Returns only the verified payload slice covering `req.byte_range()`. Any single-byte tampering
-/// immediately fails with [`XferError::IntegrityMismatch`].
+/// Decodes one complete Bao response against the request's root. The caller supplies a trusted
+/// request and must enforce [`RangeRequest::max_response_bytes`] when reading from the transport.
 pub fn decode_and_verify_range(encoded: &[u8], req: &RangeRequest) -> Result<Bytes, XferError> {
-    let byte_range = req.byte_range()?;
-    let start = usize::try_from(byte_range.start).map_err(|_| XferError::InvalidRange {
-        reason: "range start exceeds addressable memory",
+    let range = req.byte_range()?;
+    let len = usize::try_from(range.end - range.start).map_err(|_| XferError::InvalidRange {
+        reason: "range exceeds addressable memory",
     })?;
-    let end = usize::try_from(byte_range.end).map_err(|_| XferError::InvalidRange {
-        reason: "range end exceeds addressable memory",
-    })?;
+    if encoded.len() < len {
+        return Err(XferError::TruncatedResponse);
+    }
+    if encoded.len() > req.max_response_bytes()? {
+        return Err(XferError::TrailingResponse);
+    }
 
-    let byte_ranges = ByteRanges::from(byte_range);
-    let chunk_ranges = round_up_to_chunks(&byte_ranges);
-
+    let start = range.start;
+    let chunk_ranges = round_up_to_chunks(&ByteRanges::from(range));
     let tree = BaoTree::new(req.content_id.total_bytes, BAO_BLOCK_SIZE);
-    let mut ob = PreOrderOutboard {
-        root: Hash::from(req.content_id.blake3_root_hash),
-        tree,
-        data: Vec::new(),
-    };
-    let mut decoded_buf = Vec::new();
-
-    match decode_ranges(
-        Cursor::new(encoded),
-        &chunk_ranges,
-        &mut decoded_buf,
-        &mut ob,
-    ) {
-        Ok(()) => {
-            let slice = decoded_buf.get(start..end).ok_or(XferError::InvalidRange {
-                reason: "decoded buffer shorter than requested byte range",
-            })?;
-            Ok(Bytes::copy_from_slice(slice))
+    let root = Hash::from(req.content_id.blake3_root_hash);
+    let mut remaining = encoded;
+    let mut decoded = Vec::with_capacity(len);
+    for item in DecodeResponseIter::new(root, tree, &mut remaining, &chunk_ranges) {
+        if let BaoContentItem::Leaf(leaf) = item.map_err(decode_error)? {
+            if leaf.offset != start + decoded.len() as u64
+                || leaf.data.len() > len.saturating_sub(decoded.len())
+            {
+                return Err(XferError::InvalidRange {
+                    reason: "Bao leaf outside requested range",
+                });
+            }
+            decoded.extend_from_slice(&leaf.data);
         }
-        Err(DecodeError::LeafHashMismatch(chunk)) => Err(XferError::IntegrityMismatch {
+    }
+    if decoded.len() != len {
+        return Err(XferError::TruncatedResponse);
+    }
+    if !remaining.is_empty() {
+        return Err(XferError::TrailingResponse);
+    }
+    Ok(Bytes::from(decoded))
+}
+
+fn decode_error(error: DecodeError) -> XferError {
+    match error {
+        DecodeError::LeafHashMismatch(chunk) => XferError::IntegrityMismatch {
             chunk_group_index: chunk.0 >> 4,
-        }),
-        Err(DecodeError::ParentHashMismatch(_)) => Err(XferError::IntegrityMismatch {
-            chunk_group_index: req.start_group,
-        }),
-        Err(
-            err @ (DecodeError::ParentNotFound(_)
-            | DecodeError::LeafNotFound(_)
-            | DecodeError::Io(_)),
-        ) => Err(XferError::Io {
-            detail: err.to_string(),
-        }),
+        },
+        DecodeError::ParentHashMismatch(node) => XferError::InvalidProof {
+            midpoint_chunk: node.mid().0,
+            level: node.level(),
+        },
+        DecodeError::ParentNotFound(_) | DecodeError::LeafNotFound(_) => {
+            XferError::TruncatedResponse
+        }
+        DecodeError::Io(error) => error.into(),
+    }
+}
+
+/// Checks raw bytes with an outboard without allocating or emitting a wire response.
+pub(crate) fn verify_raw_range(
+    data: impl ReadAt,
+    outboard: &impl Outboard,
+    req: &RangeRequest,
+) -> Result<(), XferError> {
+    let range = req.byte_range()?;
+    if !matches_outboard(outboard, &req.content_id) {
+        return Err(XferError::UnverifiedRange);
+    }
+    let chunk_ranges = round_up_to_chunks(&ByteRanges::from(range));
+    match encode_ranges_validated(data, outboard, &chunk_ranges, io::sink()) {
+        Ok(()) => Ok(()),
+        Err(EncodeError::Io(error)) if error.kind() != io::ErrorKind::UnexpectedEof => {
+            Err(error.into())
+        }
+        Err(_) => Err(XferError::UnverifiedRange),
+    }
+}
+
+pub(crate) struct RangeData<'a> {
+    pub offset: u64,
+    pub bytes: &'a [u8],
+}
+
+impl ReadAt for RangeData<'_> {
+    fn read_at(&self, position: u64, output: &mut [u8]) -> io::Result<usize> {
+        let mut input = position
+            .checked_sub(self.offset)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|offset| self.bytes.get(offset..))
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        input.read(output)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{compute_outboard, decode_and_verify_range, encode_validated_range};
+    use crate::{RangeRequest, XferError};
 
     #[test]
-    fn bao_tree_16kib_roundtrip_local_mutation_and_tamper_detection()
+    fn trailing_range_rejects_mutation_bad_proof_and_inexact_framing()
     -> Result<(), Box<dyn std::error::Error>> {
-        // 2 full 16 KiB chunk groups + 1000 trailing bytes = 33_768 bytes.
         let mut original = vec![0u8; 33_768];
-        for (i, b) in original.iter_mut().enumerate() {
-            *b = u8::try_from(i % 251)?;
+        for (i, byte) in original.iter_mut().enumerate() {
+            *byte = u8::try_from(i % 251)?;
         }
 
         let (content_id, outboard) = compute_outboard(&original)?;
@@ -131,38 +185,52 @@ mod tests {
             group_count: 2,
             omit_proof: false,
         };
-
-        // 1. Validated encode & decode succeeds and matches exact trailing byte range.
         let wire = encode_validated_range(&original, &outboard, &req)?;
         let verified = decode_and_verify_range(&wire, &req)?;
+        assert_eq!(verified.as_ref(), original.get(16_384..).ok_or("slice")?);
+
+        let mut altered = wire.to_vec();
+        *altered.last_mut().ok_or("payload")? ^= 0x80;
         assert_eq!(
-            verified.as_ref(),
-            original.get(16_384..33_768).ok_or("slice")?
+            decode_and_verify_range(&altered, &req),
+            Err(XferError::IntegrityMismatch {
+                chunk_group_index: 2
+            })
+        );
+        let mut altered = wire.to_vec();
+        *altered.first_mut().ok_or("proof")? ^= 0x80;
+        assert!(matches!(
+            decode_and_verify_range(&altered, &req),
+            Err(XferError::InvalidProof { .. })
+        ));
+        assert_eq!(
+            decode_and_verify_range(wire.get(..wire.len() - 1).ok_or("prefix")?, &req),
+            Err(XferError::TruncatedResponse)
+        );
+        let mut trailing = wire.to_vec();
+        trailing.push(0);
+        assert_eq!(
+            decode_and_verify_range(&trailing, &req),
+            Err(XferError::TrailingResponse)
         );
 
-        // 2. Network tampering of a single byte must trigger IntegrityMismatch (penalize peer).
-        let mut tampered_wire = wire.to_vec();
-        if let Some(last) = tampered_wire.last_mut() {
-            *last ^= 0x80;
-        }
-        let decode_err = decode_and_verify_range(&tampered_wire, &req);
-        assert!(matches!(
-            decode_err,
-            Err(XferError::IntegrityMismatch { .. })
-        ));
-        if let Err(err) = decode_err {
-            assert!(err.should_penalize_peer());
-        }
-
-        // 3. Seeder local backing file mutation must abort with ERR_LOCAL_DATA_CHANGED (do NOT penalize peer).
-        if let Some(byte) = original.get_mut(20_000) {
-            *byte ^= 0x01;
-        }
-        let encode_err = encode_validated_range(&original, &outboard, &req);
-        assert_eq!(encode_err, Err(XferError::LocalDataChanged));
-        if let Err(err) = encode_err {
-            assert!(!err.should_penalize_peer());
-        }
+        let mut other = req;
+        other.content_id.blake3_root_hash = [0xff; 32];
+        assert_eq!(
+            encode_validated_range(&original, &outboard, &other),
+            Err(XferError::LocalDataChanged)
+        );
+        original.push(0);
+        assert_eq!(
+            encode_validated_range(&original, &outboard, &req),
+            Err(XferError::LocalDataChanged)
+        );
+        assert_eq!(original.pop(), Some(0));
+        *original.get_mut(20_000).ok_or("data")? ^= 0x01;
+        assert_eq!(
+            encode_validated_range(&original, &outboard, &req),
+            Err(XferError::LocalDataChanged)
+        );
         Ok(())
     }
 }
