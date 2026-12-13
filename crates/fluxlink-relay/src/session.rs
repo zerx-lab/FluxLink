@@ -7,7 +7,10 @@ use fluxlink_proto::control::PolicyEnvelope;
 use fluxlink_proto::ticket::{PeerId, RelayTarget, SignedTicket, TicketFlags};
 use fluxlink_proto::wire::RelayHeader;
 
-use crate::{RelayError, RevocationStore, SeqReplayWindow, TicketReplayLedger};
+use crate::{
+    AuditSink, RelayAuditOutcome, RelayAuditRecord, RelayError, RevocationStore, SeqReplayWindow,
+    TicketReplayLedger,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RelaySessionId(pub u32);
@@ -54,12 +57,30 @@ impl Hop {
 }
 
 struct Session {
+    started: i64,
+    forwarded: u64,
     ticket: SignedTicket,
     a: Hop,
     b: Hop,
 }
 
 impl Session {
+    fn audit(&self, sink: Option<&dyn AuditSink>, now: i64, outcome: RelayAuditOutcome) {
+        if let Some(sink) = sink {
+            sink.record(&RelayAuditRecord {
+                audit_trace_id: self.ticket.payload.audit_trace_id,
+                ticket_id: self.ticket.payload.ticket_id,
+                app_id: self.ticket.payload.app_id,
+                duration_ms: now
+                    .saturating_sub(self.started)
+                    .unsigned_abs()
+                    .saturating_mul(1000),
+                bytes_forwarded: self.forwarded,
+                outcome,
+                reason: None,
+            });
+        }
+    }
     fn hops(&mut self, id: RelaySessionId) -> (&mut Hop, &Hop) {
         if id == self.a.id {
             (&mut self.a, &self.b)
@@ -79,6 +100,7 @@ pub struct RelaySessionTable {
     reverse: HashMap<RelaySessionId, RelaySessionId>,
     ledger: TicketReplayLedger,
     policy: RevocationStore,
+    audit: Option<Box<dyn AuditSink>>,
     last_time: i64,
 }
 
@@ -113,6 +135,7 @@ impl RelaySessionTable {
             reverse: HashMap::new(),
             ledger: TicketReplayLedger::new(max_replay_entries),
             policy: RevocationStore::new(min_sequence, min_epoch),
+            audit: None,
             last_time: i64::MIN,
         })
     }
@@ -123,6 +146,19 @@ impl RelaySessionTable {
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
     }
+    pub fn set_audit_sink(&mut self, sink: Box<dyn AuditSink>) {
+        self.audit = Some(sink);
+    }
+
+    pub fn set_per_peer_ledger_limit(&mut self, limit: std::num::NonZeroUsize) {
+        self.ledger.set_peer_limit(limit);
+    }
+
+    /// Set the maximum accepted signed snapshot lifetime.
+    pub fn set_max_policy_lease(&mut self, seconds: std::num::NonZeroU32) {
+        self.policy.set_max_lease_secs(seconds);
+    }
+
     pub fn policy(&self) -> &RevocationStore {
         &self.policy
     }
@@ -133,17 +169,22 @@ impl RelaySessionTable {
 
     fn disconnect_all(&mut self) {
         for (_, session) in self.sessions.drain() {
+            session.audit(
+                self.audit.as_deref(),
+                self.last_time,
+                RelayAuditOutcome::RejectedRevoked,
+            );
             self.ledger.release(session.ticket.payload.ticket_id);
         }
         self.reverse.clear();
     }
 
-    fn observe_time(&mut self, now: i64) -> Result<(), RelayError> {
-        if now < self.last_time {
+    fn observe_time(&mut self, now: i64) -> Result<i64, RelayError> {
+        if self.last_time.saturating_sub(now) > 2 {
             return Err(RelayError::ClockRollback);
         }
-        self.last_time = now;
-        Ok(())
+        self.last_time = self.last_time.max(now);
+        Ok(self.last_time)
     }
 
     /// Policy application and in-flight eviction share a single exclusive state transition.
@@ -153,7 +194,7 @@ impl RelaySessionTable {
         trusted_key: &VerifyingKey,
         now: i64,
     ) -> Result<usize, RelayError> {
-        self.observe_time(now)?;
+        let now = self.observe_time(now)?;
         // A snapshot received after a partition must not resurrect stale sessions.
         let before = self.len();
         if self.policy.ensure_current(now).is_err() {
@@ -177,10 +218,16 @@ impl RelaySessionTable {
 
     /// Run on the host timer as well as on policy changes, including when no traffic arrives.
     pub fn prune(&mut self, now: i64) -> Result<usize, RelayError> {
-        self.observe_time(now)?;
+        let now = self.observe_time(now)?;
         let before = self.len();
         self.sessions.retain(|_, session| {
-            if self.policy.check_ticket(&session.ticket, now).is_err() {
+            if let Err(err) = self.policy.check_ticket(&session.ticket, now) {
+                let outcome = if matches!(err, RelayError::TicketExpired { .. }) {
+                    RelayAuditOutcome::RejectedReplay
+                } else {
+                    RelayAuditOutcome::RejectedRevoked
+                };
+                session.audit(self.audit.as_deref(), now, outcome);
                 self.reverse.remove(&session.b.id);
                 self.ledger.release(session.ticket.payload.ticket_id);
                 false
@@ -200,7 +247,7 @@ impl RelaySessionTable {
         req: &SessionAttachRequest,
         now: i64,
     ) -> Result<(RelaySessionId, RelaySessionId), RelayError> {
-        self.observe_time(now)?;
+        let now = self.observe_time(now)?;
         self.policy.ensure_current(now)?;
         ticket.verify(trusted_key)?;
         self.policy.check_ticket(&ticket, now)?;
@@ -232,17 +279,23 @@ impl RelaySessionTable {
         let a = RelaySessionId(last.saturating_sub(1));
         let b = RelaySessionId(last);
         // Final fallible admission step, before publishing either hop.
-        self.ledger
-            .reserve(p.ticket_id, p.expires_at, p.relay_quota_bytes, now)?;
+        self.ledger.reserve(
+            p.ticket_id,
+            p.expires_at,
+            p.relay_quota_bytes,
+            now,
+            [p.initiator_pk, p.responder_pk],
+        )?;
         self.next_id = last;
-        self.sessions.insert(
-            a,
-            Session {
-                ticket,
-                a: Hop::new(a, req.peer_a, req.addr_a, req.hop_key_a),
-                b: Hop::new(b, req.peer_b, req.addr_b, req.hop_key_b),
-            },
-        );
+        let session = Session {
+            started: now,
+            forwarded: 0,
+            ticket,
+            a: Hop::new(a, req.peer_a, req.addr_a, req.hop_key_a),
+            b: Hop::new(b, req.peer_b, req.addr_b, req.hop_key_b),
+        };
+        session.audit(self.audit.as_deref(), now, RelayAuditOutcome::Attached);
+        self.sessions.insert(a, session);
         self.reverse.insert(b, a);
         Ok((a, b))
     }
@@ -252,12 +305,19 @@ impl RelaySessionTable {
     }
 
     pub fn close(&mut self, id: RelaySessionId) {
+        self.close_with(id, RelayAuditOutcome::ForwardedClosed);
+    }
+
+    fn close_with(&mut self, id: RelaySessionId, outcome: RelayAuditOutcome) {
         if let Some(session) = self.sessions.remove(&self.primary(id)) {
+            session.audit(self.audit.as_deref(), self.last_time, outcome);
             self.reverse.remove(&session.b.id);
             self.ledger.release(session.ticket.payload.ticket_id);
         }
     }
 
+    /// Rebinding preserves the sequence window. Before sequence exhaustion, reattach with new
+    /// session IDs and fresh exporter keys, even when the address remains unchanged.
     /// Only the authenticated control adapter calls this after validating return reachability.
     pub fn confirm_control_path(
         &mut self,
@@ -267,7 +327,7 @@ impl RelaySessionTable {
         generation: u64,
         now: i64,
     ) -> Result<(), RelayError> {
-        self.observe_time(now)?;
+        let now = self.observe_time(now)?;
         let key = self.primary(id);
         let session = self
             .sessions
@@ -290,7 +350,7 @@ impl RelaySessionTable {
         src_addr: SocketAddr,
         now: i64,
     ) -> Result<(SocketAddr, Bytes), RelayError> {
-        self.observe_time(now)?;
+        let now = self.observe_time(now)?;
         self.policy.ensure_current(now)?;
         let (header, inner) = RelayHeader::decode_frame(datagram)?;
         let id = RelaySessionId(header.session_id);
@@ -303,7 +363,7 @@ impl RelaySessionTable {
         let (ticket_id, expiry, quota) = (p.ticket_id, p.expires_at, p.relay_quota_bytes);
         // Policy updates synchronously evict every affected session. Only time changes between updates.
         if now >= expiry {
-            self.close(id);
+            self.close_with(id, RelayAuditOutcome::RejectedReplay);
             return Err(RelayError::TicketExpired {
                 expires_at: expiry,
                 now,
@@ -321,13 +381,15 @@ impl RelaySessionTable {
             .ledger
             .charge(ticket_id, expiry, quota, inner.len() as u64, now)
         {
-            self.close(id);
+            self.close_with(id, RelayAuditOutcome::QuotaExhausted);
             return Err(err);
         }
-        Ok((
+        let packet = (
             dst.addr,
             RelayHeader::seal_frame(&dst.key, dst.id.0, header.seq, inner)?,
-        ))
+        );
+        session.forwarded = session.forwarded.saturating_add(inner.len() as u64);
+        Ok(packet)
     }
 }
 

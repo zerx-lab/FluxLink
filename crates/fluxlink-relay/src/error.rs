@@ -45,6 +45,8 @@ pub enum RelayError {
         /// Requested bytes in the rejected packet.
         requested: u64,
     },
+    #[error("per-peer ledger capacity exceeded ({capacity})")]
+    PeerLedgerFull { capacity: usize },
     /// Bounded in-memory replay ledger reached its capacity limit after pruning expired tickets.
     #[error("replay ledger capacity exceeded (capacity={capacity})")]
     LedgerCapacityExceeded {

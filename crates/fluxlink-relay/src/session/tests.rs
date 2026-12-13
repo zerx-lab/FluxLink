@@ -153,6 +153,50 @@ fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
 }
 
 #[test]
+fn peer_limit_and_audit_survive_reconnect() -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::{Arc, Mutex};
+    struct Records(Arc<Mutex<Vec<RelayAuditRecord>>>);
+    impl AuditSink for Records {
+        fn record(&self, e: &RelayAuditRecord) {
+            self.0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(RelayAuditRecord { reason: None, ..*e });
+        }
+    }
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    relay.set_per_peer_ledger_limit(std::num::NonZeroUsize::MIN);
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+    let (id, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    relay.close(id);
+    let (id, _) = relay.attach(ticket(&signer, 2), &key, &request(), 1501)?;
+    let frame = RelayHeader::seal_frame(&[17; 32], id.0, u32::MAX, &[192; 12])?;
+    relay.route_datagram(&frame, ADDRESS_A, 1500)?;
+    relay.confirm_control_path(id, A, ADDRESS_A, 1, 1501)?;
+    assert!(matches!(
+        relay.route_datagram(&frame, ADDRESS_A, 1501),
+        Err(RelayError::ReplayedSequence { .. })
+    ));
+    relay.close(id);
+    assert_eq!(
+        relay.attach(ticket(&signer, 3), &key, &request(), 1501),
+        Err(RelayError::PeerLedgerFull { capacity: 1 })
+    );
+    relay.attach(ticket(&signer, 2), &key, &request(), 1501)?;
+    let lock = records.lock().map_err(|_| "audit lock")?;
+    assert!(
+        lock.iter()
+            .any(|r| r.outcome == RelayAuditOutcome::ForwardedClosed
+                && r.ticket_id == TicketId([2; 16])
+                && r.bytes_forwarded == 12)
+    );
+    Ok(())
+}
+
+#[test]
 fn admission_reserves_capacity_and_reconnect_preserves_billed_bytes()
 -> Result<(), Box<dyn std::error::Error>> {
     let signer = SigningKey::from_bytes(&[7; 32]);

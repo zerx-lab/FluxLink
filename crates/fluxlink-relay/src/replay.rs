@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use fluxlink_proto::ticket::TicketId;
+use fluxlink_proto::ticket::{PeerId, TicketId};
 
 use crate::RelayError;
 
@@ -63,12 +63,15 @@ struct TicketQuotaState {
     quota_bytes: u64,
     used_bytes: u64,
     attached: bool,
+    peers: Option<[PeerId; 2]>,
 }
 
 /// Bounded in-memory TTL ledger keyed by [`TicketId`] that prevents cross-reconnect quota overspend.
 #[derive(Debug)]
 pub struct TicketReplayLedger {
     max_entries: usize,
+    per_peer_limit: usize,
+    peer_counts: HashMap<PeerId, usize>,
     entries: HashMap<TicketId, TicketQuotaState>,
 }
 
@@ -77,8 +80,14 @@ impl TicketReplayLedger {
     pub fn new(max_entries: usize) -> Self {
         Self {
             max_entries,
+            per_peer_limit: max_entries.div_ceil(4).max(2).min(max_entries),
+            peer_counts: HashMap::new(),
             entries: HashMap::new(),
         }
+    }
+
+    pub(crate) fn set_peer_limit(&mut self, limit: std::num::NonZeroUsize) {
+        self.per_peer_limit = limit.get();
     }
 
     /// Returns the number of tracked ticket records.
@@ -94,8 +103,13 @@ impl TicketReplayLedger {
     /// Removes all ticket records whose `expires_at <= now_unix_secs`.
     pub fn prune_expired(&mut self, now_unix_secs: i64) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|_, state| state.expires_at > now_unix_secs);
+        self.entries.retain(|_, state| {
+            if state.expires_at > now_unix_secs {
+                return true;
+            }
+            release_counts(&mut self.peer_counts, state.peers);
+            false
+        });
         before.saturating_sub(self.entries.len())
     }
 
@@ -113,12 +127,28 @@ impl TicketReplayLedger {
         expires_at: i64,
         quota_bytes: u64,
         now: i64,
+        peers: [PeerId; 2],
     ) -> Result<(), RelayError> {
         if quota_bytes == 0 {
             return Err(RelayError::QuotaExhausted {
                 remaining: 0,
                 requested: 1,
             });
+        }
+        if !self.entries.contains_key(&ticket_id) {
+            if self.entries.len() >= self.max_entries || self.peer_full(peers) {
+                self.prune_expired(now);
+            }
+            if self.entries.len() >= self.max_entries {
+                return Err(RelayError::LedgerCapacityExceeded {
+                    capacity: self.max_entries,
+                });
+            }
+            if self.peer_full(peers) {
+                return Err(RelayError::PeerLedgerFull {
+                    capacity: self.per_peer_limit,
+                });
+            }
         }
         let state = self.entry(ticket_id, expires_at, quota_bytes, now)?;
         if state.attached {
@@ -130,8 +160,24 @@ impl TicketReplayLedger {
                 requested: 1,
             });
         }
+        if state.peers.is_some_and(|existing| existing != peers) {
+            return Err(RelayError::ConflictingLease);
+        }
+        let new = state.peers.is_none();
+        state.peers = Some(peers);
         state.attached = true;
+        if new {
+            for peer in peers {
+                *self.peer_counts.entry(peer).or_default() += 1;
+            }
+        }
         Ok(())
+    }
+
+    fn peer_full(&self, peers: [PeerId; 2]) -> bool {
+        peers
+            .iter()
+            .any(|peer| self.peer_counts.get(peer).copied().unwrap_or(0) >= self.per_peer_limit)
     }
 
     /// Unused reservations are recoverable. Spent quota survives until expiry.
@@ -140,7 +186,7 @@ impl TicketReplayLedger {
             self.entries.entry(ticket_id)
         {
             if entry.get().used_bytes == 0 {
-                entry.remove();
+                release_counts(&mut self.peer_counts, entry.remove().peers);
             } else {
                 entry.get_mut().attached = false;
             }
@@ -175,6 +221,7 @@ impl TicketReplayLedger {
             quota_bytes,
             used_bytes: 0,
             attached: false,
+            peers: None,
         });
 
         if state.expires_at != expires_at || state.quota_bytes != quota_bytes {
@@ -204,6 +251,18 @@ impl TicketReplayLedger {
 
         state.used_bytes = state.used_bytes.saturating_add(charge_bytes);
         Ok(state.quota_bytes.saturating_sub(state.used_bytes))
+    }
+}
+
+fn release_counts(counts: &mut HashMap<PeerId, usize>, peers: Option<[PeerId; 2]>) {
+    for peer in peers.into_iter().flatten() {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(peer) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
     }
 }
 

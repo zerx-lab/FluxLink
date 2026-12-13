@@ -14,6 +14,7 @@ use crate::RelayError;
 pub struct RevocationStore {
     sequence: u64,
     min_epoch: u64,
+    max_lease_secs: u32,
     current: Option<PolicyRevision>,
     revoked: HashSet<PolicyTarget>,
     revoked_keys: HashSet<String>,
@@ -25,10 +26,16 @@ impl RevocationStore {
         Self {
             sequence: min_sequence.saturating_sub(1),
             min_epoch,
+            max_lease_secs: 60,
             current: None,
             revoked: HashSet::new(),
             revoked_keys: HashSet::new(),
         }
+    }
+
+    /// Maximum lifetime accepted for subsequent signed policy revisions.
+    pub fn set_max_lease_secs(&mut self, seconds: std::num::NonZeroU32) {
+        self.max_lease_secs = seconds.get();
     }
 
     pub const fn last_sequence(&self) -> u64 {
@@ -63,7 +70,7 @@ impl RevocationStore {
         }
         if r.issued_at > now
             || r.expires_at <= now
-            || r.expires_at.saturating_sub(r.issued_at) > 60
+            || r.expires_at.saturating_sub(r.issued_at) > i64::from(self.max_lease_secs)
             || r.min_policy_epoch < self.min_epoch
         {
             return Err(RelayError::PolicyUnavailable);
@@ -76,7 +83,6 @@ impl RevocationStore {
                 self.current = None;
                 // Resync must cover the highest authenticated revision already observed.
                 self.sequence = r.sequence.saturating_sub(1);
-                self.min_epoch = r.min_policy_epoch;
                 return Err(RelayError::PolicyGap);
             }
         } else {
@@ -224,8 +230,17 @@ mod tests {
         ));
         store.apply_verified_envelope(sign(5, None, vec![]), &key, 1000)?;
         store.check_content(content, 1000)?;
+        let missing = PolicyEnvelope::sign(
+            PolicyRevision {
+                min_policy_epoch: 11,
+                ..sign(7, Some(6), vec![]).revision
+            },
+            vec![],
+            "gov".into(),
+            &signer,
+        );
         assert_eq!(
-            store.apply_verified_envelope(sign(7, Some(6), vec![]), &key, 1001),
+            store.apply_verified_envelope(missing, &key, 1001),
             Err(RelayError::PolicyGap)
         );
         assert_eq!(
@@ -252,6 +267,13 @@ mod tests {
                 ..
             })
         ));
+        let shorter = std::num::NonZeroU32::new(59).ok_or("lease")?;
+        store.set_max_lease_secs(shorter);
+        assert_eq!(
+            store.apply_verified_envelope(sign(8, None, vec![]), &key, 1003),
+            Err(RelayError::PolicyUnavailable)
+        );
+        store.set_max_lease_secs(std::num::NonZeroU32::new(60).ok_or("lease")?);
         store.apply_verified_envelope(sign(8, None, vec![]), &key, 1003)?;
         store.check_content(content, 1059)?;
         assert_eq!(
