@@ -8,6 +8,7 @@
 //! - Zero `unsafe`.
 //! - Default builds contain zero public HTTP/WebSocket clients.
 
+pub mod budget;
 pub mod demux;
 pub mod error;
 pub mod mapped_addr;
@@ -15,6 +16,7 @@ pub mod policy;
 pub mod socket;
 pub mod transport;
 
+pub use budget::{UplinkBudget, UplinkError, udp_egress_bytes};
 pub use error::SockError;
 pub use mapped_addr::{MappedAddr, MappedAddrTable, RealRoute};
 pub use policy::{

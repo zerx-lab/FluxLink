@@ -95,6 +95,12 @@ pub trait NetworkPolicy: Send + Sync {
     fn proxy_environment_active(&self) -> bool {
         false
     }
+
+    /// Whether the host permits native UDP (candidate collection, direct QUIC, and UDP relay).
+    /// This describes permission, independently of observed UDP reachability.
+    fn allow_native_udp(&self) -> bool {
+        !self.proxy_environment_active()
+    }
 }
 
 /// Conservative default [`NetworkPolicy`] filtering loopback, virtual/TUN interfaces,
@@ -109,7 +115,7 @@ impl DefaultNetworkPolicy {
         if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
             return false;
         }
-        let seg0 = addr.segments()[0];
+        let [seg0, ..] = addr.segments();
         let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
         let is_ula = (seg0 & 0xFE00) == 0xFC00;
         !is_link_local && !is_ula
@@ -147,6 +153,10 @@ impl NetworkPolicy for DefaultNetworkPolicy {
 /// Enumerates local OS network interfaces via `netdev` (preserving RFC 8981 IPv6 flags)
 /// and filters interfaces and addresses through `policy`.
 pub fn collect_local_interfaces(policy: &dyn NetworkPolicy) -> Vec<InterfaceInfo> {
+    if !policy.allow_native_udp() {
+        return Vec::new();
+    }
+
     netdev::get_interfaces()
         .into_iter()
         .filter_map(|iface| {

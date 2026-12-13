@@ -54,8 +54,8 @@ impl MappedAddr {
     pub const fn is_in_mapped_prefix(addr: SocketAddr) -> bool {
         match addr {
             SocketAddr::V6(v6) => {
-                let segs = v6.ip().segments();
-                segs[0] == MAPPED_PREFIX_SEG0 && segs[1] == MAPPED_PREFIX_SEG1
+                let [seg0, seg1, ..] = v6.ip().segments();
+                seg0 == MAPPED_PREFIX_SEG0 && seg1 == MAPPED_PREFIX_SEG1
             }
             SocketAddr::V4(_) => false,
         }
