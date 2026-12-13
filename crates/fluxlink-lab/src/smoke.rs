@@ -158,7 +158,7 @@ pub fn run_cross_crate_contract_smoke() -> Result<(), Box<dyn std::error::Error>
     let authentic =
         RelayHeader::seal_frame(&key_a, sid_a.0, 1, &[0xC0u8; MAX_RELAY_INNER_PAYLOAD])?;
     if !matches!(
-        classify_datagram(&authentic)?,
+        classify_datagram(&authentic),
         DemuxDecision::FluxLinkRelay {
             inner_len: MAX_RELAY_INNER_PAYLOAD,
             ..

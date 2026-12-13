@@ -273,6 +273,76 @@ mod tests {
         assert!(!policy.allow_candidate_addr(&eth0, &deprecated_v6));
         assert!(!policy.allow_candidate_addr(&eth0, &ula_v6));
         assert!(!policy.allow_candidate_addr(&utun, &good_v6));
+
+        // Unclassified, loopback and down interfaces are never candidate sources.
+        let variant = |kind, is_up| InterfaceInfo {
+            index: 2,
+            name: String::from("eth0"),
+            kind,
+            is_up,
+            addrs: Vec::new(),
+        };
+        for kind in [
+            InterfaceKind::Unknown,
+            InterfaceKind::Loopback,
+            InterfaceKind::VirtualOrTunnel,
+        ] {
+            let other = variant(kind, true);
+            assert!(!policy.allow_interface(&other));
+            assert!(!policy.allow_candidate_addr(&other, &good_v6));
+        }
+        let down = variant(InterfaceKind::Physical, false);
+        assert!(!policy.allow_interface(&down));
+        assert!(!policy.allow_candidate_addr(&down, &good_v6));
+
+        // IPv4 loopback, link-local and broadcast addresses are not Host candidates.
+        for v4 in [
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::new(169, 254, 10, 1),
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::UNSPECIFIED,
+        ] {
+            assert!(!policy.allow_candidate_addr(&eth0, &InterfaceAddr::V4(v4)));
+        }
+        assert!(
+            policy.allow_candidate_addr(&eth0, &InterfaceAddr::V4(Ipv4Addr::new(192, 168, 1, 20)))
+        );
+
+        // Tentative and duplicated IPv6 addresses are excluded even when otherwise global.
+        for flags in [Ipv6AddrFlags::TENTATIVE, Ipv6AddrFlags::DUPLICATED] {
+            assert!(!policy.allow_candidate_addr(
+                &eth0,
+                &InterfaceAddr::V6 {
+                    addr: Ipv6Addr::new(0x2409, 0x8a00, 0, 1, 0, 0, 0, 4),
+                    flags,
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn native_udp_denial_yields_no_interfaces() {
+        struct ProxyOnly;
+
+        impl NetworkPolicy for ProxyOnly {
+            fn allow_interface(&self, _iface: &InterfaceInfo) -> bool {
+                true
+            }
+
+            fn allow_candidate_addr(&self, _iface: &InterfaceInfo, _addr: &InterfaceAddr) -> bool {
+                true
+            }
+
+            fn proxy_environment_active(&self) -> bool {
+                true
+            }
+        }
+
+        assert!(!ProxyOnly.allow_native_udp());
+        assert_eq!(
+            collect_local_interfaces(&ProxyOnly),
+            [] as [InterfaceInfo; 0]
+        );
     }
 
     #[test]

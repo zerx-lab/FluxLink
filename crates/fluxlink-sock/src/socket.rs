@@ -1,5 +1,6 @@
 use std::net::{SocketAddr, UdpSocket};
 use std::num::NonZeroU32;
+use std::sync::{Mutex, MutexGuard};
 
 use noq_udp::{UdpSockRef, UdpSocketState};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
@@ -45,7 +46,7 @@ pub fn bind_udp_socket(
 
     if let Some(raw_idx) = iface_index {
         let non_zero = NonZeroU32::new(raw_idx).ok_or(SockError::InvalidInterfaceIndex)?;
-        bind_to_interface_index(&sock, local_addr.is_ipv6(), non_zero)?;
+        bind_to_interface_index(&sock, local_addr, non_zero)?;
     }
 
     sock.bind(&SockAddr::from(local_addr))?;
@@ -62,10 +63,10 @@ pub fn bind_udp_socket(
 ))]
 fn bind_to_interface_index(
     sock: &Socket,
-    is_ipv6: bool,
+    local_addr: std::net::SocketAddr,
     ifindex: NonZeroU32,
 ) -> Result<(), SockError> {
-    if is_ipv6 {
+    if local_addr.is_ipv6() {
         sock.bind_device_by_index_v6(Some(ifindex))?;
     } else {
         sock.bind_device_by_index_v4(Some(ifindex))?;
@@ -83,11 +84,10 @@ fn bind_to_interface_index(
 )))]
 fn bind_to_interface_index(
     _sock: &Socket,
-    _is_ipv6: bool,
+    local_addr: std::net::SocketAddr,
     _ifindex: NonZeroU32,
 ) -> Result<(), SockError> {
-    // On Windows/other platforms, interface egress selection is achieved by binding to the target local IP.
-    Ok(())
+    Err(SockError::UnsupportedInterfaceBinding { local_addr })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -96,20 +96,37 @@ enum SavedHopLimit {
     V6(u32),
 }
 
-/// RAII serial low-TTL warmup guard preventing concurrent TTL leakage onto regular QUIC packets.
+/// Process-wide mutex serializing low-TTL warmups.
 ///
-/// Captures the socket's original `IP_TTL` / `IPV6_UNICAST_HOPS` upon creation and unconditionally
-/// restores it in `Drop`.
+/// The hop limit is a socket-wide setting, so two overlapping guards (or a guard held while the
+/// QUIC stack sends on the same socket) would leak a low TTL onto regular traffic and could
+/// restore it in the wrong order. Holding this lock for the guard's lifetime makes overlapping
+/// and nested guards impossible: `enter` fails with [`SockError::LowTtlGuardBusy`] instead.
+static LOW_TTL_LOCK: Mutex<()> = Mutex::new(());
+
+/// RAII serial low-TTL warmup guard for one UDP socket.
+///
+/// The guard holds the process-wide low-TTL lock, so it is not `Send` and cannot
+/// be held across `.await` in a spawned task. Prefer a dedicated warmup socket: while a guard is
+/// alive every datagram sent on `socket` — including QUIC ACKs and retransmissions — carries
+/// `low_ttl` and is dropped by distant routers.
 #[derive(Debug)]
 pub struct LowTtlGuard<'a> {
     socket: &'a UdpSocket,
     saved: SavedHopLimit,
+    _lock: MutexGuard<'static, ()>,
 }
 
 impl<'a> LowTtlGuard<'a> {
     /// Temporarily sets `low_ttl` on `socket` (IPv4 `IP_TTL` or IPv6 `IPV6_UNICAST_HOPS`),
     /// returning a guard that restores the original hop limit on drop.
+    ///
+    /// Fails with [`SockError::LowTtlGuardBusy`] while another guard is alive.
     pub fn enter(socket: &'a UdpSocket, low_ttl: u32) -> Result<Self, SockError> {
+        let lock = LOW_TTL_LOCK.try_lock().or_else(|error| match error {
+            std::sync::TryLockError::Poisoned(poison) => Ok(poison.into_inner()),
+            std::sync::TryLockError::WouldBlock => Err(SockError::LowTtlGuardBusy),
+        })?;
         let local = socket.local_addr()?;
         let sock_ref = socket2::SockRef::from(socket);
         let saved = if local.is_ipv6() {
@@ -121,7 +138,11 @@ impl<'a> LowTtlGuard<'a> {
             sock_ref.set_ttl_v4(low_ttl)?;
             SavedHopLimit::V4(orig)
         };
-        Ok(Self { socket, saved })
+        Ok(Self {
+            socket,
+            saved,
+            _lock: lock,
+        })
     }
 }
 
@@ -145,7 +166,7 @@ impl Drop for LowTtlGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
     use super::*;
 
@@ -165,8 +186,25 @@ mod tests {
         {
             let _guard = LowTtlGuard::enter(&sock, 2)?;
             assert_eq!(sock_ref.ttl_v4()?, 2);
+            // Overlapping guards would restore the hop limit in the wrong order.
+            assert!(matches!(
+                LowTtlGuard::enter(&sock, 3),
+                Err(SockError::LowTtlGuardBusy)
+            ));
         }
         assert_eq!(sock_ref.ttl_v4()?, orig_ttl);
+
+        let v6_sock = bind_udp_socket(
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0)),
+            None,
+        )?;
+        let v6_ref = socket2::SockRef::from(&v6_sock);
+        let orig_hops = v6_ref.unicast_hops_v6()?;
+        {
+            let _guard = LowTtlGuard::enter(&v6_sock, 2)?;
+            assert_eq!(v6_ref.unicast_hops_v6()?, 2);
+        }
+        assert_eq!(v6_ref.unicast_hops_v6()?, orig_hops);
         Ok(())
     }
 }

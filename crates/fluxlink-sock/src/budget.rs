@@ -1,6 +1,6 @@
 use std::io;
 use std::num::NonZeroU64;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ pub enum UplinkError {
     /// Retry after the next potential replenishment, then compete for the shared credit.
     #[error("uplink budget exhausted, retry after {0:?}")]
     Wait(Duration),
-    /// The batch will never fit. Split it or increase the configured burst.
+    /// The batch can never fit the configured burst. Split it or increase the burst.
     #[error("send of {bytes} bytes exceeds uplink burst {burst}")]
     AboveBurst {
         /// Full accounted egress size.
@@ -35,9 +35,6 @@ pub enum UplinkError {
         /// Configured maximum burst.
         burst: u64,
     },
-    /// A sender unwound while holding the budget. Further sends fail closed.
-    #[error("uplink budget lock poisoned")]
-    Poisoned,
 }
 
 impl UplinkBudget {
@@ -53,9 +50,17 @@ impl UplinkBudget {
         }
     }
 
+    /// Configured burst ceiling in bytes.
+    pub const fn burst_bytes(&self) -> u64 {
+        self.burst
+    }
+
     /// Admits a nonblocking send with already accounted egress bytes. The callback executes
     /// under the shared lock and must not re-enter the budget or block. `Pending` spends nothing.
     /// An I/O error conservatively consumes the attempted bytes (a partial send may have occurred).
+    ///
+    /// A panic inside `send` leaves the bucket numbers untouched, so the lock is recovered
+    /// instead of failing every later sender closed.
     pub fn try_send<T>(
         &self,
         bytes: u64,
@@ -79,7 +84,7 @@ impl UplinkBudget {
         let rate = u128::from(self.rate.get());
         let ceiling = u128::from(self.burst) * NANOS_PER_SECOND;
         let cost = u128::from(bytes) * NANOS_PER_SECOND;
-        let mut bucket = self.bucket.lock().map_err(|_| UplinkError::Poisoned)?;
+        let mut bucket = self.bucket.lock().unwrap_or_else(PoisonError::into_inner);
         let now = now();
         if let Some(elapsed) = now.checked_duration_since(bucket.last) {
             bucket.credit = bucket
@@ -186,6 +191,45 @@ mod tests {
         assert!(matches!(
             budget.try_send_with_clock(1, || later, || Poll::Ready(Ok(())))?,
             Poll::Ready(Ok(()))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_panicking_sender_does_not_fail_later_sends_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let rate = NonZeroU64::new(1_000).ok_or("nonzero rate")?;
+        let burst = NonZeroU64::new(1_000).ok_or("nonzero burst")?;
+        let budget = UplinkBudget::new(rate, burst);
+        assert_eq!(budget.burst_bytes(), 1_000);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+            || -> Result<(), &'static str> {
+                let _guard = budget.bucket.lock().map_err(|_| "already poisoned")?;
+                std::panic::resume_unwind(Box::new("sender panicked mid-send"));
+            },
+        ));
+        assert!(unwound.is_err());
+
+        // The bucket numbers were not mutated by the unwinding sender, so admission continues.
+        assert!(matches!(
+            budget.try_send(500, || Poll::Ready(Ok(())))?,
+            Poll::Ready(Ok(()))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn a_batch_above_the_burst_is_rejected_explicitly() -> Result<(), Box<dyn std::error::Error>> {
+        let rate = NonZeroU64::new(1_000).ok_or("nonzero rate")?;
+        let burst = NonZeroU64::new(1_000).ok_or("nonzero burst")?;
+        let budget = UplinkBudget::new(rate, burst);
+        assert!(matches!(
+            budget.try_send(1_001, || Poll::Ready(Ok(()))),
+            Err(UplinkError::AboveBurst {
+                bytes: 1_001,
+                burst: 1_000,
+            })
         ));
         Ok(())
     }

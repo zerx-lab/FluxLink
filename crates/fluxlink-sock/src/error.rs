@@ -29,4 +29,13 @@ pub enum SockError {
     /// Non-zero interface index was required for OS binding (`bind_device_by_index`).
     #[error("interface index must be non-zero for device binding")]
     InvalidInterfaceIndex,
+    /// This platform cannot enforce a requested interface index.
+    #[error("interface-index binding is unsupported for {local_addr}")]
+    UnsupportedInterfaceBinding {
+        /// Local address that was requested together with an interface index.
+        local_addr: std::net::SocketAddr,
+    },
+    /// Another low-TTL warmup guard is already active in this process.
+    #[error("another low-TTL warmup guard is already active")]
+    LowTtlGuardBusy,
 }
