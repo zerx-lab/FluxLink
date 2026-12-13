@@ -16,7 +16,7 @@ impl RvConfig {
         min_sequence: u64,
         min_epoch: u64,
     ) -> Result<fluxlink_relay::RelaySessionTable, fluxlink_relay::RelayError> {
-        if rv_id.is_empty() {
+        if rv_id.is_empty() || self.validate().is_err() {
             return Err(fluxlink_relay::RelayError::Unauthorized);
         }
         fluxlink_relay::RelaySessionTable::new(

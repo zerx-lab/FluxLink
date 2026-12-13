@@ -15,6 +15,8 @@ pub const DEFAULT_MAX_SESSIONS: usize = 16_384;
 /// Errors produced when parsing or validating `fluxlink-rv` CLI configuration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
+    #[error("invalid relay configuration: {0}")]
+    InvalidConfiguration(&'static str),
     /// Unknown CLI option encountered.
     #[error("unknown argument: {0}")]
     UnknownArgument(String),
@@ -81,7 +83,41 @@ impl Default for RvConfig {
 
 impl RvConfig {
     /// Validates listener separation and bounded memory ceilings.
-    pub const fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_sessions == 0 || self.max_sessions > self.max_replay_entries {
+            return Err(ConfigError::InvalidConfiguration(
+                "require 1 <= sessions <= replay entries",
+            ));
+        }
+        if self.udp_listen.port() == 0
+            || self.udp_alt_listen.port() == 0
+            || self.ws_listen.is_some_and(|a| a.port() == 0)
+        {
+            return Err(ConfigError::InvalidConfiguration(
+                "listen ports must be nonzero",
+            ));
+        }
+        if self.static_endpoints.iter().any(|addr| {
+            addr.port() == 0
+                || match addr.ip().to_canonical() {
+                    IpAddr::V4(ip) => {
+                        ip.is_unspecified()
+                            || ip.is_loopback()
+                            || ip.is_private()
+                            || ip.is_link_local()
+                            || ip.is_multicast()
+                            || ip.is_broadcast()
+                    }
+                    IpAddr::V6(ip) => ip
+                        .segments()
+                        .first()
+                        .is_none_or(|first| first & 0xe000 != 0x2000),
+                }
+        }) {
+            return Err(ConfigError::InvalidConfiguration(
+                "static endpoints require a public unicast address and nonzero port",
+            ));
+        }
         if self.udp_listen.port() == self.udp_alt_listen.port() {
             return Err(ConfigError::ConflictingUdpPorts {
                 primary: self.udp_listen,
@@ -240,6 +276,17 @@ mod tests {
             other => return Err(format!("unexpected action: {other:?}").into()),
         }
 
+        for args in [
+            ["--static-endpoint", "127.0.0.1:443"],
+            ["--static-endpoint", "[::ffff:192.168.1.1]:443"],
+            ["--ws-listen", "[::]:0"],
+            ["--max-replay-entries", "1"],
+        ] {
+            assert!(matches!(
+                parse_args(args),
+                Err(ConfigError::InvalidConfiguration(_))
+            ));
+        }
         // Same port for primary and alternate UDP must be rejected.
         let conflict = parse_args(["--udp-listen", "[::]:443", "--udp-alt-listen", "[::]:443"]);
         assert!(matches!(
