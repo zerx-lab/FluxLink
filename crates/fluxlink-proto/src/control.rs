@@ -2,6 +2,10 @@ use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use crate::ProtoError;
+use crate::codec::{
+    bounded_count, ensure_exhausted, put_len_prefixed, take, take_array, take_domain, take_i64,
+    take_str, take_u8, take_u32, take_u64,
+};
 use crate::ticket::{AuditTraceId, PeerId, TicketId};
 
 const POLICY_ENVELOPE_SIGN_DOMAIN: &[u8] = b"fluxlink-policy-envelope-v2";
@@ -239,6 +243,72 @@ pub struct PolicyEnvelope {
 }
 
 impl PolicyEnvelope {
+    /// Encodes the full wire message: the canonical signing transcript followed by the 64-byte
+    /// signature, so the transmitted bytes are exactly the bytes that were signed.
+    pub fn encode(&self) -> Bytes {
+        let transcript = self.canonical_sign_bytes();
+        let mut buf = BytesMut::with_capacity(transcript.len() + 64);
+        buf.put_slice(&transcript);
+        buf.put_slice(&self.signature);
+        buf.freeze()
+    }
+
+    /// Decodes a wire message produced by [`Self::encode`].
+    ///
+    /// Structural only: call [`Self::verify`] before applying any directive.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut src = bytes;
+        take_domain(&mut src, POLICY_ENVELOPE_SIGN_DOMAIN)?;
+        let key_id = take_str(&mut src)?.to_owned();
+        let sequence = take_u64(&mut src)?;
+        let base_sequence = match take_u8(&mut src)? {
+            0 => None,
+            1 => Some(take_u64(&mut src)?),
+            raw => {
+                return Err(ProtoError::UnknownTag {
+                    field: "policy base sequence",
+                    raw,
+                });
+            }
+        };
+        let revision = PolicyRevision {
+            sequence,
+            base_sequence,
+            min_policy_epoch: take_u64(&mut src)?,
+            issued_at: take_i64(&mut src)?,
+            expires_at: take_i64(&mut src)?,
+        };
+        let declared_entries = take_u32(&mut src)?;
+        let count = bounded_count(src, declared_entries, 6)?;
+        let mut entries = Vec::with_capacity(count);
+        for _ in 0..count {
+            let target = decode_policy_target(&mut src)?;
+            let action = match take_u8(&mut src)? {
+                1 => PolicyAction::Revoke,
+                2 => PolicyAction::Clear,
+                raw => {
+                    return Err(ProtoError::UnknownTag {
+                        field: "policy action",
+                        raw,
+                    });
+                }
+            };
+            entries.push(RevocationEntry {
+                target,
+                action,
+                reason: take_str(&mut src)?.to_owned(),
+            });
+        }
+        let signature = take_array::<64>(&mut src)?;
+        ensure_exhausted(src)?;
+        Ok(Self {
+            revision,
+            entries,
+            key_id,
+            signature,
+        })
+    }
+
     /// Encodes the deterministic domain-separated signing transcript for Ed25519 verification.
     pub fn canonical_sign_bytes(&self) -> Bytes {
         let mut buf = BytesMut::with_capacity(128 + self.entries.len() * 64);
@@ -294,9 +364,23 @@ impl PolicyEnvelope {
     }
 }
 
-fn put_len_prefixed(buf: &mut BytesMut, data: &[u8]) {
-    buf.put_u32(u32::try_from(data.len()).unwrap_or(u32::MAX));
-    buf.put_slice(data);
+fn decode_policy_target(src: &mut &[u8]) -> Result<PolicyTarget, ProtoError> {
+    match take_u8(src)? {
+        0 => Ok(PolicyTarget::GlobalKillSwitch),
+        1 => Ok(PolicyTarget::Content(ContentId::decode(take(
+            src,
+            CONTENT_ID_WIRE_LEN,
+        )?)?)),
+        2 => Ok(PolicyTarget::Peer(PeerId(take_array::<32>(src)?))),
+        3 => Ok(PolicyTarget::AppId(take_u32(src)?)),
+        4 => Ok(PolicyTarget::SigningKeyId(take_str(src)?.to_owned())),
+        5 => Ok(PolicyTarget::Mapping(take_array::<16>(src)?)),
+        6 => Ok(PolicyTarget::Ticket(TicketId(take_array::<16>(src)?))),
+        raw => Err(ProtoError::UnknownTag {
+            field: "policy target",
+            raw,
+        }),
+    }
 }
 
 fn encode_policy_target(buf: &mut BytesMut, target: &PolicyTarget) {
@@ -455,5 +539,95 @@ mod tests {
             Err(ProtoError::InvalidSignature)
         );
         Ok(())
+    }
+
+    #[test]
+    fn policy_envelope_wire_roundtrip_and_rejects_unknown_tags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let content = ContentId {
+            blake3_root_hash: [0x5A; 32],
+            total_bytes: 1_073_741_824,
+        };
+        let entry = |target, action| RevocationEntry {
+            target,
+            action,
+            reason: String::from("audit-reason"),
+        };
+        let env = PolicyEnvelope::sign(
+            PolicyRevision {
+                sequence: 12,
+                base_sequence: Some(11),
+                min_policy_epoch: 3,
+                issued_at: 1_700_000_000,
+                expires_at: 1_700_000_060,
+            },
+            vec![
+                entry(PolicyTarget::GlobalKillSwitch, PolicyAction::Revoke),
+                entry(PolicyTarget::Content(content), PolicyAction::Clear),
+                entry(PolicyTarget::Peer(PeerId([7; 32])), PolicyAction::Revoke),
+                entry(PolicyTarget::AppId(99), PolicyAction::Revoke),
+                entry(
+                    PolicyTarget::SigningKeyId(String::from("cp-key")),
+                    PolicyAction::Revoke,
+                ),
+                entry(PolicyTarget::Mapping([9; 16]), PolicyAction::Clear),
+                entry(
+                    PolicyTarget::Ticket(TicketId([8; 16])),
+                    PolicyAction::Revoke,
+                ),
+            ],
+            String::from("gov-2026"),
+            &signing_key,
+        );
+        let wire = env.encode();
+        let decoded = PolicyEnvelope::decode(&wire)?;
+        assert_eq!(decoded, env);
+        decoded.verify(&signing_key.verifying_key())?;
+
+        for len in 0..wire.len() {
+            assert!(
+                PolicyEnvelope::decode(wire.get(..len).ok_or("envelope prefix")?).is_err(),
+                "prefix of {len} bytes was accepted"
+            );
+        }
+
+        // An unknown discriminant in an otherwise well-formed envelope must be rejected.
+        let unknown_action = PolicyEnvelope::decode(&rebuild_with_unknown_action(&wire)?);
+        assert_eq!(
+            unknown_action,
+            Err(ProtoError::UnknownTag {
+                field: "policy action",
+                raw: 0x7F,
+            })
+        );
+        Ok(())
+    }
+
+    /// Rebuilds `wire` with the first entry's action byte replaced by an unknown discriminant.
+    fn rebuild_with_unknown_action(wire: &[u8]) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let mut src = wire;
+        crate::codec::take_domain(&mut src, POLICY_ENVELOPE_SIGN_DOMAIN)?;
+        let _ = crate::codec::take_str(&mut src)?;
+        let _ = crate::codec::take_u64(&mut src)?;
+        match crate::codec::take_u8(&mut src)? {
+            0 => {}
+            1 => {
+                let _ = crate::codec::take_u64(&mut src)?;
+            }
+            other => return Err(format!("unexpected base tag {other}").into()),
+        }
+        let _ = crate::codec::take_u64(&mut src)?;
+        let _ = crate::codec::take_i64(&mut src)?;
+        let _ = crate::codec::take_i64(&mut src)?;
+        let _ = crate::codec::take_u32(&mut src)?;
+        // Target tag (0 = GlobalKillSwitch) then the action byte.
+        let _ = crate::codec::take_u8(&mut src)?;
+        let action_offset = wire.len() - src.len();
+        let mut rebuilt = wire.to_vec();
+        *rebuilt
+            .get_mut(action_offset)
+            .ok_or("action byte outside wire buffer")? = 0x7F;
+        Ok(rebuilt)
     }
 }

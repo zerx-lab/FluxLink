@@ -1,9 +1,12 @@
 //! Host admission decisions over verified local observations. No URL parsing, DNS or I/O.
 use crate::ProtoError;
-use crate::control::{ResourceKey, StrongDigestAlgo, TransferReceipt};
-use crate::ticket::TicketPayload;
+use crate::control::{ContentId, ResourceKey, StrongDigestAlgo, TransferReceipt};
+use crate::ticket::{AuditTraceId, PeerId, TicketId, TicketPayload};
 use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+
+use crate::codec::{ensure_exhausted, take, take_array, take_domain, take_u8, take_u32, take_u64};
+use crate::control::CONTENT_ID_WIRE_LEN;
 
 /// Classify each origin and redirect using the host's authenticated URL, route,
 /// resolved-address and credentials checks. Unknown observations stay private.
@@ -79,9 +82,11 @@ pub enum ReceiptEvidence {
     Disputed,
 }
 
+const RECEIPT_SIGN_DOMAIN: &[u8] = b"fluxlink-receipt-v2";
+
 fn transcript(r: &TransferReceipt) -> Bytes {
     let mut buf = BytesMut::with_capacity(192);
-    buf.put_slice(b"fluxlink-receipt-v2");
+    buf.put_slice(RECEIPT_SIGN_DOMAIN);
     buf.put_slice(&r.audit_trace_id.0);
     buf.put_slice(&r.ticket_id.0);
     buf.put_u32(r.app_id);
@@ -110,6 +115,75 @@ impl SignedReceipt {
             signature: key.sign(&transcript(&receipt)).to_bytes(),
             receipt,
         }
+    }
+
+    /// Encodes the full wire message: the signing transcript followed by the 64-byte signature.
+    pub fn encode(&self) -> Bytes {
+        let transcript = transcript(&self.receipt);
+        let mut buf = BytesMut::with_capacity(transcript.len() + 64);
+        buf.put_slice(&transcript);
+        buf.put_slice(&self.signature);
+        buf.freeze()
+    }
+
+    /// Decodes a wire message produced by [`Self::encode`]. Structural only; reconcile against
+    /// the issued ticket with [`Self::reconcile`] before trusting any field.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut src = bytes;
+        take_domain(&mut src, RECEIPT_SIGN_DOMAIN)?;
+        let audit_trace_id = AuditTraceId(take_array::<16>(&mut src)?);
+        let ticket_id = TicketId(take_array::<16>(&mut src)?);
+        let app_id = take_u32(&mut src)?;
+        let local_peer = PeerId(take_array::<32>(&mut src)?);
+        let remote_peer = PeerId(take_array::<32>(&mut src)?);
+        let content_id = match take_u8(&mut src)? {
+            0 => None,
+            1 => Some(ContentId::decode(take(&mut src, CONTENT_ID_WIRE_LEN)?)?),
+            raw => {
+                return Err(ProtoError::UnknownTag {
+                    field: "receipt content",
+                    raw,
+                });
+            }
+        };
+        let verified_bytes = take_u64(&mut src)?;
+        let duration_ms = take_u64(&mut src)?;
+        let terminal_code = match take_u8(&mut src)? {
+            0 => None,
+            1 => {
+                let len = src.len().checked_sub(64).ok_or(ProtoError::Truncated {
+                    expected: 64,
+                    actual: src.len(),
+                })?;
+                Some(
+                    std::str::from_utf8(take(&mut src, len)?)
+                        .map_err(|_| ProtoError::InvalidUtf8)?
+                        .to_owned(),
+                )
+            }
+            raw => {
+                return Err(ProtoError::UnknownTag {
+                    field: "receipt terminal code",
+                    raw,
+                });
+            }
+        };
+        let signature = take_array::<64>(&mut src)?;
+        ensure_exhausted(src)?;
+        Ok(Self {
+            receipt: TransferReceipt {
+                audit_trace_id,
+                ticket_id,
+                app_id,
+                local_peer,
+                remote_peer,
+                content_id,
+                verified_bytes,
+                duration_ms,
+                terminal_code,
+            },
+            signature,
+        })
     }
 
     fn validate(&self, issued: &TicketPayload) -> Result<(), ProtoError> {

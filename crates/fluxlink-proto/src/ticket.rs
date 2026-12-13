@@ -3,7 +3,11 @@ use std::net::SocketAddr;
 use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
-use crate::control::ContentId;
+use crate::codec::{
+    bounded_count, ensure_exhausted, put_len_prefixed, take, take_array, take_domain, take_i64,
+    take_len_prefixed, take_str, take_u8, take_u16, take_u32, take_u64,
+};
+use crate::control::{CONTENT_ID_WIRE_LEN, ContentId};
 
 use crate::ProtoError;
 
@@ -160,6 +164,9 @@ impl TicketPayload {
         {
             return Err(ProtoError::MissingBinding);
         }
+        if self.initiator_pk == self.responder_pk {
+            return Err(ProtoError::InvalidPeerPair);
+        }
         if self.expires_at <= self.issued_at || self.expires_at.saturating_sub(self.issued_at) > 300
         {
             return Err(ProtoError::InvalidTicketWindow {
@@ -244,9 +251,91 @@ impl TicketPayload {
     }
 }
 
-fn put_len_prefixed(buf: &mut BytesMut, data: &[u8]) {
-    buf.put_u32(u32::try_from(data.len()).unwrap_or(u32::MAX));
-    buf.put_slice(data);
+/// Decodes one [`RelayTarget`] from the canonical transcript encoding.
+fn decode_relay_target(src: &mut &[u8]) -> Result<RelayTarget, ProtoError> {
+    match take_u8(src)? {
+        0 => Ok(RelayTarget::Rv {
+            rv_id: take_str(src)?.to_owned(),
+        }),
+        1 => {
+            let relay_pk = PeerId(take_array::<32>(src)?);
+            let count = bounded_count(src, take_u32(src)?, 7)?;
+            let mut static_endpoints = Vec::with_capacity(count);
+            for _ in 0..count {
+                let addr = match take_u8(src)? {
+                    4 => SocketAddr::from((
+                        std::net::Ipv4Addr::from(take_array::<4>(src)?),
+                        take_u16(src)?,
+                    )),
+                    6 => SocketAddr::from((
+                        std::net::Ipv6Addr::from(take_array::<16>(src)?),
+                        take_u16(src)?,
+                    )),
+                    raw => {
+                        return Err(ProtoError::UnknownTag {
+                            field: "relay endpoint address family",
+                            raw,
+                        });
+                    }
+                };
+                static_endpoints.push(addr);
+            }
+            Ok(RelayTarget::Peer {
+                relay_pk,
+                static_endpoints,
+            })
+        }
+        raw => Err(ProtoError::UnknownTag {
+            field: "relay target kind",
+            raw,
+        }),
+    }
+}
+
+/// Decodes the payload fields that follow the transcript's `key_id`.
+fn decode_payload_fields(src: &mut &[u8]) -> Result<TicketPayload, ProtoError> {
+    let version = take_u8(src)?;
+    let ticket_id = TicketId(take_array::<16>(src)?);
+    let audit_trace_id = AuditTraceId(take_array::<16>(src)?);
+    let app_id = take_u32(src)?;
+    let policy_epoch = take_u64(src)?;
+    let flags = TicketFlags::from_bits_strict(take_u16(src)?)?;
+    let initiator_pk = PeerId(take_array::<32>(src)?);
+    let responder_pk = PeerId(take_array::<32>(src)?);
+    let relay_target = decode_relay_target(src)?;
+    let relay_instance = take_array::<16>(src)?;
+    let binding = match take_u8(src)? {
+        0 => None,
+        1 => Some(ContentBinding {
+            content_id: ContentId::decode(take(src, CONTENT_ID_WIRE_LEN)?)?,
+            mapping_id: take_array::<16>(src)?,
+        }),
+        raw => {
+            return Err(ProtoError::UnknownTag {
+                field: "ticket content binding",
+                raw,
+            });
+        }
+    };
+    Ok(TicketPayload {
+        version,
+        ticket_id,
+        audit_trace_id,
+        app_id,
+        policy_epoch,
+        flags,
+        initiator_pk,
+        responder_pk,
+        relay_target,
+        relay_instance,
+        binding,
+        relay_quota_bytes: take_u64(src)?,
+        punch_budget: take_u16(src)?,
+        issued_at: take_i64(src)?,
+        expires_at: take_i64(src)?,
+        app_scope: take_u16(src)?,
+        app_claims: take_len_prefixed(src)?.to_vec(),
+    })
 }
 
 /// Ed25519-signed capability ticket with `key_id` for smooth key rotation.
@@ -261,6 +350,34 @@ pub struct SignedTicket {
 }
 
 impl SignedTicket {
+    /// Encodes the full wire message: the canonical signing transcript followed by the 64-byte
+    /// signature, so the transmitted bytes are exactly the bytes that were signed.
+    pub fn encode(&self) -> Bytes {
+        let transcript = self.payload.canonical_sign_bytes(&self.key_id);
+        let mut buf = BytesMut::with_capacity(transcript.len() + 64);
+        buf.put_slice(&transcript);
+        buf.put_slice(&self.signature);
+        buf.freeze()
+    }
+
+    /// Decodes a wire message produced by [`Self::encode`].
+    ///
+    /// Structural only: call [`Self::verify`] (or [`Self::verify_key_bytes`]) before trusting any
+    /// field, and treat the result as untrusted input.
+    pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        let mut src = bytes;
+        take_domain(&mut src, TICKET_SIGN_DOMAIN)?;
+        let key_id = take_str(&mut src)?.to_owned();
+        let payload = decode_payload_fields(&mut src)?;
+        let signature = take_array::<64>(&mut src)?;
+        ensure_exhausted(src)?;
+        Ok(Self {
+            key_id,
+            payload,
+            signature,
+        })
+    }
+
     /// Signs `payload` under `signing_key` and binds `key_id` into the signed transcript.
     pub fn sign(key_id: String, payload: TicketPayload, signing_key: &SigningKey) -> Self {
         let msg = payload.canonical_sign_bytes(&key_id);
@@ -379,6 +496,70 @@ mod tests {
         assert_eq!(
             signed.verify(&verifying_key),
             Err(ProtoError::InvalidSignature)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ticket_wire_roundtrip_and_malformed_input() -> Result<(), Box<dyn std::error::Error>> {
+        let signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let verifying_key = signing_key.verifying_key();
+
+        for target in [
+            RelayTarget::Rv {
+                rv_id: String::from("cn-sh-1"),
+            },
+            RelayTarget::Peer {
+                relay_pk: PeerId([0x77; 32]),
+                static_endpoints: vec!["192.0.2.10:443".parse()?, "[2001:db8::1]:3478".parse()?],
+            },
+        ] {
+            let mut payload = sample_payload(
+                TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_ROLE_REVERSAL),
+            );
+            payload.relay_target = target;
+            let signed = SignedTicket::sign(String::from("cp-key-2026"), payload, &signing_key);
+            let wire = signed.encode();
+
+            let decoded = SignedTicket::decode(&wire)?;
+            assert_eq!(decoded, signed);
+            decoded.verify(&verifying_key)?;
+
+            // Every truncated prefix and any trailing byte must be rejected without panicking.
+            for len in 0..wire.len() {
+                assert!(
+                    SignedTicket::decode(wire.get(..len).ok_or("ticket prefix")?).is_err(),
+                    "prefix of {len} bytes was accepted"
+                );
+            }
+            let mut extended = wire.to_vec();
+            extended.push(0);
+            assert_eq!(
+                SignedTicket::decode(&extended),
+                Err(ProtoError::TrailingBytes { actual: 1 })
+            );
+        }
+
+        // Unknown flag bits are rejected by the decoder even before signature verification.
+        let mut unknown_flags = sample_payload(TicketFlags::ALLOW_RELAY_DATA);
+        unknown_flags.flags = TicketFlags(1 << 15);
+        let wire = SignedTicket {
+            key_id: String::from("cp-key-2026"),
+            payload: unknown_flags,
+            signature: [0; 64],
+        }
+        .encode();
+        assert_eq!(
+            SignedTicket::decode(&wire),
+            Err(ProtoError::UnknownTicketFlags { raw: 1 << 15 })
+        );
+
+        // A ticket bound to a single peer as both ends is structurally invalid.
+        let mut self_pair = sample_payload(TicketFlags::ALLOW_RELAY_DATA);
+        self_pair.responder_pk = self_pair.initiator_pk;
+        assert_eq!(
+            self_pair.validate_window(),
+            Err(ProtoError::InvalidPeerPair)
         );
         Ok(())
     }

@@ -35,6 +35,7 @@ pub const MAX_RELAY_INNER_PAYLOAD: usize = 1200;
 
 const PROBE_MAC_DOMAIN: &[u8] = b"fluxlink-probe-v1";
 const RELAY_MAC_DOMAIN: &[u8] = b"fluxlink-relay-0x0c-v1";
+const NAT_PROBE_MAC_DOMAIN: &[u8] = b"fluxlink-natprobe-v1";
 
 /// Constant-time 8-byte MAC tag equality check.
 #[inline]
@@ -122,6 +123,11 @@ impl ProbeKind {
 /// 20-byte authenticated direct path micro-probe (`0x0A` `ProbeReq` / `0x0B` `ProbeResp`).
 ///
 /// Layout: `[type: 1B][flags: 1B][session_tag: 6B][seq_nonce: 4B][truncated_mac: 8B]`.
+///
+/// The MAC is deterministic over `(kind, flags, session_tag, seq_nonce)`, so it carries no
+/// freshness of its own. A requester MUST pick a fresh `seq_nonce` per request (the responder
+/// echoes it) and reject already-seen values with [`ProbeReplayWindow`]; otherwise a captured
+/// `ProbeResp` can be replayed to keep a dead path looking validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ProbePacket {
     /// Request or response marker.
@@ -239,6 +245,58 @@ impl ProbePacket {
     }
 }
 
+/// 64-entry sliding anti-replay window for micro-probe `seq_nonce` values.
+///
+/// One window per peer and probe direction; it rejects replayed and out-of-window nonces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ProbeReplayWindow {
+    initialized: bool,
+    highest: u32,
+    bitmap: u64,
+}
+
+impl ProbeReplayWindow {
+    /// Creates an empty window.
+    pub const fn new() -> Self {
+        Self {
+            initialized: false,
+            highest: 0,
+            bitmap: 0,
+        }
+    }
+
+    /// Returns `true` when `nonce` is fresh and marks it seen; `false` for replays and nonces
+    /// older than the 64-entry window.
+    pub fn check_and_accept(&mut self, nonce: u32) -> bool {
+        if !self.initialized {
+            self.initialized = true;
+            self.highest = nonce;
+            self.bitmap = 1;
+            return true;
+        }
+        if nonce > self.highest {
+            let shift = nonce.saturating_sub(self.highest);
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.highest = nonce;
+            return true;
+        }
+        let delta = self.highest.saturating_sub(nonce);
+        if delta >= 64 {
+            return false;
+        }
+        let bit = 1u64 << delta;
+        if self.bitmap & bit != 0 {
+            return false;
+        }
+        self.bitmap |= bit;
+        true
+    }
+}
+
 /// 17-byte authenticated outer header for `0x0C` UDP relay packets.
 ///
 /// Layout: `[0x0C: 1B][session_id: 4B][seq: 4B][keyed_blake3_tag: 8B]`.
@@ -277,13 +335,21 @@ impl RelayHeader {
         ct_eq_8(self.tag, expected)
     }
 
-    /// Encapsulates `inner_payload` (`<= 1200B`) with a freshly authenticated 17-byte `0x0C` header.
+    /// Encapsulates `inner_payload` (`1..=1200B`) with a freshly authenticated 17-byte `0x0C` header.
+    ///
+    /// A relay-path sender MUST silently drop (never report as a send error) a QUIC packet that
+    /// exceeds [`MAX_RELAY_INNER_PAYLOAD`]: `noq` treats any `UdpSender::poll_send` error as fatal
+    /// for the whole connection, and path MTU discovery still probes above 1200B. Cap the relay
+    /// path's MTU instead of failing the send.
     pub fn seal_frame(
         hop_key: &[u8; 32],
         session_id: u32,
         seq: u32,
         inner_payload: &[u8],
     ) -> Result<Bytes, ProtoError> {
+        if inner_payload.is_empty() {
+            return Err(ProtoError::EmptyBuffer);
+        }
         if inner_payload.len() > MAX_RELAY_INNER_PAYLOAD {
             return Err(ProtoError::RelayPayloadTooLarge {
                 max: MAX_RELAY_INNER_PAYLOAD,
@@ -314,7 +380,8 @@ impl RelayHeader {
 
     /// Decodes a `0x0C` outer relay header and returns `(header, inner_payload_slice)`.
     ///
-    /// Enforces `inner_payload.len() <= MAX_RELAY_INNER_PAYLOAD` (`1200` bytes).
+    /// Enforces `1 <= inner_payload.len() <= MAX_RELAY_INNER_PAYLOAD` (`1200` bytes): an empty
+    /// inner payload is rejected so a session cannot be kept alive at zero quota cost.
     pub fn decode_frame(bytes: &[u8]) -> Result<(Self, &[u8]), ProtoError> {
         if bytes.is_empty() {
             return Err(ProtoError::EmptyBuffer);
@@ -338,6 +405,9 @@ impl RelayHeader {
                 expected: FRAME_RELAY_DATA,
                 actual,
             });
+        }
+        if payload.is_empty() {
+            return Err(ProtoError::EmptyBuffer);
         }
         if payload.len() > MAX_RELAY_INNER_PAYLOAD {
             return Err(ProtoError::RelayPayloadTooLarge {
@@ -376,6 +446,35 @@ pub struct NatProbePacket {
 }
 
 impl NatProbePacket {
+    /// Computes the 8-byte keyed BLAKE3 authentication tag over `(flags, challenge)` using the
+    /// probe key shared with the authenticated peer.
+    pub fn compute_auth_tag(key: &[u8; 32], flags: u8, challenge: u64) -> [u8; 8] {
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(NAT_PROBE_MAC_DOMAIN);
+        hasher.update(&[FRAME_NAT_PROBE, flags]);
+        hasher.update(&challenge.to_be_bytes());
+        let hash = hasher.finalize();
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
+        [b0, b1, b2, b3, b4, b5, b6, b7]
+    }
+
+    /// Constructs a tag-authenticated `0x0D` probe. `challenge` must be freshly random per probe.
+    pub fn new_authenticated(key: &[u8; 32], flags: u8, challenge: u64) -> Self {
+        Self {
+            flags,
+            challenge,
+            auth_tag: Self::compute_auth_tag(key, flags, challenge),
+        }
+    }
+
+    /// Verifies `self.auth_tag` in constant time against `key`.
+    pub fn verify_auth_tag(&self, key: &[u8; 32]) -> bool {
+        ct_eq_8(
+            self.auth_tag,
+            Self::compute_auth_tag(key, self.flags, self.challenge),
+        )
+    }
+
     /// Encodes the packet into its fixed 20-byte wire representation.
     pub fn encode(&self) -> [u8; PROBE_PACKET_LEN] {
         let mut out = [0u8; PROBE_PACKET_LEN];
@@ -525,6 +624,44 @@ mod tests {
                 actual: MAX_RELAY_INNER_PAYLOAD + 1,
             })
         );
+
+        // An empty inner payload would let a peer hold a relay session open at zero quota cost.
+        assert_eq!(
+            RelayHeader::seal_frame(&hop_key, 1, 1, &[]),
+            Err(ProtoError::EmptyBuffer)
+        );
+        let mut header_only = RelayHeader {
+            session_id: 1,
+            seq: 1,
+            tag: [0; 8],
+        }
+        .encode()
+        .to_vec();
+        header_only.truncate(RELAY_HEADER_LEN);
+        assert_eq!(
+            RelayHeader::decode_frame(&header_only),
+            Err(ProtoError::EmptyBuffer)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn nat_probe_auth_tag_and_probe_replay_window() -> Result<(), Box<dyn std::error::Error>> {
+        let key = [0x5Au8; 32];
+        let probe = NatProbePacket::new_authenticated(&key, 0x01, 0xDEAD_BEEF_CAFE_F00D);
+        let decoded = NatProbePacket::decode(&probe.encode())?;
+        assert_eq!(decoded, probe);
+        assert!(decoded.verify_auth_tag(&key));
+        assert!(!decoded.verify_auth_tag(&[0x11u8; 32]));
+
+        let mut window = ProbeReplayWindow::new();
+        assert!(window.check_and_accept(10));
+        assert!(!window.check_and_accept(10));
+        assert!(window.check_and_accept(11));
+        assert!(window.check_and_accept(9));
+        assert!(!window.check_and_accept(9));
+        assert!(window.check_and_accept(200));
+        assert!(!window.check_and_accept(100));
         Ok(())
     }
 

@@ -91,6 +91,29 @@ pub enum ProtoError {
     },
     #[error("receipt is inconsistent with the authorized endpoints or content")]
     InvalidReceipt,
+    /// Length-prefixed string field was not valid UTF-8.
+    #[error("wire string field is not valid UTF-8")]
+    InvalidUtf8,
+    /// Signing transcript did not start with the expected domain-separation prefix.
+    #[error("unexpected signing transcript domain")]
+    InvalidSignDomain,
+    /// Decoder finished a message with unread bytes left over.
+    #[error("trailing bytes after complete message: {actual} bytes")]
+    TrailingBytes {
+        /// Number of unconsumed bytes.
+        actual: usize,
+    },
+    /// Ticket bound the same peer as both initiator and responder.
+    #[error("ticket initiator and responder must be distinct peers")]
+    InvalidPeerPair,
+    /// A tagged wire variant carried an unknown discriminant.
+    #[error("unknown {field} tag: 0x{raw:02X}")]
+    UnknownTag {
+        /// Logical field that carried the tag.
+        field: &'static str,
+        /// Unknown discriminant byte.
+        raw: u8,
+    },
     #[error("reserved protocol field must be zero")]
     NonzeroReserved,
     #[error("unsupported protocol version {0}")]
