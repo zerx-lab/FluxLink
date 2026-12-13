@@ -15,7 +15,7 @@
 
 - **不采用现成重型 P2P 栈作为核心依赖**：Sia（付费存储合约）与 Willow（数据同步模型）不含所需穿透层；Pear/Hyperswarm 缺乏成熟的 Rust 打洞实现；libp2p 依赖重且公网设施在大陆不可依赖，实测基线约 70%；EasyTier（`easytier-core`，LGPL-3.0）是带路由与共享密钥模型的三层组网内核而非独立穿透库，其同网互信模型放入陌生人群体会成为 UDP 反射面，且许可证与本仓 Apache-2.0 不兼容。
 - **站在标准化 QUIC 能力上（`noq >= 1.7.0`），自研只做标准未覆盖的三块**：
-  1. 面向中国大陆与全球复杂网络的穿透增强：主动 NAT 画像（含 Hairpin 随机 nonce 自测、多离散端口块聚类与端口漂移率）、Trickle ICE / Happy Eyeballs 错峰并行竞速、拓扑感知免 root 串行多 TTL 预热、`PreserveSym` 零搜索直打、单向偏置端口预测、CGNAT 端口块内生日攻击与 ADM/APDM 分层交叉打洞、IGD:2 IPv6 防火墙开孔、RFC 7050 NAT64 感知、运行时 UDP QoS 逃逸与可选 `ws-relay` 企业代理穿透；
+  1. 面向中国大陆与全球复杂网络的穿透增强：主动 NAT 画像（含 Hairpin 随机 nonce 自测、多离散端口块聚类与端口漂移率）、Trickle ICE / Happy Eyeballs 错峰并行竞速、拓扑感知免 root 串行多 TTL 预热、`PreserveSym` 零搜索直打、单向偏置端口预测、CGNAT 端口块内生日攻击与 ADM/APDM 分层交叉打洞、IGD:2 IPv6 防火墙开孔、RFC 7050 NAT64 感知、运行时 UDP QoS 逃逸与宿主注入的企业代理通道；
   2. 双模、可热切的通用传输连接：通过 `MagicSock` 虚拟 `MappedAddr` 映射表统一管理多 OS socket 与 `noq` 路径，暴露 Stream + RFC 9221 DATAGRAM、一等 `Peer Relay`（与 `fluxlink-rv` 共用 `fluxlink-relay` 库）以及短会话（`Ephemeral`）与长会话（`Persistent` `Backup` 热切 + 在线续期）两类策略；
   3. **多协议社区目录和治理**。社区控制面维护 `ResourceKey ↔ content_id` 目录、审核记录、匹配与签票。核心库通过 `PolicyGuard`、`RevocationStore` 与 `ObservabilitySink` 执行宿主策略并记录可观测事实。
 - **群体连通率按实测统计**。仅当候选独立同分布时，至少连上一人的概率才是 $1-(1-p)^n$。共享出口、控制面和实现会带来共同故障。按网络类型和任务统计实际分母、可用来源数与首个有效数据时间。
@@ -52,7 +52,7 @@ flowchart TB
   ADP -. "组网 / 串流 / 隧道直用 PeerConn" .-> PATH
   HOST -- "注入 NetworkPolicy / PolicyGuard / ObservabilitySink / RelayTransport" --> PATH
   HOST -- "标准社区控制与审计协议（HTTPS）" --> CTRL
-  SOCK -- "QUIC 控制 + 17B 0x0C UDP（兜底经宿主/可选 ws-relay 走 HTTPS/WS 443）" --> RV
+  SOCK -- "QUIC 控制 + 17B 0x0C UDP（兜底经宿主 RelayTransport 走 HTTPS/WS 443）" --> RV
   RELAY --> RV
   CTRL -. "验签公钥 + PolicyEnvelope 实时撤销流；RV 回传中继审计流" .-> RV
   SOCK == "端到端加密直连（不经服务器）" ==> PEER["对端 FluxLink"]
@@ -69,7 +69,7 @@ flowchart TB
 | `fluxlink-proto` | 线协议、审计票据与治理 Schema | RFC 9443 私有帧（`0x04..=0x0F`）、NAT 画像、候选集合、审计增强型通用票据（`app_id` / `policy_epoch` / `audit_trace_id` / 不透明 `app_claims` / `RelayTarget`）、`ResourceKey` / `PolicyEnvelope` / `ObservabilityEvent` / `TransferReceipt` 纯类型 | 纯类型，零 I/O，零 `unsafe` |
 | `fluxlink-sock` | 底层套接字抽象 | `MagicSock`（实现 `noq::AsyncUdpSocket`、虚拟 `MappedAddr` 映射表规避 `noq#738` 并支持多 OS socket、IPv4/IPv6 双主 socket、生日攻击池、RAII 串行多 TTL 预热、RFC 9443 零歧义分流）、受控 TCP 兜底句柄、宿主 `NetworkPolicy` 跨平台绑卡/过滤 | 零 `unsafe`（`socket2` `"all"` / `noq-udp` / `netdev` 安全接口）；**默认零公网 HTTP/WS 客户端** |
 | `fluxlink-relay` | 共享中继引擎库 | 17B 认证 `0x0C` 轻帧转发状态机（防伪造配额 DoS + NAT 重绑定热更新）、`ticket_id` 有界 TTL 防重放账本、速率限制器、`SessionAttach` 编排、`RevocationStore` 热撤销阻断与结构化中继 `AuditSink` | 无业务 DB 依赖，零 `unsafe`；被 `fluxlink-rv` 与 `fluxlink-path`（`peer-relay` feature）共用 |
-| `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；`ws-relay` 与 `peer-relay` 均为可选 feature |
+| `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；`peer-relay` 为可选 feature，代理中继由宿主注入 |
 | `fluxlink-xfer` | 校验传输层（可选） | `bao-tree` 0.17+ BLAKE3 16 KiB 分组校验、区间租约自动回收、内容及映射分别撤销（`ERR_CONTENT_REVOKED` / `ERR_MAPPING_REVOKED`）、授权拒绝（`ERR_POLICY_DENIED`）、本地数据变化时中止（`ERR_LOCAL_DATA_CHANGED`） | 协议无关，可被多协议下载器、社区节点和模型分发宿主复用 |
 | `fluxlink-rv` | 会合与限额中继服务 | 共享中继核心，可信激活、签名策略同步、独立控制通道与结构化审计 | 不连接业务数据库，按实例隔离账本 |
 | `fluxlink-lab` | 仿真与基准 | Linux network namespace 全 NAT 矩阵仿真（含 Hairpin/NAT64/多端口块/UDP QoS/企业代理/1280B MTU）、弱网与缓冲膨胀仿真、与 EasyTier/iroh 对照基准测试 | 仅开发与 CI 使用 |
@@ -81,7 +81,7 @@ flowchart TB
 - **留在 FluxLink 内核**：协议无关的通用能力——“给定对端公钥、候选地址、审计能力票据、网络与治理策略、会话模式，返回支持 Stream + DATAGRAM 的已认证 `PeerConn`（并持续输出结构化 `ObservabilityEvent`、服从 `PolicyGuard` 热撤销）”，以及可选的 BLAKE3 流式区间传输与标准社区控制协议纯类型 Schema。
 - **留在多协议宿主应用（FluxDown 为首个旗舰宿主，开放第三方客户端接入）**：原协议下载与元数据解析（HTTP Range / FTP `REST` / BT `rqbit` 外部源注入 / ED2K）、本地做种索引、用户显式同意开关、上传限速/日配额/比例上限、协议隐私门禁（鉴权 URL / 非匿名 FTP / PT `private=1` 硬禁止）、挂接社区 `PolicyGuard` 与审计回执上报、网卡/代理跳过策略、iOS 商店包编译期剔除。
 - **留在 FluxLink 社区控制与治理面（早期可与 FluxCloud 共部署，按独立边界演进）**：内容资产台账与元数据审核、多协议 `ResourceKey ↔ content_id` 目录与 C2SP 透明日志、多宿主 `app_id` 与节点台账、Tracker（按 NAT 与运营商/省份匹配候选）、审计能力票据签发、全链路可观测审计检索与实时 `PolicyEnvelope` 撤销/下架处置。
-- **由宿主注入的端口**：`SessionAuthorizer` & `PolicyGuard`（票据验签公钥、业务 claims 与实时撤销策略校验）、`ObservabilitySink`（全生命周期连接/传输/校验归因事件输出，接入社区的宿主必须按协议上报治理面）、`NetworkPolicy`（网卡过滤/绑卡/代理跳过）、`PortMapper`（可选覆盖）、`RelayTransport`（可选经宿主统一出口提供 HTTPS/WebSocket 流，或启用可选 `ws-relay` feature）。**默认构建下 FluxLink 内核自身不含硬编码公网 HTTP/WS 客户端、不私自落盘或绕过宿主出口**（可选 `portmap` 的局域网 UPnP IGD 强制执行子网与源 IP 校验防止公网 SSRF），既满足社区全量可管可查，又不破坏宿主（如 FluxDown）的统一出口与空闲静默不变式。
+- **由宿主注入的端口**：`SessionAuthorizer` & `PolicyGuard`（票据验签公钥、业务 claims 与实时撤销策略校验）、`ObservabilitySink`（全生命周期连接/传输/校验归因事件输出，接入社区的宿主必须按协议上报治理面）、`NetworkPolicy`（网卡过滤/绑卡/代理跳过）、`PortMapper`（可选覆盖）、`RelayTransport`（可选经宿主统一出口提供 HTTPS/WebSocket 流）。**默认构建下 FluxLink 内核自身不含硬编码公网 HTTP/WS 客户端、不私自落盘或绕过宿主出口**（可选 `portmap` 的局域网 UPnP IGD 强制执行子网与源 IP 校验防止公网 SSRF），既满足社区全量可管可查，又不破坏宿主（如 FluxDown）的统一出口与空闲静默不变式。
 ---
 
 ## 文档索引

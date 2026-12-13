@@ -17,7 +17,7 @@
 | **BT 打洞** | 锁定的 `zerx-lab/rqbit` 分支支持 uTP、DHT、PEX、BEP 19 webseed，**无 BEP 55 `ut_holepunch`**（仅设计文档列为计划） | `bt_downloader.rs:979-1078`、`docs/bt-rqbit-parity-design.md:114` |
 | **设备直连 `native/link`** | 纯 HTTP(S)/TCP + mDNS（`_fluxdown._tcp.local.`），Ed25519 身份（`sha256(pub)`）+ X25519 + 6 位 SAS + ChaCha20-Poly1305；明确声明"不做 NAT 穿透"；L2 跨网打洞/中继仍在设计阶段 | `native/link/src/{lib,transport,identity,crypto,discovery}.rs`、`.omp/knowledge/ops.md:154` |
 | **云端协同先例** | ① CDN 加速网络：引擎免登录直查 `/api/v1/cdn/hints`，agent 登录后批量上报 `/api/v1/cdn/report`；② 防吸血：agent 经 `signed_envelope.rs`（Ed25519 `verify_strict` + `sequence` 防回滚）验签后经 RPC 下发 daemon | `native/engine/src/cdn/{hints,telemetry}.rs`、`native/agent/src/cdn_worker.rs`、`native/agent/src/signed_envelope.rs:4`、`native/agent/src/bt_guard/` |
-| **`Cargo.lock` 依赖** | 已有 `socket2 0.6.5`、`rustls 0.23.46`、`ed25519-dalek 3.0.0`、`x25519-dalek 3.0.0`、`chacha20poly1305`；`blake3 1.8.7` 仅 agent 可选依赖；原有 `if-addrs 0.15.0`/`network-interface 2.0.5` 不暴露 RFC 8981 IPv6 `deprecated` 标志。需新审批引入：`noq >= 1.7.0`、`bao-tree 0.17+`、`igd-next 0.18+(aio_tokio, ipv6)`、`crab_nat 0.8+`、`netdev 0.48+`、`tlog_tiles`/`tlog_checkpoint`/`tlog_cosignature`（agent Phase 3）、RFC 7050 系统 DNS 解析封装，以及仅非 P2SP 场景按需启用的 `ws-relay` | `Cargo.lock:1198,6519,8089,9996,10763,11553`、`native/agent/Cargo.toml:19` |
+| **`Cargo.lock` 依赖** | 已有 `socket2 0.6.5`、`rustls 0.23.46`、`ed25519-dalek 3.0.0`、`x25519-dalek 3.0.0`、`chacha20poly1305`；`blake3 1.8.7` 仅 agent 可选依赖；原有 `if-addrs 0.15.0`/`network-interface 2.0.5` 不暴露 RFC 8981 IPv6 `deprecated` 标志。需新审批引入：`noq >= 1.7.0`、`bao-tree 0.17+`、`igd-next 0.18+(aio_tokio, ipv6)`、`crab_nat 0.8+`、`netdev 0.48+`、`tlog_tiles`/`tlog_checkpoint`/`tlog_cosignature`（agent Phase 3）、RFC 7050 系统 DNS 解析封装 | `Cargo.lock:1198,6519,8089,9996,10763,11553`、`native/agent/Cargo.toml:19` |
 
 ### 1.2 FluxCloud 后端
 
@@ -46,7 +46,7 @@
   - 新增 `SourceBytes.p2p` 与 `TaskSourceBytesDto.p2p_bytes`（同步 `mirror-wire-protocol` 与 `mirror-downloads`）。
   - **高风险路径提示**：`segment_coordinator.rs`、`downloader.rs`、`download_manager.rs`、`db.rs`、`native/daemon/**`、`native/protocol/**` 均为 FluxDown 高风险路径，必须由主会话亲自实现，不委派普通子代理。
 - **`fluxdown_daemon`（`Endpoint` / `MagicSock` 单例所有者）**：
-  - 依赖 `fluxlink-path`（**编译期关闭 `ws-relay` feature**，确保 daemon 内零公网 HTTP/WebSocket 客户端代码），持有全局单例 `MagicSock` / `noq::Endpoint`、做种调度器、`PolicyGuard` 热撤销执行器与 `PeerProvider` 实现并注入 `fluxdown_engine`；
+  - 依赖 `fluxlink-path`（代理中继由宿主提供，确保 daemon 内零公网 HTTP/WebSocket 客户端代码），持有全局单例 `MagicSock` / `noq::Endpoint`、做种调度器、`PolicyGuard` 热撤销执行器与 `PeerProvider` 实现并注入 `fluxdown_engine`；
   - 向 `fluxlink-path` 注入 FluxDown 专属宿主策略：`NetworkPolicy`（跳过已识别 TUN/VPN/代理接口）、`SessionAuthorizer` + `PolicyGuard`（验签并校验 `app_id`、`policy_epoch`、`app_scope == P2SP`、`content_id` claims 与实时撤销状态）、`ObservabilitySink`（将带 `audit_trace_id` 的连接/传输/校验归因事件缓存并经 RPC 交由 agent 上报社区治理面）、`SessionPolicy::Ephemeral`（P2SP 直连后立刻关闭 Path 0 中继）；
   - 暴露 RPC 方法给 agent：`daemon.p2p.config.apply`、`daemon.p2p.policy.apply`（注入带 `sequence` 的 `PolicyEnvelope` 触发热撤流与做种下架）、`daemon.p2p.tickets.feed`、`daemon.p2p.index.peek/ack`、`daemon.p2p.audit.drain`（拉取结构化 `TransferReceipt`/坏块归因事件）、`daemon.p2p.status`（不把云账号状态放进 daemon）。
 - **`fluxdown_agent`**：
@@ -71,7 +71,7 @@
 
 - **零 `unsafe` 与许可兼容**：`fluxlink-*` 全仓启用 `#![forbid(unsafe_code)]`，所有 socket 选项（含 RAII 串行低 TTL、跨平台绑卡）与 IPv6 状态检查通过 `socket2` `"all"` / `noq-udp` / `netdev` 安全封装完成；FluxLink 采用 **Apache-2.0**（可被 AGPL-3.0 的 FluxDown 合法依赖，同时绝不反向引入任何 GPL/LGPL/AGPL 代码）。
 - **空闲静默（NAS 硬盘休眠）**：无活动下载、无入站拉取请求时，做种索引驻留内存，仅维持 `25s` 纯网络 UDP 保活，**零周期性读写 `data_dir` 或 `save_dir`**。
-- **统一出口**：所有对 FluxCloud 的公网 HTTPS 控制面流量走 agent 统一出口；P2SP daemon 关闭 `ws-relay` feature 保持零公网 HTTP/WS 客户端；`fluxlink-path` 若启用可选 `portmap` feature，其 UPnP SSDP `LOCATION`/SOAP 请求强制执行字面量私网 IP + 子网匹配 + SSDP 源 IP 校验（防 CallStranger 公网 SSRF）；直连数据面由宿主 `NetworkPolicy` 门控（任务走代理/VPN 时自动跳过）。
+- **统一出口**：所有对 FluxCloud 的公网 HTTPS 控制面流量走 agent 统一出口；P2SP daemon 通过宿主出口接入代理中继；`fluxlink-path` 若启用可选 `portmap` feature，其 UPnP SSDP `LOCATION`/SOAP 请求强制执行字面量私网 IP + 子网匹配 + SSDP 源 IP 校验（防 CallStranger 公网 SSRF）；直连数据面由宿主 `NetworkPolicy` 门控（任务走代理/VPN 时自动跳过）。
 - **错误与日志**：Rust 侧禁止 `todo!`/`unimplemented!`/静默忽错，anyhow 一律 `{e:#}`，遵循 `fluxdown_logfile` 脱敏规范（不记录对端 IP 之外的敏感路径或完整私密 URL）。
 
 ---

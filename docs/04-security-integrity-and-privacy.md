@@ -41,15 +41,15 @@ P2SP 从陌生对端拉取数据替代/补充官方源站，最严重的风险�
 
 ### 3.1 身份、RFC 7250 Raw Public Key 与可选后量子密钥交换
 
-- **设备身份**：持久 Ed25519 密钥对（与 `FluxDown/native/link/src/identity.rs` 模式兼容），`peer_id = sha256(ed25519_pub)`。
+- **设备身份**：持久 Ed25519 密钥对（与 `FluxDown/native/link/src/identity.rs` 模式兼容），`PeerId` 为 Ed25519 公钥的 32 个原始字节。
 - **TLS 1.3 Raw Public Keys（RFC 7250）与双准入机制**：经源码核实，`rustls 0.23.46+` 原生提供 `AlwaysResolvesClientRawPublicKeys` 与 `AlwaysResolvesServerRawPublicKeys`，并可通过 `noq_proto::crypto::rustls::QuicClientConfig::try_from(Arc<rustls::ClientConfig>)` 与 `QuicServerConfig::try_from` 直接注入 `noq`（TCP 兜底复用同一套 `rustls` 配置），**完全不依赖 X.509 证书链或 CA**：
-  - 客户端握手固定使用确定性占位 SNI（如 `<base32_peer_id>.rpk.fluxlink.invalid`）满足 `ServerName::try_from` 校验，并按票据钉扎 `responder_pk`；
+  - 客户端握手固定使用确定性占位 SNI（如 `<公钥前16字节的小写十六进制>.rpk.fluxlink.invalid`）满足 `ServerName::try_from` 校验，并按票据钉扎 `responder_pk`；
   - **响应方准入分两路（消除直拨鸡生蛋矛盾）**：
     1. **经中继建连（RV / Peer Relay）**：中继先经 B 的 QUIC 控制连接发送 `SessionAttach { session_id_b, signed_ticket, peer_hint }`，B 离线验票后预注册 `initiator_pk`，在 `ClientCertVerifier` 握手阶段即严格钉扎拒绝一切未授权连接；
     2. **无中继直拨（公网/端口映射/静态端点）**：由于 TLS 握手前 B 尚未拿到 `SignedTicket`，`ClientCertVerifier` 先仅校验合法 Ed25519 RPK 并将其放入**严格受限隔离槽（quarantine：限 1 条流、2s 超时、禁止 0-RTT、零业务数据暴露）**，发起方必须在 Stream 0 Frame 0 呈交 `SignedTicket` 并经 `SessionAuthorizer` 核验与握手 RPK 一致后才升级放行，超时或验票失败立即关闭。
 - **可选混合后量子密钥交换（`pq-hybrid` feature，须 `noq >= 1.7.0`）**：经 `noq-proto 1.7.0` 源码核实，其已提供纯 Rust **`ring-ml-kem` feature**（`X25519MLKEM768`，**无需切换加密后端至 `aws-lc-rs`**），且 `noq 1.7.0`（PR `#943`）修复了 `#892` 双 Initial 握手挂死缺陷。注意 `X25519MLKEM768` 客户端密钥共享占 1216B，ClientHello 约 2400B 需以**QUIC 多 Initial 包 CRYPTO 帧**传输：
   - 公开直链 P2SP 默认关闭（公开内容无“先截获后解密”价值，省去额外握手包开销）；
-  - **跨网设备直连、私有同步与未来虚拟组网**场景可按需一键启用（同时将中继初始握手配额按 ≥2× 预算配置），在零 C 依赖变化的前提下获得抗量子窃听能力。
+  - **跨网设备直连、私有同步与未来虚拟组网**场景由宿主在构造双方 TLS 配置时使用 `fluxlink_path::quic::prefer_hybrid_key_exchange(&mut provider)` 启用（同时将中继初始握手配额按 ≥2× 预算配置），在零 C 依赖变化的前提下获得抗量子窃听能力。
 
 ### 3.2 通用短时能力票据（解耦业务语义，支撑多场景复用）
 
