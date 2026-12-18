@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex};
+
 use super::*;
 use ed25519_dalek::SigningKey;
 use fluxlink_proto::control::{
@@ -152,18 +154,19 @@ fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
     Ok(())
 }
 
+struct Records(Arc<Mutex<Vec<RelayAuditRecord>>>);
+
+impl AuditSink for Records {
+    fn record(&self, e: &RelayAuditRecord) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(RelayAuditRecord { reason: None, ..*e });
+    }
+}
+
 #[test]
 fn peer_limit_and_audit_survive_reconnect() -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::{Arc, Mutex};
-    struct Records(Arc<Mutex<Vec<RelayAuditRecord>>>);
-    impl AuditSink for Records {
-        fn record(&self, e: &RelayAuditRecord) {
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(RelayAuditRecord { reason: None, ..*e });
-        }
-    }
     let records = Arc::new(Mutex::new(Vec::new()));
     let signer = SigningKey::from_bytes(&[7; 32]);
     let key = signer.verifying_key();
@@ -422,6 +425,591 @@ fn expired_policy_cannot_resurrect_a_longer_lived_session() -> Result<(), Box<dy
     );
     Ok(())
 }
+
+fn rejected_in_place(
+    relay: &mut RelaySessionTable,
+    frame: &[u8],
+    src: SocketAddr,
+    now: i64,
+    expected: RelayError,
+) {
+    let mut buf = frame.to_vec();
+    assert_eq!(
+        relay.route_datagram_in_place(&mut buf, src, now),
+        Err(expected)
+    );
+    assert_eq!(buf.as_slice(), frame);
+}
+
+#[test]
+fn in_place_routes_both_hops_and_shares_replay_and_exact_quota()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let (a, b) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    assert!(relay.contains_session(a));
+    assert!(relay.contains_session(b));
+    assert!(!relay.contains_session(RelaySessionId(0)));
+    let rebound = "127.0.0.1:30123".parse()?;
+    let forward = RelayHeader::seal_frame(&[17; 32], a.0, 5, &[192; 1200])?;
+    let forged = RelayHeader::seal_frame(&[99; 32], a.0, 5, &[192; 1200])?;
+    rejected_in_place(
+        &mut relay,
+        &forged,
+        ADDRESS_A,
+        1500,
+        RelayError::InvalidMacTag,
+    );
+    rejected_in_place(
+        &mut relay,
+        &forward,
+        rebound,
+        1500,
+        RelayError::UnconfirmedAddress,
+    );
+    rejected_in_place(
+        &mut relay,
+        &[12, 0],
+        ADDRESS_A,
+        1500,
+        RelayError::Proto(ProtoError::Truncated {
+            expected: RELAY_HEADER_LEN,
+            actual: 2,
+        }),
+    );
+    assert_eq!(relay.charged_tickets(), 0);
+    let mut buf = forward.to_vec();
+    assert_eq!(
+        relay.route_datagram_in_place(&mut buf, ADDRESS_A, 1500)?,
+        ADDRESS_B
+    );
+    assert_eq!(
+        buf.as_slice(),
+        RelayHeader::seal_frame(&[34; 32], b.0, 5, &[192; 1200])?.as_ref()
+    );
+    relay.confirm_control_path(a, A, rebound, 1, 1501)?;
+    assert_eq!(
+        relay.route_datagram(&forward, rebound, 1501),
+        Err(RelayError::ReplayedSequence { seq: 5 })
+    );
+    let reverse = RelayHeader::seal_frame(&[34; 32], b.0, 5, &[64; 1200])?;
+    let mut buf = reverse.to_vec();
+    assert_eq!(
+        relay.route_datagram_in_place(&mut buf, ADDRESS_B, 1501)?,
+        rebound
+    );
+    assert_eq!(
+        buf.as_slice(),
+        RelayHeader::seal_frame(&[17; 32], a.0, 5, &[64; 1200])?.as_ref()
+    );
+    rejected_in_place(
+        &mut relay,
+        &reverse,
+        ADDRESS_B,
+        1501,
+        RelayError::ReplayedSequence { seq: 5 },
+    );
+    let extra = RelayHeader::seal_frame(&[17; 32], a.0, 6, &[192])?;
+    rejected_in_place(
+        &mut relay,
+        &extra,
+        ADDRESS_A,
+        1501,
+        RelayError::UnconfirmedAddress,
+    );
+    rejected_in_place(
+        &mut relay,
+        &extra,
+        rebound,
+        1501,
+        RelayError::QuotaExhausted {
+            remaining: 0,
+            requested: 1,
+        },
+    );
+    assert!(!relay.contains_session(a));
+    assert!(!relay.contains_session(b));
+    assert_eq!(
+        relay.validate_candidate(&ticket(&signer, 1), &key, 1501),
+        Err(RelayError::QuotaExhausted {
+            remaining: 0,
+            requested: 1,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn directional_attach_rejects_key_reuse_and_reflected_frames()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let req = request();
+    let out_a = [51; 32];
+    let out_b = [68; 32];
+    for outbound in [
+        [[0; 32], out_b],
+        [out_a, [0; 32]],
+        [out_a, out_a],
+        [req.hop_key_a, out_b],
+        [req.hop_key_b, out_b],
+        [out_a, req.hop_key_a],
+        [out_a, req.hop_key_b],
+    ] {
+        assert_eq!(
+            relay.attach_directional(ticket(&signer, 1), &key, &req, outbound, 1500),
+            Err(RelayError::Unauthorized)
+        );
+    }
+    let (a, b) = relay.attach_directional(ticket(&signer, 1), &key, &req, [out_a, out_b], 1500)?;
+    let mut data = RelayHeader::seal_frame(&req.hop_key_a, a.0, 1, &[64; 1200])?.to_vec();
+    assert_eq!(
+        relay.route_datagram_in_place(&mut data, ADDRESS_A, 1500)?,
+        ADDRESS_B
+    );
+    let (header, inner) = RelayHeader::decode_frame(&data)?;
+    assert_eq!(header.session_id, b.0);
+    assert!(header.verify_hop_tag(&out_b, inner));
+    assert!(!header.verify_hop_tag(&req.hop_key_b, inner));
+    rejected_in_place(
+        &mut relay,
+        &data,
+        ADDRESS_B,
+        1500,
+        RelayError::InvalidMacTag,
+    );
+
+    let response = RelayHeader::seal_frame(&req.hop_key_b, b.0, 1, &[192; 1200])?;
+    let (dst, frame) = relay.route_datagram(&response, ADDRESS_B, 1500)?;
+    assert_eq!(dst, ADDRESS_A);
+    let (header, inner) = RelayHeader::decode_frame(&frame)?;
+    assert_eq!(header.session_id, a.0);
+    assert!(header.verify_hop_tag(&out_a, inner));
+    assert!(!header.verify_hop_tag(&req.hop_key_a, inner));
+    rejected_in_place(
+        &mut relay,
+        &frame,
+        ADDRESS_A,
+        1500,
+        RelayError::InvalidMacTag,
+    );
+    Ok(())
+}
+
+#[test]
+fn candidate_does_not_reserve_or_bypass_pairing_and_revocation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let candidate = ticket(&signer, 1);
+    relay.validate_candidate(&candidate, &key, 1500)?;
+    relay.validate_candidate(&candidate, &key, 1500)?;
+    assert!(relay.is_empty());
+    assert!(matches!(
+        relay.validate_candidate(
+            &candidate,
+            &SigningKey::from_bytes(&[9; 32]).verifying_key(),
+            1500
+        ),
+        Err(RelayError::Proto(ProtoError::InvalidSignature))
+    ));
+    assert_eq!(
+        table(&signer, 2)?.validate_candidate(&candidate, &key, 1500),
+        Err(RelayError::Unauthorized)
+    );
+    for flags in [TicketFlags::ALLOW_RELAY_DATA, TicketFlags::ALLOW_PEER_RELAY] {
+        let mut payload = ticket(&signer, 1).payload;
+        payload.flags = flags;
+        let unauthorized = SignedTicket::sign("issuer".into(), payload, &signer);
+        assert_eq!(
+            relay.validate_candidate(&unauthorized, &key, 1500),
+            Err(RelayError::Unauthorized)
+        );
+    }
+    let mut other = ticket(&signer, 1).payload;
+    other.relay_target = RelayTarget::Rv {
+        rv_id: "other".into(),
+    };
+    assert_eq!(
+        relay.validate_candidate(
+            &SignedTicket::sign("issuer".into(), other, &signer),
+            &key,
+            1500
+        ),
+        Err(RelayError::Unauthorized)
+    );
+    for req in [
+        SessionAttachRequest {
+            hop_key_a: [0; 32],
+            ..request()
+        },
+        SessionAttachRequest {
+            hop_key_b: [0; 32],
+            ..request()
+        },
+        SessionAttachRequest {
+            hop_key_b: [17; 32],
+            ..request()
+        },
+        SessionAttachRequest {
+            peer_a: B,
+            peer_b: A,
+            ..request()
+        },
+    ] {
+        assert_eq!(
+            relay.attach(ticket(&signer, 1), &key, &req, 1500),
+            Err(RelayError::Unauthorized)
+        );
+    }
+    relay.apply_policy_envelope(
+        policy(&signer, 2, 1, Some(PolicyTarget::Peer(A))),
+        &key,
+        1501,
+    )?;
+    assert!(matches!(
+        relay.validate_candidate(&candidate, &key, 1501),
+        Err(RelayError::Revoked { .. })
+    ));
+    assert!(matches!(
+        relay.attach(candidate, &key, &request(), 1501),
+        Err(RelayError::Revoked { .. })
+    ));
+    assert!(relay.is_empty());
+    Ok(())
+}
+
+#[test]
+fn rejected_candidate_sets_the_clock_floor_for_validation_and_attach()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let candidate = ticket(&signer, 1);
+    for now in [1540, 1539] {
+        assert_eq!(
+            relay.validate_candidate(&candidate, &key, now),
+            Err(RelayError::TicketExpired {
+                expires_at: 1540,
+                now: 1540,
+            })
+        );
+    }
+    assert_eq!(
+        relay.attach(candidate, &key, &request(), 1539),
+        Err(RelayError::TicketExpired {
+            expires_at: 1540,
+            now: 1540,
+        })
+    );
+    assert_eq!(
+        relay.validate_candidate(&ticket(&signer, 2), &key, 1537),
+        Err(RelayError::ClockRollback)
+    );
+    assert_eq!(relay.last_observed_time(), 1540);
+    assert!(relay.is_empty());
+    Ok(())
+}
+
+#[test]
+fn admission_retires_and_audits_expired_policy_before_rejecting_a_ticket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    for paired in [false, true] {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let mut relay = table(&signer, 1)?;
+        relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+        let mut payload = ticket(&signer, 1).payload;
+        payload.expires_at = 1560;
+        let grant = SignedTicket::sign("issuer".into(), payload, &signer);
+        let (id, _) = relay.attach(grant, &key, &request(), 1500)?;
+        let frame = RelayHeader::seal_frame(&[17; 32], id.0, 1, &[192; 8])?;
+        relay.route_datagram(&frame, ADDRESS_A, 1501)?;
+        let candidate = ticket(&signer, 2);
+        let result = if paired {
+            relay.attach(candidate, &key, &request(), 1560).map(|_| ())
+        } else {
+            relay.validate_candidate(&candidate, &key, 1560)
+        };
+        assert_eq!(result, Err(RelayError::PolicyUnavailable));
+        assert!(relay.is_empty());
+        assert_eq!(relay.charged_tickets(), 0);
+        relay.shutdown();
+        let events = records.lock().map_err(|_| "audit lock")?;
+        let [attached, closed] = events.as_slice() else {
+            return Err("expected exactly one attachment and one policy eviction".into());
+        };
+        assert_eq!(attached.outcome, RelayAuditOutcome::Attached);
+        assert_eq!(closed.outcome, RelayAuditOutcome::RejectedRevoked);
+        assert_eq!(closed.bytes_forwarded, 8);
+    }
+    Ok(())
+}
+
+#[test]
+fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = RelaySessionTable::new(target(), [1; 16], 1, 1, 2, 2)?;
+    relay.apply_policy_envelope(policy(&signer, 1, 1, None), &key, 1500)?;
+    relay.set_per_peer_ledger_limit(std::num::NonZeroUsize::MIN);
+    let records = Arc::new(Mutex::new(Vec::new()));
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+
+    // A and B remain at their limit even while disconnected.
+    let (first, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let frame = RelayHeader::seal_frame(&[17; 32], first.0, 1, &[64; 1200])?;
+    relay.route_datagram(&frame, ADDRESS_A, 1500)?;
+    relay.close(first);
+
+    let other = SessionAttachRequest {
+        peer_a: PeerId([4; 32]),
+        peer_b: PeerId([5; 32]),
+        ..request()
+    };
+    let other_ticket = |id, expires_at| {
+        let mut payload = ticket(&signer, id).payload;
+        payload.initiator_pk = other.peer_a;
+        payload.responder_pk = other.peer_b;
+        payload.expires_at = expires_at;
+        SignedTicket::sign("issuer".into(), payload, &signer)
+    };
+    let (a, b) = relay.attach(other_ticket(2, 1510), &key, &other, 1500)?;
+    let frame = RelayHeader::seal_frame(&other.hop_key_a, a.0, 1, &[64; 12])?;
+    relay.route_datagram(&frame, other.addr_a, 1501)?;
+    let fresh = other_ticket(3, 1540);
+    assert_eq!(
+        relay.validate_candidate(&fresh, &key, 1509),
+        Err(RelayError::LedgerCapacityExceeded { capacity: 2 })
+    );
+    assert!(relay.contains_session(b));
+    assert_eq!(
+        relay.validate_candidate(&ticket(&signer, 4), &key, 1510),
+        Err(RelayError::PeerLedgerFull { capacity: 1 })
+    );
+    assert!(!relay.contains_session(a));
+    assert!(!relay.contains_session(b));
+    assert_eq!(relay.charged_tickets(), 1);
+    relay.validate_candidate(&fresh, &key, 1510)?;
+    relay.attach(fresh, &key, &other, 1510)?;
+    relay.close(b);
+    assert_eq!(relay.prune(1510)?, 0);
+    {
+        let log = records.lock().map_err(|_| "audit lock")?;
+        let mut events = log.iter().filter(|e| e.ticket_id == TicketId([2; 16]));
+        let start = events.next().ok_or("missing attach")?;
+        assert_eq!(start.outcome, RelayAuditOutcome::Attached);
+        let end = events.next().ok_or("missing expiry")?;
+        assert_eq!(end.outcome, RelayAuditOutcome::RejectedReplay);
+        assert_eq!(end.bytes_forwarded, 12);
+        assert_eq!(end.duration_ms, 10_000);
+        assert!(events.next().is_none());
+    }
+
+    // A reconnect needs no new ledger slot, but cannot recover spent quota.
+    let reconnect = ticket(&signer, 1);
+    relay.validate_candidate(&reconnect, &key, 1510)?;
+    let (next, _) = relay.attach(reconnect, &key, &request(), 1510)?;
+    let frame = RelayHeader::seal_frame(&[17; 32], next.0, 1, &[64; 1200])?;
+    relay.route_datagram(&frame, ADDRESS_A, 1510)?;
+    assert_eq!(
+        relay.route_datagram(
+            &RelayHeader::seal_frame(&[17; 32], next.0, 2, &[64])?,
+            ADDRESS_A,
+            1510,
+        ),
+        Err(RelayError::QuotaExhausted {
+            remaining: 0,
+            requested: 1,
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn shutdown_audits_once_and_reconnect_cannot_spend_the_same_bytes_twice()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+    let (a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (_, b) = relay.attach(ticket(&signer, 2), &key, &request(), 1500)?;
+    let frame = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[64; 1200])?;
+    relay.route_datagram_in_place(&mut frame.to_vec(), ADDRESS_A, 1502)?;
+    relay.shutdown();
+    relay.shutdown();
+    assert!(!relay.contains_session(a));
+    assert!(!relay.contains_session(b));
+    assert!(relay.is_empty());
+    {
+        let log = records.lock().map_err(|_| "audit lock")?;
+        assert_eq!(log.len(), 4);
+        for (id, bytes) in [(1, 1200), (2, 0)] {
+            assert!(log.iter().any(|e| {
+                e.ticket_id == TicketId([id; 16])
+                    && e.duration_ms == 2000
+                    && e.bytes_forwarded == bytes
+                    && e.outcome == RelayAuditOutcome::ForwardedClosed
+            }));
+        }
+    }
+    let (new_a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1502)?;
+    assert_ne!(new_a, a);
+    relay.attach(ticket(&signer, 3), &key, &request(), 1502)?;
+    rejected_in_place(
+        &mut relay,
+        &frame,
+        ADDRESS_A,
+        1502,
+        RelayError::UnknownSession { session_id: a.0 },
+    );
+    let data = RelayHeader::seal_frame(&[17; 32], new_a.0, 1, &[64; 1200])?;
+    relay.route_datagram(&data, ADDRESS_A, 1502)?;
+    let extra = RelayHeader::seal_frame(&[17; 32], new_a.0, 2, &[64])?;
+    rejected_in_place(
+        &mut relay,
+        &extra,
+        ADDRESS_A,
+        1502,
+        RelayError::QuotaExhausted {
+            remaining: 0,
+            requested: 1,
+        },
+    );
+    Ok(())
+}
+
+#[test]
+fn full_table_retries_keep_live_tickets_until_the_exact_deadline()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = RelaySessionTable::new(target(), [1; 16], 1, 1, 1, 1)?;
+    relay.apply_policy_envelope(policy(&signer, 1, 1, None), &key, 1500)?;
+    let (a, b) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let mut payload = ticket(&signer, 2).payload;
+    payload.expires_at = 1550;
+    let candidate = SignedTicket::sign("issuer".into(), payload, &signer);
+    for now in [1538, 1539, 1539] {
+        assert_eq!(
+            relay.attach(ticket(&signer, 3), &key, &request(), now),
+            Err(RelayError::SessionTableFull { capacity: 1 })
+        );
+        assert!(relay.contains_session(b));
+    }
+    assert_eq!(
+        relay.validate_candidate(&ticket(&signer, 1), &key, 1539),
+        Err(RelayError::TicketInUse)
+    );
+    let (next, _) = relay.attach(candidate, &key, &request(), 1540)?;
+    assert!(!relay.contains_session(a));
+    assert!(!relay.contains_session(b));
+    assert!(relay.contains_session(next));
+    assert_eq!(
+        relay.validate_candidate(&ticket(&signer, 1), &key, 1538),
+        Err(RelayError::TicketExpired {
+            expires_at: 1540,
+            now: 1540
+        })
+    );
+    assert_eq!(
+        relay.validate_candidate(&ticket(&signer, 1), &key, 1537),
+        Err(RelayError::ClockRollback)
+    );
+    let frame = RelayHeader::seal_frame(&[17; 32], next.0, 4, &[64])?;
+    rejected_in_place(
+        &mut relay,
+        &frame,
+        ADDRESS_A,
+        1550,
+        RelayError::TicketExpired {
+            expires_at: 1550,
+            now: 1550,
+        },
+    );
+    assert!(relay.is_empty());
+    Ok(())
+}
+
+#[test]
+fn final_complete_pair_never_wraps_or_aliases_a_retired_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    relay.next_id = u32::MAX.saturating_sub(3);
+    let (a, b) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    assert_eq!(a.0, u32::MAX.saturating_sub(2));
+    assert_eq!(b.0, u32::MAX.saturating_sub(1));
+    assert!(relay.contains_session(b));
+    assert!(!relay.contains_session(RelaySessionId(u32::MAX)));
+    relay.close(b);
+    assert!(!relay.contains_session(a));
+    assert_eq!(
+        relay.attach(ticket(&signer, 2), &key, &request(), 1500),
+        Err(RelayError::SessionTableFull { capacity: 8 })
+    );
+    assert!(relay.is_empty());
+    relay.validate_candidate(&ticket(&signer, 2), &key, 1500)?;
+    Ok(())
+}
+
+#[test]
+fn only_authenticated_expired_policy_advances_the_resync_floors()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let (a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let snapshot = |sequence, min_policy_epoch, issued_at, expires_at| {
+        PolicyEnvelope::sign(
+            PolicyRevision {
+                sequence,
+                base_sequence: None,
+                min_policy_epoch,
+                issued_at,
+                expires_at,
+            },
+            vec![],
+            "gov".into(),
+            &signer,
+        )
+    };
+    let mut forged = snapshot(9, 10, 1500, 1501);
+    forged.revision.sequence = 10;
+    assert_eq!(
+        relay.apply_policy_envelope(forged, &key, 1501),
+        Err(RelayError::Proto(ProtoError::InvalidSignature))
+    );
+    assert!(relay.contains_session(a));
+    assert_eq!(
+        relay.apply_policy_envelope(snapshot(4, 6, 1500, 1501), &key, 1501),
+        Err(RelayError::PolicyUnavailable)
+    );
+    assert!(!relay.contains_session(a));
+    assert!(matches!(
+        relay.apply_policy_envelope(snapshot(3, 6, 1501, 1561), &key, 1501),
+        Err(RelayError::StalePolicyEnvelope { .. })
+    ));
+    assert_eq!(
+        relay.apply_policy_envelope(snapshot(4, 5, 1501, 1561), &key, 1501),
+        Err(RelayError::PolicyUnavailable)
+    );
+    relay.apply_policy_envelope(snapshot(4, 6, 1501, 1561), &key, 1501)?;
+    assert!(matches!(
+        relay.validate_candidate(&ticket(&signer, 1), &key, 1501),
+        Err(RelayError::Revoked { .. })
+    ));
+    Ok(())
+}
+
 #[test]
 fn every_governance_scope_evicts_active_sessions() -> Result<(), Box<dyn std::error::Error>> {
     let signer = SigningKey::from_bytes(&[7; 32]);

@@ -9,6 +9,8 @@ use fluxlink_proto::ticket::{ContentBinding, SignedTicket, TicketPayload};
 
 use crate::RelayError;
 
+const MAX_POLICY_LEASE_SECS: u32 = 60;
+
 /// A fresh signed snapshot is mandatory at startup and after any missing delta.
 #[derive(Debug)]
 pub struct RevocationStore {
@@ -26,16 +28,16 @@ impl RevocationStore {
         Self {
             sequence: min_sequence.saturating_sub(1),
             min_epoch,
-            max_lease_secs: 60,
+            max_lease_secs: MAX_POLICY_LEASE_SECS,
             current: None,
             revoked: HashSet::new(),
             revoked_keys: HashSet::new(),
         }
     }
 
-    /// Maximum lifetime accepted for subsequent signed policy revisions.
+    /// Further restrict the protocol's maximum lifetime for subsequent signed revisions.
     pub fn set_max_lease_secs(&mut self, seconds: std::num::NonZeroU32) {
-        self.max_lease_secs = seconds.get();
+        self.max_lease_secs = seconds.get().min(MAX_POLICY_LEASE_SECS);
     }
 
     pub const fn last_sequence(&self) -> u64 {
@@ -69,23 +71,30 @@ impl RevocationStore {
             });
         }
         if r.issued_at > now
-            || r.expires_at <= now
+            || r.expires_at <= r.issued_at
             || r.expires_at.saturating_sub(r.issued_at) > i64::from(self.max_lease_secs)
-            || r.min_policy_epoch < self.min_epoch
         {
             return Err(RelayError::PolicyUnavailable);
         }
-        if let Some(base) = r.base_sequence {
-            if base != self.sequence
+        let unavailable = r.expires_at <= now || r.min_policy_epoch < self.min_epoch;
+        let gap = r.base_sequence.is_some_and(|base| {
+            base != self.sequence
                 || base.checked_add(1) != Some(r.sequence)
                 || self.ensure_current(now).is_err()
-            {
-                self.current = None;
-                // Resync must cover the highest authenticated revision already observed.
-                self.sequence = r.sequence.saturating_sub(1);
-                return Err(RelayError::PolicyGap);
-            }
-        } else {
+        });
+        if unavailable || gap {
+            // A signed but unusable revision can prove that a previous snapshot is stale.
+            // Only a full snapshot covering both authenticated floors may restore service.
+            self.current = None;
+            self.sequence = r.sequence.saturating_sub(1);
+            self.min_epoch = self.min_epoch.max(r.min_policy_epoch);
+            return Err(if unavailable {
+                RelayError::PolicyUnavailable
+            } else {
+                RelayError::PolicyGap
+            });
+        }
+        if r.base_sequence.is_none() {
             self.revoked.clear();
             self.revoked_keys.clear();
         }
@@ -200,12 +209,12 @@ mod tests {
             blake3_root_hash: [0x99; 32],
             total_bytes: 4096,
         };
-        let sign = |sequence, base_sequence, entries| {
+        let sign = |sequence, base_sequence, min_policy_epoch, entries| {
             PolicyEnvelope::sign(
                 PolicyRevision {
                     sequence,
                     base_sequence,
-                    min_policy_epoch: 10,
+                    min_policy_epoch,
                     issued_at: 1000,
                     expires_at: 1060,
                 },
@@ -218,27 +227,19 @@ mod tests {
             store.check_content(content, 1000),
             Err(RelayError::PolicyUnavailable)
         );
-        let mut forged = sign(5, None, vec![]);
+        let mut forged = sign(5, None, 10, vec![]);
         forged.revision.expires_at = 1050;
         assert_eq!(
             store.apply_verified_envelope(forged, &key, 1000),
             Err(RelayError::Proto(ProtoError::InvalidSignature))
         );
         assert!(matches!(
-            store.apply_verified_envelope(sign(4, None, vec![]), &key, 1000),
+            store.apply_verified_envelope(sign(4, None, 10, vec![]), &key, 1000),
             Err(RelayError::StalePolicyEnvelope { .. })
         ));
-        store.apply_verified_envelope(sign(5, None, vec![]), &key, 1000)?;
+        store.apply_verified_envelope(sign(5, None, 10, vec![]), &key, 1000)?;
         store.check_content(content, 1000)?;
-        let missing = PolicyEnvelope::sign(
-            PolicyRevision {
-                min_policy_epoch: 11,
-                ..sign(7, Some(6), vec![]).revision
-            },
-            vec![],
-            "gov".into(),
-            &signer,
-        );
+        let missing = sign(7, Some(6), 11, vec![]);
         assert_eq!(
             store.apply_verified_envelope(missing, &key, 1001),
             Err(RelayError::PolicyGap)
@@ -247,10 +248,15 @@ mod tests {
             store.check_content(content, 1001),
             Err(RelayError::PolicyUnavailable)
         );
+        assert_eq!(
+            store.apply_verified_envelope(sign(7, None, 10, vec![]), &key, 1002),
+            Err(RelayError::PolicyUnavailable)
+        );
         store.apply_verified_envelope(
             sign(
                 7,
                 None,
+                11,
                 vec![RevocationEntry {
                     target: PolicyTarget::Content(content),
                     action: PolicyAction::Revoke,
@@ -270,11 +276,11 @@ mod tests {
         let shorter = std::num::NonZeroU32::new(59).ok_or("lease")?;
         store.set_max_lease_secs(shorter);
         assert_eq!(
-            store.apply_verified_envelope(sign(8, None, vec![]), &key, 1003),
+            store.apply_verified_envelope(sign(8, None, 11, vec![]), &key, 1003),
             Err(RelayError::PolicyUnavailable)
         );
         store.set_max_lease_secs(std::num::NonZeroU32::new(60).ok_or("lease")?);
-        store.apply_verified_envelope(sign(8, None, vec![]), &key, 1003)?;
+        store.apply_verified_envelope(sign(8, None, 11, vec![]), &key, 1003)?;
         store.check_content(content, 1059)?;
         assert_eq!(
             store.check_content(content, 1060),
