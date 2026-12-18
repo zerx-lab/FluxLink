@@ -15,5 +15,9 @@ fluxlink-relay = { workspace = true }
 fluxlink-sock = { workspace = true }
 fluxlink-xfer = { workspace = true }
 
+[dev-dependencies]
+fluxlink-rv = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

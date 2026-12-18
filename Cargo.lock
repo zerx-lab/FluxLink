@@ -446,8 +446,10 @@ dependencies = [
  "fluxlink-path",
  "fluxlink-proto",
  "fluxlink-relay",
+ "fluxlink-rv",
  "fluxlink-sock",
  "fluxlink-xfer",
+ "tokio",
 ]
 
 [[package]]

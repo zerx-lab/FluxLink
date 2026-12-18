@@ -25,6 +25,7 @@ fluxlink-sock = { version = "0.1.0", path = "crates/fluxlink-sock" }
 fluxlink-relay = { version = "0.1.0", path = "crates/fluxlink-relay" }
 fluxlink-path = { version = "0.1.0", path = "crates/fluxlink-path" }
 fluxlink-xfer = { version = "0.1.0", path = "crates/fluxlink-xfer" }
+fluxlink-rv = { version = "0.1.0", path = "crates/fluxlink-rv" }
 
 # ---- 已审核基础与密码学依赖（ADR D1 宽松许可 + 最小 feature 裁剪）----
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
