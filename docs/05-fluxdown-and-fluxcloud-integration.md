@@ -91,7 +91,7 @@
 | **候选匹配与审计签票** | `POST /peers/match` | `UserAuth` + `dev` + `app_id` | 实时核查内容状态、映射状态、节点信誉与宿主配额；按 NAT × 运营商/省份挑出 Top-K 候选，签发带 `app_id`、`policy_epoch`、`audit_trace_id`、`content_id` 与单一 `relay_target` 的 `SignedTicket`，同步落库 `ticket_audit` |
 | **回执** | `POST /audit/receipts` | `UserAuth` + `dev` + `app_id` | 核对 `SignedReceipt` 与签票记录。按 `audit_trace_id` 关联中继计量，单方声明与争议分开存储 |
 | **策略** | `GET /policy/envelope` | 签名快照或连续增量 | 缺口请求全量。新鲜度不因 304 延长，支持在线推送与确认 |
-| **中继激活** | `POST /relays/activate` | 认证中继 | 分配唯一代次、策略水位与可信密钥表，账本丢失必须重新激活 |
+| **中继激活** | `POST /relays/activate` | 认证中继 | 登记唯一代次（原生 RV 取 `activate` 返回值）、策略水位与可信密钥表，账本丢失必须重新激活 |
 | **治理与可查管理台（内部）** | `/admin/fluxlink/{contents,mappings,peers,apps,audits,governance}` | 管理员 RBAC | 面向社区运营/合规团队提供五大台账检索、内容审核、举报处理、版权下架、节点/宿主封禁与全链路会话追踪 |
 
 > **水平扩展与独立拆分提醒**：FluxCloud 当前为单进程架构（`FluxCloud/README.md:1117`）。早期在线做种表可落内存 + Postgres 定时快照，所有 `fluxlink_*` 治理台账表使用独立前缀/Schema；社区规模扩大或开放外部第三方宿主时，可将控制与治理面整包拆出为独立服务，零协议变更。
@@ -103,4 +103,4 @@
   - 大陆节点 B（不同地域/不同公网 IP，如华东/华南，双栈）——**至少 2 个不同公网 IP 是主动 NAT 映射分类的硬前提**；
   - 海外节点 C（如新加坡/日本/美西，双栈）。
 - **DNS 配置**：`rv-cn-1.fluxdown.com`、`rv-cn-2.fluxdown.com`、`rv-ap-1.fluxdown.com` 等均配 **仅 DNS（DNS-only）A + AAAA 记录**，绕过 ESA/Cloudflare。
-- **部署与计量**使用一次激活对应一个账本的中继实例。转发授权覆盖不透明负载，64 KiB 是待测预算，不能证明载荷用途。分别测量内层计费、真实出口、并发与重试开销。代理场景必须支持宿主许可的独立控制通道，受限时明确报告不可用。当前 RV 命令只提供配置和套接字诊断，生产部署须满足 [06](06-roadmap-and-decisions.md) 的接入门禁。
+- **部署与计量**使用一次激活对应一个账本的中继实例。转发授权覆盖不透明负载，64 KiB 是待测预算，不能证明载荷用途。分别测量内层计费、真实出口、并发与重试开销。代理场景必须支持宿主许可的独立控制通道，受限时明确报告不可用。RV 默认仅诊断，指定 `--serve` 可启用受控 UDP 中继。生产部署须满足 [06](06-roadmap-and-decisions.md) 的接入门禁。

@@ -100,7 +100,7 @@ ResourceKey (版本化可扩展枚举):
 
 ### 3.2 策略同步和在途处理
 
-1. 仅对 `Active` 内容和映射、有效身份和获准地域签票。审批不能替代独立终验。签发端为每次中继激活分配唯一代次和可信策略水位。数据许可、业务租约、重启行为见 [04 §3.3](04-security-integrity-and-privacy.md)。
+1. 仅对 `Active` 内容和映射、有效身份和获准地域签票。审批不能替代独立终验。签发端登记每次中继激活的唯一代次和可信策略水位。原生 RV 的代次只取自已核对的 `activate` 返回值。数据许可、业务租约、重启行为见 [04 §3.3](04-security-integrity-and-privacy.md)。
 2. 启动时拒绝服务，取得至少达到可信水位的签名全量快照后才能参与。`PolicyRevision` 包含 `sequence`、`base_sequence`、`min_policy_epoch`、`issued_at` 与 `expires_at`。全量以空基序号标识并替换旧集合。增量要求基序号等于当前序号且新序号严格加一。缺口须暂停并拉取覆盖缺失变更的全量快照。禁止降低策略下限。持久化最高水位或每次冷启动重新向可信控制面取得水位。更换密钥时通过独立信任根更新验签表。
 3. 策略有效期最长 60 秒，使用可信时间，失效后拒绝挂接并中止转发和业务读写。缓存命中、HTTP 304、网络心跳均不得延长签名期限。宿主定时清理空闲会话。控制面健康时分别报告签发到接收、验证到断流的 P50/P95/P99，在线 P99 目标 5 秒。分区时按本地截止时间停止并报告未确认。
 4. 规则覆盖全局、票据、签发密钥、应用、双方节点、内容和映射。映射冻结仅停止该映射的访问。内容下架停止所有关联映射和做种。控制面停止签票，中继同步逐出，宿主在每次提交和发布前检查策略。远端重置码只能中断该来源，独立核实签名策略后再采取全局处置。原协议可按原权限重新下载。
@@ -115,7 +115,7 @@ ResourceKey (版本化可扩展枚举):
    - 建连前、直拨隔离槽验票时、流开启前、以及在途传输中（收到新 `PolicyEnvelope` 推送时）均同步触发策略评估，支持原子撤流与下架回调。
 3. **全生命周期结构化可观测事件流（`fluxlink-proto::ObservabilityEvent` + `ObservabilitySink` trait）**：
    - 核心库在每个关键状态迁移点（NAT 画像变更、候选收集、打洞阶梯尝试与胜出、Path 升级/QoS 逃逸/降级、会话建立/关闭、每流交付字节、校验失败归因 `peer_pk`、`ERR_LOCAL_DATA_CHANGED`、`ERR_CONTENT_REVOKED`、`PolicyGuard` 拒绝原因）发射强类型、带 `audit_trace_id`/`ticket_id` 关联键的结构化事件；
-   - `fluxlink-rv` 原生内置结构化 JSON / OpenTelemetry / 审计日志 Sink；
+   - `fluxlink-rv` 通过 `AuditSink` 报告中继会话和计量；命令行服务输出键值格式的标准错误日志。JSON / OpenTelemetry 由嵌入方提供适配器；
    - 客户端宿主经 `ObservabilitySink` 接收事件：接入公共社区的宿主按社区协议上报回执与可观测指标，私有部署宿主可接入自有 SIEM/监控系统，FluxDown 则经 `agent/egress.rs` 统一出口合批上报，零冲突满足其静态网络与空闲静默不变式。
 4. **标准社区控制协议 Schema（`fluxlink-proto::control`，零 I/O 纯类型定义）**：
    - 将 `ResourceKey`、`ContentMetadata`、`PolicyEnvelope`、`TransferReceipt`、`RevocationEntry`、`AuditEvent` 定义为 `fluxlink-proto` 的版本化纯数据类型（零网络依赖），确保 FluxDown、未来社区客户端、第三方集成方与社区治理后端 100% 共享同一套契约，无需各自重复造轮子。

@@ -45,7 +45,7 @@ P2SP 从陌生对端拉取数据替代/补充官方源站，最严重的风险�
 - **TLS 1.3 Raw Public Keys（RFC 7250）与双准入机制**：经源码核实，`rustls 0.23.46+` 原生提供 `AlwaysResolvesClientRawPublicKeys` 与 `AlwaysResolvesServerRawPublicKeys`，并可通过 `noq_proto::crypto::rustls::QuicClientConfig::try_from(Arc<rustls::ClientConfig>)` 与 `QuicServerConfig::try_from` 直接注入 `noq`（TCP 兜底复用同一套 `rustls` 配置），**完全不依赖 X.509 证书链或 CA**：
   - 客户端握手固定使用确定性占位 SNI（如 `<公钥前16字节的小写十六进制>.rpk.fluxlink.invalid`）满足 `ServerName::try_from` 校验，并按票据钉扎 `responder_pk`；
   - **响应方准入分两路（消除直拨鸡生蛋矛盾）**：
-    1. **经中继建连（RV / Peer Relay）**：中继先经 B 的 QUIC 控制连接发送 `SessionAttach { session_id_b, signed_ticket, peer_hint }`，B 离线验票后预注册 `initiator_pk`，在 `ClientCertVerifier` 握手阶段即严格钉扎拒绝一切未授权连接；
+    1. **经原生 RV 建连**。双方分别向已钉扎的 RV 提交宿主分发的同一张票。B 在内层握手前已知 `initiator_pk`，由 `ClientCertVerifier` 钉扎。双方再校验内层授权是否与本次中继票据一致。控制连接与端到端业务连接分开验真。
     2. **无中继直拨（公网/端口映射/静态端点）**：由于 TLS 握手前 B 尚未拿到 `SignedTicket`，`ClientCertVerifier` 先仅校验合法 Ed25519 RPK 并将其放入**严格受限隔离槽（quarantine：限 1 条流、2s 超时、禁止 0-RTT、零业务数据暴露）**，发起方必须在 Stream 0 Frame 0 呈交 `SignedTicket` 并经 `SessionAuthorizer` 核验与握手 RPK 一致后才升级放行，超时或验票失败立即关闭。
 - **可选混合后量子密钥交换（`pq-hybrid` feature，须 `noq >= 1.7.0`）**：经 `noq-proto 1.7.0` 源码核实，其已提供纯 Rust **`ring-ml-kem` feature**（`X25519MLKEM768`，**无需切换加密后端至 `aws-lc-rs`**），且 `noq 1.7.0`（PR `#943`）修复了 `#892` 双 Initial 握手挂死缺陷。注意 `X25519MLKEM768` 客户端密钥共享占 1216B，ClientHello 约 2400B 需以**QUIC 多 Initial 包 CRYPTO 帧**传输：
   - 公开直链 P2SP 默认关闭（公开内容无“先截获后解密”价值，省去额外握手包开销）；
@@ -79,7 +79,7 @@ TicketPayload {
   initiator_pk: [u8; 32],       // 发起方 Ed25519 公钥
   responder_pk: [u8; 32],       // 响应方 Ed25519 公钥
   relay_target: RelayTarget,    // 强绑定单一中继目标（防跨 RV / 跨 Peer Relay 并发多花）
-  relay_instance: [u8; 16],     // 每次激活由可信签发端分配新的非零唯一值
+  relay_instance: [u8; 16],     // 每个账本生命周期唯一的非零代次；原生 RV 使用激活返回值
   binding: Option<ContentBinding>, // P2SP 必填 {content_id, mapping_id: [u8; 16]}，映射 ID 非零
   relay_quota_bytes: u64,       // 中继硬配额（如 P2SP 64 KiB；开启 pq-hybrid 或 Persistent 场景按需放大）
   punch_budget: u16,            // 允许的最大探测次数上限
@@ -95,9 +95,9 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 
 - 双方须在认证通道中确认版本和能力。QUIC 与 TLS/TCP 使用独立的协议标识，WebSocket 子协议携带同一主版本。当前只接受 v2，拒绝旧票、未知必选能力和保留位，不自动降级。新旧部署隔离签票与路由。先升级验票端，再开放签票，排空旧会话后移除旧池。
 - 签名域为 `fluxlink-ticket-v2` 和 `fluxlink-policy-envelope-v2`，使用 `canonical_sign_bytes` 所定义的大端整数、定长字段、显式可选标签与长度前缀。只通过本地可信密钥表选择 `key_id`。先发布新公钥再切签发，保留旧验证密钥至租约排空。紧急吊销同时作用于在途会话。
-- 签票端为每个账本生命周期分配唯一 `relay_instance`，绑定目标和启动代次。禁止多副本共用同一个代次。重启、迁移或账本丢失后重新注册、获得最新策略水位并重新签票，旧票失效。有效记录不得因容量压力逐出。配额按双向内层字节累计，单独统计线上开销。P2SP 即便只经中继握手也须授权有限字节的加密载荷，不能从密文识别用途。
+- 每个账本生命周期绑定唯一 `relay_instance`。原生 RV 通过激活连接的 TLS exporter 绑定 `rv_id` 派生该值，控制员核对 `activate` 返回的 `instance`，签票端原样写入票据，不得另行分配。其他中继适配器可由可信签发端分配，并在激活时绑定同一代次。禁止多副本共用同一个代次。重启、迁移或账本丢失后重新注册、获得最新策略水位并重新签票，旧票失效。有效记录不得因容量压力逐出。配额按双向内层字节累计，单独统计线上开销。P2SP 即便只经中继握手也须授权有限字节的加密载荷，不能从密文识别用途。
 - 控制适配器须绑定双方已验证身份、地址及相互独立的会话密钥。只有 `ALLOW_ROLE_REVERSAL` 允许交换发起角色。成员中继另要求 `ALLOW_PEER_RELAY`，静态端点按 [02 §6](02-nat-traversal-and-punch.md) 校验。数据包不能自行改绑，须由已认证控制通道验证新地址可达并递增路径代次。
-- 建连凭证、业务访问租约与中继额度分别检查。每张票有效期 `1..=300s`，区间左闭右开。直连后可释放中继，仍通过宿主控制面续业务授权。`ALLOW_REFRESH` 允许同一授权范围获取新票，重新验签和检查策略后原子替换，禁止延长旧票或复用旧票 ID。中继重新挂接独立核算。到期未续、权限收窄或策略失效时停止相关流，只有相同且有效的内容快照可恢复。
+- 建连凭证、业务访问租约与中继额度分别检查。每张票有效期 `1..=300s`，区间左闭右开。`ALLOW_REFRESH` 允许同一授权范围获取新票，禁止延长旧票或复用旧票 ID。当前 `NativeSession` 不支持原地换票，新票须重新建连并验签。同票重连继承剩余中继额度。到期未续、权限收窄或策略失效时停止相关流，只有相同且有效的内容快照可恢复。
 
 ---
 

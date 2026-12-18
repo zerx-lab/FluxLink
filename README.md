@@ -100,6 +100,24 @@ flowchart TB
 
 ## 状态说明
 
-工作区包含七个 crate。已实现协议类型、签名与策略状态机、中继会话与配额、传输配置、内容校验和本地契约测试。`fluxlink-rv` 当前提供配置和 UDP 绑定诊断。生产控制面、真实网络接管、外部宿主接入和运营商性能均需按[路线图](docs/06-roadmap-and-decisions.md)验收。FluxDown 社区数据流例外 D7 仍待确认。
+工作区包含七个 crate。`fluxlink_path::native::NativeEndpoint` 在宿主提供的 UDP socket 上建立双向 Ed25519 RPK 认证的 QUIC 连接，协商应用协议 `fluxlink/2`。宿主通过 `SessionGuards` 注入网络许可、验票与治理策略。`NativeSession` 支持双向流和有容量上限的 DATAGRAM。双方已有同一张中继票时，可各自调用 `fluxlink_path::relay_control::join`，由中继转发端到端加密的 QUIC 数据。
+
+`fluxlink_xfer::FileSeed` 从宿主打开的文件核验可信根并建立索引。上传端用 `stream::serve_range` 服务一个区间。下载端用 `DownloadTask::begin_range` 取得租约，经 `stream::fetch_range` 收取响应，在宿主串行写入端调用 `PeerResponse::commit` 验证证明并提交。全部区间完成后调用 `publish` 做终验和同目录原子发布。真实回环用例见 `crates/fluxlink-lab/tests/direct_ranges.rs` 和 `crates/fluxlink-lab/tests/rv_transport.rs`。
+
+### 启用受控 UDP 中继
+
+`fluxlink-rv` 默认仅诊断。`--serve` 需要显式监听地址和控制员的 Ed25519 公钥（64 位十六进制）。先用 `--check-config` 校验配置，它不读取私钥、不绑定端口。启动时通过受保护的标准输入传入独立的 32 字节原始随机种子并关闭输入。禁止将私钥放在命令行、日志或仓库中。
+
+```sh
+fluxlink-rv --serve "$CONTROLLER_PUBLIC_KEY_HEX" --udp-listen 127.0.0.1:8443 --check-config
+fluxlink-rv --serve "$CONTROLLER_PUBLIC_KEY_HEX" --udp-listen 127.0.0.1:8443 < "$RV_SEED_FILE"
+```
+
+1. 可信控制员用 `fluxlink_rv::Controller::connect` 钉扎 RV 公钥，调用 `activate` 提交节点名、序号和策略代次下限、独立的签票与治理公钥、有效的签名全量快照。每次服务启动只接受一次成功激活。
+2. 原生 RV 在激活连接上用 TLS exporter 绑定 `rv_id` 派生账本代次。签票方必须把 `activate` 返回的 `instance` 原样写入 `relay_instance`，同时绑定对应的 `rv_id`，不能自行生成代次。`register` 允许追加轮换的签票公钥。用签名策略撤销旧 key ID，不能覆盖已有 ID。
+3. 在最长 60 秒的策略租约到期前调用 `apply` 推送续期或增量。用 `status` 核对代次和序号。缺口或过期将停止转发，恢复需要新鲜全量快照。
+4. 部署方须持续读取标准错误并限制审计记录的访问和留存。审计队列满或写入失败会停止服务。按 Ctrl+C 或在 Unix 上发送 SIGTERM 可正常停服。停止后最多等待 2 秒排空输出；超时以失败状态退出，未写出的记录可能丢失。
+
+当前服务只监听一个 UDP 地址。自动 NAT 候选竞速、活跃连接跨网热切换、代理或 WebSocket 适配、公网控制面和外部宿主接入仍须按[路线图](docs/06-roadmap-and-decisions.md)实现或验收。回环结果不能推断运营商网络性能。FluxDown 社区数据流例外 D7 仍待确认。
 
 v2 不兼容原有票据和撤销信封。部署时隔离旧版本，重新签发带实例代次和授权绑定的票据，先加载有效签名快照，再开放会话。详细规则见[安全契约](docs/04-security-integrity-and-privacy.md)与[治理契约](docs/07-community-governance-and-protocol-extensibility.md)。
