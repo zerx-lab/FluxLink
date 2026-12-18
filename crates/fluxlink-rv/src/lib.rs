@@ -3,6 +3,12 @@
 //! Hard boundary: zero business database dependencies; reuses `fluxlink-relay` directly.
 
 pub mod config;
+mod control;
+mod registry;
+mod server;
+
+pub use control::{Activation, Controller, KeyRegistration, RelayStatus, ServiceError};
+pub use server::{RelayServer, ServerStats};
 
 pub use config::{CliAction, ConfigError, RvConfig, parse_args};
 
@@ -16,7 +22,7 @@ impl RvConfig {
         min_sequence: u64,
         min_epoch: u64,
     ) -> Result<fluxlink_relay::RelaySessionTable, fluxlink_relay::RelayError> {
-        if rv_id.is_empty() || self.validate().is_err() {
+        if rv_id.is_empty() || rv_id.len() > usize::from(u8::MAX) || self.validate().is_err() {
             return Err(fluxlink_relay::RelayError::Unauthorized);
         }
         fluxlink_relay::RelaySessionTable::new(

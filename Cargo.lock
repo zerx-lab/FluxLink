@@ -491,12 +491,14 @@ dependencies = [
 name = "fluxlink-rv"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
+ "fluxlink-path",
  "fluxlink-proto",
  "fluxlink-relay",
  "fluxlink-sock",
+ "noq",
  "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]

@@ -8,12 +8,14 @@ publish.workspace = true
 description = "Standalone stateless rendezvous and quota-enforced relay server binary for FluxLink."
 
 [dependencies]
+ed25519-dalek = { workspace = true }
+fluxlink-path = { workspace = true }
 fluxlink-proto = { workspace = true }
 fluxlink-relay = { workspace = true }
 fluxlink-sock = { workspace = true }
+noq = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
-tracing = { workspace = true }
 
 [lints]
 workspace = true
