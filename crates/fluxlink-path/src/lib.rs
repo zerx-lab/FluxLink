@@ -10,6 +10,8 @@
 pub mod authorization;
 pub mod budget;
 pub mod error;
+pub mod mux;
+pub mod native;
 #[cfg(feature = "peer-relay")]
 pub mod peer_relay;
 #[cfg(feature = "portmap")]
@@ -17,6 +19,8 @@ pub mod portmap;
 pub mod ports;
 pub mod protocol;
 pub mod quic;
+pub mod relay_control;
+pub mod rpk;
 pub mod session;
 
 pub use authorization::{PeerPair, SessionAuthorization};

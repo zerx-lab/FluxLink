@@ -456,6 +456,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "crab_nat",
+ "ed25519-dalek",
  "fluxlink-proto",
  "fluxlink-relay",
  "fluxlink-sock",
@@ -463,6 +464,7 @@ dependencies = [
  "noq",
  "rustls",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

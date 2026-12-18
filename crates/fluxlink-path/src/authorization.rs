@@ -47,6 +47,10 @@ impl SessionAuthorization {
         Ok(lease)
     }
 
+    pub(crate) fn into_ticket(self) -> SignedTicket {
+        self.ticket
+    }
+
     /// Current version agreed by both transport peers.
     pub const fn version(&self) -> ProtocolVersion {
         self.version
