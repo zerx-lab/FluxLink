@@ -10,8 +10,10 @@ description = "Protocol-agnostic streaming verified range transfer protocol (16 
 [dependencies]
 bao-tree = { workspace = true }
 bytes = { workspace = true }
+fluxlink-path = { workspace = true }
 fluxlink-proto = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [lints]
 workspace = true

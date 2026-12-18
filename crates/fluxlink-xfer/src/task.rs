@@ -1,19 +1,22 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bao_tree::blake3::Hasher;
 use bao_tree::io::sync::Outboard;
+use fluxlink_path::native::SessionCheck;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::ContentBinding;
+use tokio::sync::watch;
 
 use crate::guard::enforce_download_policy;
 use crate::merkle::{RangeData, content_tree, verify_raw_range};
+use crate::stream::StreamError;
 use crate::{DownloadPolicyGuard, RangeRequest, XferError, merkle::verify_range_reader};
 
 const MAX_ACTIVE_RANGES: usize = 256;
@@ -63,11 +66,30 @@ impl fmt::Debug for RootTrust<'_> {
 #[derive(Debug)]
 pub struct RangeLease {
     active: Arc<AtomicUsize>,
+    invalidation: watch::Receiver<()>,
     released: AtomicBool,
+    mapping_id: [u8; 16],
     request: RangeRequest,
 }
 
 impl RangeLease {
+    /// A content root alone is not sufficient authority to request a range.
+    pub const fn binding(&self) -> ContentBinding {
+        ContentBinding {
+            content_id: self.request.content_id,
+            mapping_id: self.mapping_id,
+        }
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.released.load(Ordering::Relaxed) || self.invalidation.has_changed().unwrap_or(true)
+    }
+
+    pub(crate) async fn invalidated(&mut self) {
+        // A notification stops the epoch; closing the sender abandons the task.
+        let _closed = self.invalidation.changed().await;
+    }
+
     // The permit count carries no payload. Only the task can issue permits, but a
     // cancelled worker may drop its permit on any thread.
     fn release(&self) -> bool {
@@ -117,6 +139,7 @@ pub struct DownloadTask<'a> {
     destination_path: PathBuf,
     // Each task instance has its own allocation, also used to reject foreign leases.
     active: Arc<AtomicUsize>,
+    invalidation: watch::Sender<()>,
     confirmed: BTreeMap<u64, u64>,
     stop: Option<Stop>,
 }
@@ -128,17 +151,21 @@ enum Stop {
     MappingRevoked,
     RootMismatch,
     IndependentMismatch,
+    VerificationIo,
     Published,
 }
 
 impl Stop {
-    const fn error(self) -> XferError {
+    fn error(self) -> XferError {
         match self {
             Self::OriginChanged => XferError::OriginChanged,
             Self::Revoked => XferError::ContentRevoked,
             Self::MappingRevoked => XferError::MappingRevoked,
             Self::RootMismatch => XferError::FinalRootMismatch,
             Self::IndependentMismatch => XferError::IndependentVerificationFailed,
+            Self::VerificationIo => XferError::Io {
+                detail: String::from("staged file verification failed; snapshot invalidated"),
+            },
             Self::Published => XferError::Published,
         }
     }
@@ -210,6 +237,13 @@ impl<'a> DownloadTask<'a> {
             )
             .into());
         }
+        // Later publication and cleanup must not follow a change of working directory.
+        let (staging_path, destination_path) = if staging_path.is_relative() {
+            let cwd = std::env::current_dir()?;
+            (cwd.join(staging_path), cwd.join(destination_path))
+        } else {
+            (staging_path, destination_path)
+        };
         let len = snapshot.binding.content_id.total_bytes;
         content_tree(len)?;
         enforce_download_policy(guard, &snapshot.binding)?;
@@ -227,7 +261,7 @@ impl<'a> DownloadTask<'a> {
             .create_new(!resume)
             .open(&staging_path)?;
         if resume {
-            if staged.metadata()?.len() != len {
+            if stage_metadata(&staged, &staging_path)?.len() != len {
                 return Err(XferError::FinalRootMismatch);
             }
         } else {
@@ -242,6 +276,7 @@ impl<'a> DownloadTask<'a> {
             staging_path,
             destination_path,
             active: Arc::new(AtomicUsize::new(0)),
+            invalidation: watch::Sender::new(()),
             confirmed: BTreeMap::new(),
             stop: None,
         })
@@ -263,7 +298,9 @@ impl<'a> DownloadTask<'a> {
         self.active.fetch_add(1, Ordering::Relaxed);
         Ok(RangeLease {
             active: Arc::clone(&self.active),
+            invalidation: self.invalidation.subscribe(),
             released: AtomicBool::new(false),
+            mapping_id: self.snapshot.binding.mapping_id,
             request,
         })
     }
@@ -313,6 +350,39 @@ impl<'a> DownloadTask<'a> {
         binding: &ContentBinding,
         encoded: impl Read,
     ) -> Result<CommittedRange, XferError> {
+        let range = self.stage_peer(lease, binding, encoded)?;
+        Ok(self.checkpoint(&lease.request, range))
+    }
+
+    pub(crate) fn commit_session_peer(
+        &mut self,
+        lease: &RangeLease,
+        authorization: &SessionCheck,
+        encoded: &[u8],
+    ) -> Result<CommittedRange, StreamError> {
+        if !Arc::ptr_eq(&self.active, &lease.active) {
+            return Err(XferError::StaleRange.into());
+        }
+        let check = |task: &mut Self| {
+            authorization.check().inspect_err(|_| {
+                // Only the task's own guard can invalidate its snapshot. Preserve the
+                // original connection error even if the guard confirms a revocation.
+                let _policy = task.check_policy();
+            })
+        };
+        check(self)?;
+        let range = self.stage_peer(lease, &lease.binding(), encoded)?;
+        // Disk writes and sync can block past the connection's lifetime.
+        check(self)?;
+        Ok(self.checkpoint(&lease.request, range))
+    }
+
+    fn stage_peer(
+        &mut self,
+        lease: &RangeLease,
+        binding: &ContentBinding,
+        encoded: impl Read,
+    ) -> Result<Range<u64>, XferError> {
         let range = self.consume(lease)?;
         self.check_space(&range)?;
         if *binding != self.snapshot.binding {
@@ -324,7 +394,9 @@ impl<'a> DownloadTask<'a> {
             self.staged.write_all(leaf)?;
             Ok(())
         })?;
-        self.finish_write(&lease.request, range)
+        self.staged.sync_data()?;
+        self.check_policy()?;
+        Ok(range)
     }
 
     /// Accepts a raw origin range only for the observed version and after a Bao check against
@@ -386,22 +458,33 @@ impl<'a> DownloadTask<'a> {
         if id.total_bytes != 0 && self.confirmed.get(&0) != Some(&id.total_bytes) {
             return Err(XferError::IncompleteDownload);
         }
-        match verify_staged(&mut self.staged, &id, self.trust) {
-            Ok(()) => (),
-            Err(XferError::FinalRootMismatch) => {
-                self.stop(Stop::RootMismatch);
-                return Err(XferError::FinalRootMismatch);
+        if let Err(error) = self.verify_for_publish(&id) {
+            match error {
+                XferError::FinalRootMismatch => self.stop(Stop::RootMismatch),
+                XferError::IndependentVerificationFailed => self.stop(Stop::IndependentMismatch),
+                XferError::Io { .. } => self.stop(Stop::VerificationIo),
+                _ => {}
             }
-            Err(XferError::IndependentVerificationFailed) => {
-                self.stop(Stop::IndependentMismatch);
-                return Err(XferError::IndependentVerificationFailed);
-            }
-            Err(error) => return Err(error),
+            return Err(error);
         }
-        self.check_policy()?;
         fs::rename(&self.staging_path, &self.destination_path)?;
         self.stop(Stop::Published);
         Ok(())
+    }
+
+    fn verify_for_publish(&mut self, id: &ContentId) -> Result<(), XferError> {
+        self.staged.sync_all()?;
+        let before = stage_metadata(&self.staged, &self.staging_path)?;
+        if before.len() != id.total_bytes {
+            return Err(XferError::FinalRootMismatch);
+        }
+        // Hash the actual publication path, not a possibly detached file handle.
+        verify_staged(&mut File::open(&self.staging_path)?, id, self.trust)?;
+        let after = stage_metadata(&self.staged, &self.staging_path)?;
+        if after.len() != id.total_bytes || before.modified()? != after.modified()? {
+            return Err(XferError::FinalRootMismatch);
+        }
+        self.check_policy()
     }
 
     /// Discards the private staged bytes for an abandoned, invalidated or revoked task.
@@ -409,6 +492,8 @@ impl<'a> DownloadTask<'a> {
         if matches!(self.stop, Some(Stop::Published)) {
             return Err(XferError::Published);
         }
+        drop(self.invalidation);
+        stage_metadata(&self.staged, &self.staging_path)?;
         drop(self.staged);
         fs::remove_file(self.staging_path)?;
         Ok(())
@@ -417,6 +502,7 @@ impl<'a> DownloadTask<'a> {
     fn stop(&mut self, reason: Stop) {
         if self.stop.is_none() {
             self.stop = Some(reason);
+            self.invalidation.send_replace(());
             self.confirmed.clear();
         }
     }
@@ -495,31 +581,45 @@ impl<'a> DownloadTask<'a> {
         self.check_policy()?;
         self.staged.seek(SeekFrom::Start(range.start))?;
         self.staged.write_all(data)?;
-        self.finish_write(request, range)
-    }
-
-    fn finish_write(
-        &mut self,
-        request: &RangeRequest,
-        range: Range<u64>,
-    ) -> Result<CommittedRange, XferError> {
         self.staged.sync_data()?;
         self.check_policy()?;
+        Ok(self.checkpoint(request, range))
+    }
+
+    fn checkpoint(&mut self, request: &RangeRequest, range: Range<u64>) -> CommittedRange {
         self.confirm(range);
-        Ok(CommittedRange {
+        CommittedRange {
             snapshot: self.snapshot,
             start_group: request.start_group,
             group_count: request.group_count,
-        })
+        }
     }
 }
 
-fn verify_staged(staged: &mut File, id: &ContentId, trust: RootTrust<'_>) -> Result<(), XferError> {
-    staged.sync_all()?;
-    if staged.metadata()?.len() != id.total_bytes {
+// The host owns the private directory. Reject observable changes of the staging
+// entry, including a symlink substituted for the path we are about to rename.
+fn stage_metadata(staged: &File, path: &Path) -> Result<Metadata, XferError> {
+    let entry = path.symlink_metadata()?;
+    if !entry.is_file() {
         return Err(XferError::FinalRootMismatch);
     }
-    staged.rewind()?;
+    let handle = staged.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        if entry.dev() != handle.dev() || entry.ino() != handle.ino() || entry.nlink() != 1 {
+            return Err(XferError::FinalRootMismatch);
+        }
+    }
+    #[cfg(not(unix))]
+    if entry.len() != handle.len() || entry.modified()? != handle.modified()? {
+        return Err(XferError::FinalRootMismatch);
+    }
+    Ok(handle)
+}
+
+fn verify_staged(staged: &mut File, id: &ContentId, trust: RootTrust<'_>) -> Result<(), XferError> {
     let mut root = Hasher::new();
     let mut data = staged.take(id.total_bytes);
     match trust {

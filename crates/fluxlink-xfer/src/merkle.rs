@@ -1,4 +1,5 @@
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
+use std::ops::Range;
 
 use bao_tree::blake3::Hash;
 use bao_tree::io::outboard::PreOrderOutboard;
@@ -12,20 +13,35 @@ use fluxlink_proto::control::ContentId;
 
 use crate::{MAX_CONTENT_BYTES, RangeRequest, XferError};
 
+mod file;
+pub use file::FileSeed;
+
 /// `bao-tree` block size: `chunk_log = 4` => 16 KiB chunk groups.
 pub const BAO_BLOCK_SIZE: BlockSize = BlockSize::from_chunk_log(4);
 
 /// Computes the canonical BLAKE3 [`ContentId`] and 16 KiB `PreOrderOutboard` for `data`.
 pub fn compute_outboard(data: &[u8]) -> Result<(ContentId, PreOrderOutboard<Vec<u8>>), XferError> {
     let len = data.len() as u64;
-    content_tree(len)?;
-    let outboard =
-        PreOrderOutboard::<Vec<u8>>::create_sized(Cursor::new(data), len, BAO_BLOCK_SIZE)?;
+    let outboard = memory_outboard(data, content_tree(len)?)?;
     let content_id = ContentId {
         blake3_root_hash: *outboard.root.as_bytes(),
         total_bytes: len,
     };
     Ok((content_id, outboard))
+}
+
+// The caller either owns the bytes or has checked the file's in-memory index budget.
+fn memory_outboard(data: impl Read, tree: BaoTree) -> io::Result<PreOrderOutboard<Vec<u8>>> {
+    let len = usize::try_from(tree.outboard_size()).map_err(io::Error::other)?;
+    let mut index = Vec::new();
+    index.try_reserve_exact(len).map_err(io::Error::other)?;
+    let mut outboard = PreOrderOutboard {
+        tree,
+        data: index,
+        ..PreOrderOutboard::default()
+    };
+    outboard.init_from(data)?;
+    Ok(outboard)
 }
 
 pub(crate) fn content_tree(len: u64) -> Result<BaoTree, XferError> {
@@ -57,8 +73,18 @@ pub fn encode_validated_range(
         return Err(XferError::LocalDataChanged);
     }
 
+    encode_response(data, outboard, byte_range, req.max_response_bytes()?)
+}
+
+// Stage the entire bounded response privately: a late bad leaf invalidates even a valid prefix.
+fn encode_response(
+    data: impl ReadAt,
+    outboard: &impl Outboard,
+    byte_range: Range<u64>,
+    capacity: usize,
+) -> Result<Bytes, XferError> {
     let chunk_ranges = round_up_to_chunks(&ByteRanges::from(byte_range));
-    let mut encoded = Vec::with_capacity(req.max_response_bytes()?);
+    let mut encoded = Vec::with_capacity(capacity);
     match encode_ranges_validated(data, outboard, &chunk_ranges, &mut encoded) {
         Ok(()) => Ok(Bytes::from(encoded)),
         Err(
@@ -66,9 +92,16 @@ pub fn encode_validated_range(
             | EncodeError::ParentHashMismatch(_)
             | EncodeError::SizeMismatch,
         ) => Err(XferError::LocalDataChanged),
-        Err(err) => Err(XferError::Io {
-            detail: err.to_string(),
-        }),
+        Err(EncodeError::Io(error)) => Err(source_error(error)),
+        Err(err) => Err(io::Error::from(err).into()),
+    }
+}
+
+fn source_error(error: io::Error) -> XferError {
+    if error.kind() == io::ErrorKind::UnexpectedEof {
+        XferError::LocalDataChanged
+    } else {
+        error.into()
     }
 }
 
@@ -78,8 +111,15 @@ pub fn decode_and_verify_range(encoded: &[u8], req: &RangeRequest) -> Result<Byt
     if encoded.len() > req.max_response_bytes()? {
         return Err(XferError::TrailingResponse);
     }
-    let mut decoded = Vec::new();
-    verify_range_reader(encoded, req, |leaf| {
+    let range = req.byte_range()?;
+    let payload_len = usize::try_from(range.end.saturating_sub(range.start)).map_err(|_| {
+        XferError::InvalidRange {
+            reason: "payload exceeds addressable memory",
+        }
+    })?;
+    // A short, malformed response must not reserve the entire advertised payload.
+    let mut decoded = Vec::with_capacity(payload_len.min(encoded.len()));
+    verify_response(encoded, req, range, |leaf| {
         decoded.extend_from_slice(leaf);
         Ok(())
     })?;
@@ -89,12 +129,20 @@ pub fn decode_and_verify_range(encoded: &[u8], req: &RangeRequest) -> Result<Byt
 /// Verify a single EOF-delimited Bao response leaf by leaf. A consumer may stage leaves,
 /// but must wait for success before publishing or checkpointing the entire range.
 pub fn verify_range_reader(
+    input: impl Read,
+    req: &RangeRequest,
+    stage: impl FnMut(&[u8]) -> Result<(), XferError>,
+) -> Result<(), XferError> {
+    verify_response(input, req, req.byte_range()?, stage)
+}
+
+fn verify_response(
     mut input: impl Read,
     req: &RangeRequest,
+    range: Range<u64>,
     mut stage: impl FnMut(&[u8]) -> Result<(), XferError>,
 ) -> Result<(), XferError> {
-    let range = req.byte_range()?;
-    let len = range.end - range.start;
+    let len = range.end.saturating_sub(range.start);
     let start = range.start;
     let chunk_ranges = round_up_to_chunks(&ByteRanges::from(range));
     let tree = BaoTree::new(req.content_id.total_bytes, BAO_BLOCK_SIZE);
@@ -102,7 +150,7 @@ pub fn verify_range_reader(
     let mut received = 0u64;
     for item in DecodeResponseIter::new(root, tree, &mut input, &chunk_ranges) {
         if let BaoContentItem::Leaf(leaf) = item.map_err(decode_error)? {
-            if leaf.offset != start + received
+            if leaf.offset != start.saturating_add(received)
                 || leaf.data.len() as u64 > len.saturating_sub(received)
             {
                 return Err(XferError::InvalidRange {
@@ -110,7 +158,7 @@ pub fn verify_range_reader(
                 });
             }
             stage(&leaf.data)?;
-            received += leaf.data.len() as u64;
+            received = received.saturating_add(leaf.data.len() as u64);
         }
     }
     if received != len {

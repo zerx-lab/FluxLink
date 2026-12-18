@@ -417,6 +417,119 @@ fn publication_revalidates_disk_and_enforces_independent_origin_authenticity()
 }
 
 #[test]
+fn replaced_staging_entry_never_overwrites_an_existing_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let stage = scratch.file("stage");
+    let destination = scratch.file("published");
+    fs::write(&destination, b"previous")?;
+    let data = b"authentic";
+    let (id, outboard) = compute_outboard(data)?;
+    let snapshot = snapshot(id, 6);
+    let policy = MappingPolicy::new(snapshot.binding.mapping_id);
+    let mut task = DownloadTask::create(
+        snapshot,
+        RootTrust::AuthenticatedRoot,
+        &policy,
+        &stage,
+        &destination,
+    )?;
+    let lease = task.begin_range(0, 1)?;
+    task.commit_origin(&lease, snapshot.origin_revision, data, &outboard)?;
+    fs::rename(&stage, scratch.file("detached"))?;
+    fs::write(&stage, b"different")?;
+    assert_eq!(task.publish(), Err(XferError::FinalRootMismatch));
+    assert_eq!(fs::read(&destination)?, b"previous");
+    #[cfg(unix)]
+    {
+        assert_eq!(task.discard(), Err(XferError::FinalRootMismatch));
+        assert_eq!(fs::read(&stage)?, b"different");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_rejects_a_stage_hard_linked_to_the_destination()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let stage = scratch.file("stage");
+    let destination = scratch.file("published");
+    fs::write(&destination, b"previous")?;
+    fs::hard_link(&destination, &stage)?;
+    let (id, _) = compute_outboard(b"new data")?;
+    let snapshot = snapshot(id, 7);
+    let policy = MappingPolicy::new(snapshot.binding.mapping_id);
+    assert!(matches!(
+        DownloadTask::resume(
+            snapshot,
+            RootTrust::AuthenticatedRoot,
+            &policy,
+            &stage,
+            &destination,
+        ),
+        Err(XferError::FinalRootMismatch)
+    ));
+    assert_eq!(fs::read(&destination)?, b"previous");
+    Ok(())
+}
+
+struct FinalCheck<'a> {
+    reference: &'a Path,
+    append_to: Option<&'a Path>,
+}
+
+impl IndependentVerifier for FinalCheck<'_> {
+    fn verify(&self, staged: &mut dyn Read) -> io::Result<bool> {
+        let mut actual = Vec::new();
+        staged.read_to_end(&mut actual)?;
+        let expected = fs::read(self.reference)?;
+        if let Some(path) = self.append_to {
+            write_at(path, actual.len(), b"extra")?;
+        }
+        Ok(actual == expected)
+    }
+}
+
+#[test]
+fn final_check_rejects_late_growth_and_invalidates_the_snapshot_on_io_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let reference = scratch.file("trusted");
+    let stage = scratch.file("stage");
+    let destination = scratch.file("published");
+    let data = b"approved";
+    let (id, outboard) = compute_outboard(data)?;
+    let snapshot = snapshot(id, 8);
+    let policy = MappingPolicy::new(snapshot.binding.mapping_id);
+    for append_to in [None, Some(stage.as_path())] {
+        let verifier = FinalCheck {
+            reference: &reference,
+            append_to,
+        };
+        let mut task = DownloadTask::create(
+            snapshot,
+            RootTrust::Independent(&verifier),
+            &policy,
+            &stage,
+            &destination,
+        )?;
+        let lease = task.begin_range(0, 1)?;
+        task.commit_origin(&lease, snapshot.origin_revision, data, &outboard)?;
+        if append_to.is_none() {
+            assert!(matches!(task.publish(), Err(XferError::Io { .. })));
+            fs::write(&reference, data)?;
+            assert!(matches!(task.publish(), Err(XferError::Io { .. })));
+        } else {
+            assert_eq!(task.publish(), Err(XferError::FinalRootMismatch));
+        }
+        assert!(!destination.try_exists()?);
+        task.discard()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verification()
 -> Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;

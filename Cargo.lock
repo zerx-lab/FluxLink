@@ -519,8 +519,10 @@ version = "0.1.0"
 dependencies = [
  "bao-tree",
  "bytes",
+ "fluxlink-path",
  "fluxlink-proto",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
