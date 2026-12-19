@@ -31,10 +31,12 @@ impl BudgetedUdpSocket {
         encapsulation_bytes_per_packet: usize,
         max_udp_payload: u16,
     ) -> io::Result<Self> {
+        // The segment cap must fit the largest possible header on this socket.
+        // A dual-stack wildcard can still send native IPv6.
         let cost = udp_egress_bytes(
             usize::from(max_udp_payload),
             None,
-            true,
+            inner.local_addr()?.ip().to_canonical().is_ipv6(),
             encapsulation_bytes_per_packet,
         )
         .filter(|cost| max_udp_payload >= 1200 && *cost <= budget.burst_bytes())
@@ -101,6 +103,21 @@ struct BudgetedSender {
     timer: Mutex<Option<Pin<Box<dyn AsyncTimer>>>>,
 }
 
+fn transmit_bytes(transmit: &Transmit<'_>, encapsulation: usize) -> io::Result<u64> {
+    udp_egress_bytes(
+        transmit.contents.len(),
+        transmit.segment_size,
+        transmit.destination.ip().to_canonical().is_ipv6(),
+        encapsulation,
+    )
+    .ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid UDP segment accounting",
+        )
+    })
+}
+
 impl UdpSender for BudgetedSender {
     fn poll_send(
         self: Pin<&mut Self>,
@@ -108,18 +125,7 @@ impl UdpSender for BudgetedSender {
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let bytes = udp_egress_bytes(
-            transmit.contents.len(),
-            transmit.segment_size,
-            transmit.destination.is_ipv6(),
-            this.encapsulation_bytes_per_packet,
-        )
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "invalid UDP segment accounting",
-            )
-        })?;
+        let bytes = transmit_bytes(transmit, this.encapsulation_bytes_per_packet)?;
         match this
             .budget
             .try_send(bytes, || this.inner.as_mut().poll_send(transmit, cx))
@@ -145,5 +151,73 @@ impl UdpSender for BudgetedSender {
 
     fn max_transmit_segments(&self) -> NonZeroUsize {
         self.inner.max_transmit_segments().min(self.segment_cap)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use fluxlink_sock::UplinkBudget;
+    use noq::{Runtime, TokioRuntime, udp::Transmit};
+
+    use super::{BudgetedUdpSocket, transmit_bytes};
+
+    #[test]
+    fn dual_stack_gso_charges_each_wire_header_including_short_tail()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut tx = Transmit {
+            destination: "[::ffff:127.0.0.1]:1234".parse()?,
+            contents: &[0; 2500],
+            ecn: None,
+            src_ip: None,
+            segment_size: Some(1200),
+        };
+        assert_eq!(transmit_bytes(&tx, 17)?, 2500 + 3 * (28 + 17));
+        tx.destination = "127.0.0.1:1234".parse()?;
+        assert_eq!(transmit_bytes(&tx, 17)?, 2500 + 3 * (28 + 17));
+        tx.destination = "[::1]:1234".parse()?;
+        assert_eq!(transmit_bytes(&tx, 17)?, 2500 + 3 * (48 + 17));
+        tx.segment_size = Some(0);
+        assert!(
+            matches!(transmit_bytes(&tx, 17), Err(err) if err.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exact_ipv4_burst_admits_a_maximum_packet_on_loopback()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let receiver = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        let burst = NonZeroU64::new(1228).ok_or("nonzero burst")?;
+        let adapter = BudgetedUdpSocket::new(
+            TokioRuntime.wrap_udp_socket(socket)?,
+            Arc::new(TokioRuntime),
+            Arc::new(UplinkBudget::new(NonZeroU64::MIN, burst)),
+            0,
+            1200,
+        )?;
+        let tx = Transmit {
+            destination: receiver.local_addr()?,
+            contents: &[0x42; 1200],
+            ecn: None,
+            src_ip: None,
+            segment_size: None,
+        };
+        let mut sender = noq::AsyncUdpSocket::create_sender(&adapter);
+        let mut data = [0; 1201];
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            std::future::poll_fn(|cx| sender.as_mut().poll_send(&tx, cx)).await?;
+            let (len, peer) = receiver.recv_from(&mut data).await?;
+            assert_eq!(peer, noq::AsyncUdpSocket::local_addr(&adapter)?);
+            assert_eq!(data.get(..len), Some(tx.contents));
+            Ok::<_, std::io::Error>(())
+        })
+        .await??;
+        Ok(())
     }
 }

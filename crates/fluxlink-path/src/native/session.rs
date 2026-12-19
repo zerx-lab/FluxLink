@@ -12,7 +12,7 @@ use noq::{Connection, RecvStream, SendStream, VarInt};
 use tokio::task::JoinHandle;
 
 use super::{NativeError, SessionGuards, StreamPair, close_denied, unix_time};
-use crate::{ConnectionPath, PathError, PeerConn};
+use crate::{ConnectionPath, PathError, PeerConn, PeerPair};
 
 const WRITE_BATCH: usize = 64 * 1024;
 
@@ -134,6 +134,22 @@ impl NativeSession {
     /// Recheck time, current network permission and revocations before returning the ticket.
     pub fn ticket(&self) -> Result<&SignedTicket, NativeError> {
         self.live.ticket()
+    }
+
+    /// Authenticated identities for attributing work, including after disconnection.
+    /// These do not confer authorization; check the ticket before scheduling a transfer.
+    pub fn peers(&self) -> PeerPair {
+        self.live.peer.authorization().peers()
+    }
+
+    /// Actual data path, independent of any unused relay capability on the ticket.
+    pub fn route(&self) -> Result<ConnectionPath, NativeError> {
+        self.ticket()?;
+        self.live
+            .peer
+            .active()
+            .map(|active| active.route)
+            .ok_or_else(|| PathError::StaleConnection.into())
     }
 
     /// Bind queued work to this session without keeping the connection alive.

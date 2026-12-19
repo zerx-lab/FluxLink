@@ -1,0 +1,815 @@
+//! Pinned community authorization for native sessions and long-lived downloads.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
+
+use ed25519_dalek::VerifyingKey;
+use fluxlink_proto::AppErrorCode;
+use fluxlink_proto::control::{ContentId, PolicyEnvelope};
+use fluxlink_proto::revocation::{PolicyError, PolicyState};
+use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket, TicketId};
+
+use crate::native::unix_time;
+use crate::{AuthDecision, PolicyDecision, PolicyGuard, SessionAuthorizer};
+
+/// Share one instance between the session verifier, live policy checks and task watches.
+/// Cold starts require a fresh signed snapshot at the authenticated sequence and epoch floors.
+#[derive(Debug)]
+pub struct CommunityGuard(Arc<Community>);
+
+struct Community {
+    app_id: u32,
+    issuer_id: String,
+    issuer: VerifyingKey,
+    governance_id: String,
+    governance: VerifyingKey,
+    clock: Clock,
+    state: RwLock<LivePolicy>,
+}
+
+impl std::fmt::Debug for Community {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Community")
+            .field("app_id", &self.app_id)
+            .field("issuer_id", &self.issuer_id)
+            .field("governance_id", &self.governance_id)
+            .finish_non_exhaustive()
+    }
+}
+
+struct LivePolicy {
+    policy: PolicyState,
+    watches: Vec<Weak<Registration>>,
+    // Only caches signature verification for exactly equal tickets. Time, scope and
+    // governance are evaluated against live state on every I/O poll, including hits.
+    verified: HashMap<TicketId, SignedTicket>,
+}
+
+const MAX_VERIFIED: usize = 256;
+
+/// One task, one exact binding. A new permission requires a new watch, never a reset.
+#[derive(Debug)]
+pub struct CommunityWatch {
+    guard: CommunityGuard,
+    registration: Arc<Registration>,
+}
+
+#[derive(Debug)]
+struct Registration {
+    binding: ContentBinding,
+    denied: OnceLock<PolicyError>,
+}
+
+#[derive(Default)]
+struct Clock(AtomicI64);
+
+impl Clock {
+    fn raw() -> Result<i64, PolicyError> {
+        unix_time().map_err(|_| PolicyError::PolicyUnavailable)
+    }
+
+    fn now(&self) -> Result<i64, PolicyError> {
+        self.sample(Self::raw)
+    }
+
+    fn sample(&self, read: impl FnOnce() -> Result<i64, PolicyError>) -> Result<i64, PolicyError> {
+        // Compare against the floor *before* sampling. Concurrent readers may finish
+        // out of order, in which case both use the later trustworthy observation.
+        let floor = self.0.load(Ordering::Acquire);
+        let now = read()?;
+        // A rollback or clock read failure is a temporary denial, never a latch:
+        // once time reads at or above the floor again the guard recovers normally.
+        if now < floor {
+            return Err(PolicyError::PolicyUnavailable);
+        }
+        let latest = self.0.fetch_max(now, Ordering::AcqRel).max(now);
+        Ok(latest)
+    }
+
+    // Only a valid newer snapshot may re-establish the floor after a wall-clock rollback.
+    fn rebase(&self, now: i64) {
+        self.0.store(now, Ordering::Release);
+    }
+}
+
+impl CommunityGuard {
+    /// Pin the ticket issuer and policy signer independently of all wire messages.
+    pub fn new(
+        app_id: u32,
+        issuer_id: String,
+        issuer: VerifyingKey,
+        governance_id: String,
+        governance: VerifyingKey,
+        min_sequence: u64,
+        min_epoch: u64,
+    ) -> Self {
+        Self(Arc::new(Community {
+            app_id,
+            issuer_id,
+            issuer,
+            governance_id,
+            governance,
+            clock: Clock::default(),
+            state: RwLock::new(LivePolicy {
+                policy: PolicyState::new(min_sequence, min_epoch),
+                watches: Vec::new(),
+                verified: HashMap::new(),
+            }),
+        }))
+    }
+
+    /// Install a revision and latch affected tasks in the same exclusive transition.
+    pub fn apply(&self, envelope: PolicyEnvelope) -> Result<(), PolicyError> {
+        let community = &self.0;
+        if community.governance_id.is_empty() || envelope.key_id != community.governance_id {
+            return Err(PolicyError::Unauthorized);
+        }
+        let mut state = community
+            .state
+            .write()
+            .map_err(|_| PolicyError::PolicyUnavailable)?;
+        let now = match community.clock.now() {
+            Ok(now) => now,
+            Err(PolicyError::PolicyUnavailable) => {
+                // A rolled-back wall clock must not permanently brick the guard.
+                // A valid newer signed snapshot re-establishes the time anchor.
+                let raw = Clock::raw()?;
+                state.apply(community, envelope, raw)?;
+                community.clock.rebase(raw);
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        state.apply(community, envelope, now)
+    }
+
+    /// Register atomically with the initial authorization. Also catches revocations
+    /// that are cleared between two operations, while no stream or task is polling.
+    pub fn watch(&self, binding: ContentBinding) -> Result<CommunityWatch, PolicyError> {
+        let mut state = self
+            .0
+            .state
+            .write()
+            .map_err(|_| PolicyError::PolicyUnavailable)?;
+        self.0
+            .binding(&state.policy, binding, self.0.clock.now()?)?;
+        let registration = Arc::new(Registration {
+            binding,
+            denied: OnceLock::new(),
+        });
+        if state.watches.len() == state.watches.capacity() {
+            state.watches.retain(|watch| watch.strong_count() != 0);
+        }
+        state.watches.push(Arc::downgrade(&registration));
+        Ok(CommunityWatch {
+            guard: Self(Arc::clone(&self.0)),
+            registration,
+        })
+    }
+
+    pub fn check_binding(&self, binding: &ContentBinding) -> PolicyDecision {
+        decision(
+            self.0
+                .with_policy(|policy, now| self.0.binding(policy, *binding, now)),
+        )
+    }
+}
+
+impl LivePolicy {
+    fn verified(&self, ticket: &SignedTicket) -> bool {
+        self.verified.get(&ticket.payload.ticket_id) == Some(ticket)
+    }
+
+    fn remember(&mut self, ticket: &SignedTicket, now: i64) {
+        if ticket.payload.expires_at <= now || self.verified(ticket) {
+            return;
+        }
+        if self.verified.len() >= MAX_VERIFIED {
+            self.verified
+                .retain(|_, cached| cached.payload.expires_at > now);
+        }
+        if self.verified.len() >= MAX_VERIFIED
+            && let Some(expiring) = self
+                .verified
+                .iter()
+                .min_by_key(|(_, cached)| cached.payload.expires_at)
+                .map(|(id, _)| *id)
+        {
+            self.verified.remove(&expiring);
+        }
+        self.verified
+            .insert(ticket.payload.ticket_id, ticket.clone());
+    }
+
+    fn check_ticket(&self, ticket: &SignedTicket, now: i64) -> Result<(), PolicyError> {
+        if ticket.payload.policy_epoch > self.policy.last_sequence() {
+            return Err(PolicyError::PolicyUnavailable);
+        }
+        self.policy.check_ticket(ticket, now)
+    }
+
+    fn apply(
+        &mut self,
+        owner: &Community,
+        envelope: PolicyEnvelope,
+        now: i64,
+    ) -> Result<(), PolicyError> {
+        let expired = self.policy.ensure_current(now).is_err();
+        let skipped =
+            self.policy.last_sequence().checked_add(1) != Some(envelope.revision.sequence);
+        let applied = self
+            .policy
+            .apply_verified_envelope(envelope, &owner.governance, now);
+        // Invalid signatures or replays must not retire healthy tasks. A signed gap,
+        // however, invalidates the current policy even though application failed.
+        if applied.is_err() && self.policy.ensure_current(now).is_ok() {
+            return applied;
+        }
+        self.watches.retain(|weak| {
+            let Some(watch) = weak.upgrade() else {
+                return false;
+            };
+            let error = if expired {
+                PolicyError::PolicyUnavailable
+            } else if matches!(applied, Err(PolicyError::PolicyGap)) {
+                PolicyError::PolicyGap
+            } else if let Err(error) = owner.binding(&self.policy, watch.binding, now) {
+                error
+            } else if skipped {
+                // A full snapshot can restore service, not prove uninterrupted access.
+                PolicyError::PolicyGap
+            } else {
+                return true;
+            };
+            watch.denied.get_or_init(|| error);
+            false
+        });
+        applied
+    }
+}
+
+impl Community {
+    fn with_policy(
+        &self,
+        check: impl FnOnce(&PolicyState, i64) -> Result<(), PolicyError>,
+    ) -> Result<(), PolicyError> {
+        let state = self
+            .state
+            .read()
+            .map_err(|_| PolicyError::PolicyUnavailable)?;
+        check(&state.policy, self.clock.now()?)
+    }
+
+    fn issuer_allowed(&self, policy: &PolicyState, now: i64) -> Result<(), PolicyError> {
+        if self.app_id == 0 || self.issuer_id.is_empty() {
+            return Err(PolicyError::Unauthorized);
+        }
+        policy.check_issuer(self.app_id, &self.issuer_id, now)
+    }
+
+    fn binding(
+        &self,
+        policy: &PolicyState,
+        binding: ContentBinding,
+        now: i64,
+    ) -> Result<(), PolicyError> {
+        validate_binding(binding)?;
+        policy.check_binding(binding, now)?;
+        self.issuer_allowed(policy, now)
+    }
+
+    fn ticket(&self, ticket: &SignedTicket) -> Result<(), PolicyError> {
+        let p = &ticket.payload;
+        if self.app_id == 0
+            || p.app_id != self.app_id
+            || self.issuer_id.is_empty()
+            || ticket.key_id != self.issuer_id
+            || p.app_scope != 1
+            || !p.app_claims.is_empty()
+        {
+            return Err(PolicyError::Unauthorized);
+        }
+        validate_binding(p.binding.ok_or(PolicyError::Unauthorized)?)?;
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| PolicyError::PolicyUnavailable)?;
+            if state.verified(ticket) {
+                return state.check_ticket(ticket, self.clock.now()?);
+            }
+        }
+        // Keep public-key verification outside the lock. Recheck current policy and
+        // time after verifying: a policy update may have raced the signature check.
+        ticket.verify(&self.issuer)?;
+        {
+            let state = self
+                .state
+                .read()
+                .map_err(|_| PolicyError::PolicyUnavailable)?;
+            let now = self.clock.now()?;
+            state.check_ticket(ticket, now)?;
+            if state.verified(ticket) {
+                return Ok(());
+            }
+        }
+        // Own an immutable admission snapshot once; an ID or signature alone cannot
+        // prove that the caller has not subsequently changed the payload. Take the
+        // exclusive lock only for insertion; hits stay read-only.
+        let mut state = self
+            .state
+            .write()
+            .map_err(|_| PolicyError::PolicyUnavailable)?;
+        let now = self.clock.now()?;
+        state.check_ticket(ticket, now)?;
+        state.remember(ticket, now);
+        Ok(())
+    }
+}
+
+fn validate_binding(binding: ContentBinding) -> Result<(), PolicyError> {
+    if binding.mapping_id == [0; 16] || binding.content_id.total_bytes == 0 {
+        return Err(PolicyError::Unauthorized);
+    }
+    Ok(())
+}
+
+impl SessionAuthorizer for CommunityGuard {
+    fn authorize(&self, ticket: &SignedTicket, presented_peer: PeerId) -> AuthDecision {
+        let p = &ticket.payload;
+        if presented_peer != p.initiator_pk && presented_peer != p.responder_pk {
+            return AuthDecision::Deny {
+                reason: String::from("peer is not a party to this ticket"),
+            };
+        }
+        match self.0.ticket(ticket) {
+            Ok(()) => AuthDecision::Allow,
+            Err(error) => AuthDecision::Deny {
+                reason: error.to_string(),
+            },
+        }
+    }
+}
+
+impl PolicyGuard for CommunityGuard {
+    fn check_ticket(&self, ticket: &SignedTicket) -> PolicyDecision {
+        decision(self.0.ticket(ticket))
+    }
+
+    fn check_content(&self, content_id: &ContentId) -> PolicyDecision {
+        decision(self.0.with_policy(|policy, now| {
+            policy.check_content(*content_id, now)?;
+            self.0.issuer_allowed(policy, now)
+        }))
+    }
+}
+
+impl CommunityWatch {
+    fn check(&self, matches: bool, live: impl FnOnce() -> PolicyDecision) -> PolicyDecision {
+        if !matches {
+            return denial(&PolicyError::Unauthorized);
+        }
+        // Read the latch after the live check. A restoring writer cannot expose a
+        // new Allow without first publishing the permanent denial for this watch.
+        let current = live();
+        self.registration.denied.get().map_or(current, denial)
+    }
+
+    pub fn check_binding(&self, binding: &ContentBinding) -> PolicyDecision {
+        self.check(*binding == self.registration.binding, || {
+            self.guard.check_binding(binding)
+        })
+    }
+}
+
+impl PolicyGuard for CommunityWatch {
+    fn check_ticket(&self, ticket: &SignedTicket) -> PolicyDecision {
+        self.check(
+            ticket.payload.binding == Some(self.registration.binding),
+            || self.guard.check_ticket(ticket),
+        )
+    }
+
+    fn check_content(&self, content_id: &ContentId) -> PolicyDecision {
+        let binding = &self.registration.binding;
+        self.check(*content_id == binding.content_id, || {
+            self.guard.check_binding(binding)
+        })
+    }
+}
+
+fn decision(result: Result<(), PolicyError>) -> PolicyDecision {
+    match result {
+        Ok(()) => PolicyDecision::Allow,
+        Err(error) => denial(&error),
+    }
+}
+
+fn denial(error: &PolicyError) -> PolicyDecision {
+    match error {
+        PolicyError::Revoked { code, reason } => PolicyDecision::Deny {
+            code: *code,
+            reason: reason.to_string(),
+        },
+        _ => PolicyDecision::Deny {
+            code: AppErrorCode::PolicyDenied,
+            reason: error.to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ed25519_dalek::SigningKey;
+    use fluxlink_proto::ProtoError;
+    use fluxlink_proto::control::{PolicyAction, PolicyRevision, PolicyTarget, RevocationEntry};
+    use fluxlink_proto::ticket::{
+        AuditTraceId, PROTOCOL_VERSION, RelayTarget, TicketFlags, TicketPayload,
+    };
+
+    use super::*;
+
+    const BINDING: ContentBinding = ContentBinding {
+        content_id: ContentId {
+            blake3_root_hash: [6; 32],
+            total_bytes: 4096,
+        },
+        mapping_id: [7; 16],
+    };
+
+    fn issuer() -> SigningKey {
+        SigningKey::from_bytes(&[8; 32])
+    }
+
+    fn governance() -> SigningKey {
+        SigningKey::from_bytes(&[9; 32])
+    }
+
+    fn guard() -> CommunityGuard {
+        CommunityGuard::new(
+            1,
+            "issuer".into(),
+            issuer().verifying_key(),
+            "gov".into(),
+            governance().verifying_key(),
+            3,
+            2,
+        )
+    }
+
+    fn envelope(
+        now: i64,
+        sequence: u64,
+        base_sequence: Option<u64>,
+        target: Option<PolicyTarget>,
+    ) -> PolicyEnvelope {
+        let entries = target
+            .into_iter()
+            .map(|target| RevocationEntry {
+                target,
+                action: PolicyAction::Revoke,
+                reason: "restricted by reviewer".into(),
+            })
+            .collect();
+        PolicyEnvelope::sign(
+            PolicyRevision {
+                sequence,
+                base_sequence,
+                min_policy_epoch: 2,
+                issued_at: now,
+                expires_at: now.saturating_add(60),
+            },
+            entries,
+            "gov".into(),
+            &governance(),
+        )
+    }
+
+    fn payload(now: i64) -> TicketPayload {
+        TicketPayload {
+            version: PROTOCOL_VERSION,
+            ticket_id: TicketId([1; 16]),
+            audit_trace_id: AuditTraceId([2; 16]),
+            app_id: 1,
+            policy_epoch: 3,
+            flags: TicketFlags::empty(),
+            initiator_pk: PeerId([3; 32]),
+            responder_pk: PeerId([4; 32]),
+            relay_target: RelayTarget::Direct,
+            relay_instance: [0; 16],
+            binding: Some(BINDING),
+            relay_quota_bytes: 0,
+            punch_budget: 5,
+            issued_at: now,
+            expires_at: now.saturating_add(120),
+            app_scope: 1,
+            app_claims: Vec::new(),
+        }
+    }
+
+    fn sign(payload: TicketPayload) -> SignedTicket {
+        SignedTicket::sign("issuer".into(), payload, &issuer())
+    }
+
+    #[test]
+    fn pinned_keys_claims_identity_and_epoch_gate_both_checks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        let mut ticket = sign(payload(now));
+        let peer = ticket.payload.initiator_pk;
+        assert!(matches!(
+            guard.watch(BINDING),
+            Err(PolicyError::PolicyUnavailable)
+        ));
+        assert!(matches!(
+            guard.authorize(&ticket, peer),
+            AuthDecision::Deny { .. }
+        ));
+        let revision = envelope(now, 3, None, None).revision;
+        let wrong_id = PolicyEnvelope::sign(revision, vec![], "other".into(), &governance());
+        assert_eq!(guard.apply(wrong_id), Err(PolicyError::Unauthorized));
+        let wrong_key = PolicyEnvelope::sign(revision, vec![], "gov".into(), &issuer());
+        assert_eq!(
+            guard.apply(wrong_key),
+            Err(PolicyError::Proto(ProtoError::InvalidSignature))
+        );
+        guard.apply(envelope(now, 3, None, None))?;
+        assert_eq!(guard.authorize(&ticket, peer), AuthDecision::Allow);
+        assert!(matches!(
+            guard.authorize(&ticket, PeerId([5; 32])),
+            AuthDecision::Deny { .. }
+        ));
+        assert_eq!(guard.check_ticket(&ticket), PolicyDecision::Allow);
+        // A cached ID and signature cannot attest to a changed signed field.
+        ticket.payload.punch_budget = 6;
+        assert!(matches!(
+            guard.check_ticket(&ticket),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let future = sign(TicketPayload {
+            policy_epoch: 4,
+            ..payload(now)
+        });
+        for invalid in [
+            SignedTicket::sign("other".into(), payload(now), &issuer()),
+            SignedTicket::sign("issuer".into(), payload(now), &governance()),
+            sign(TicketPayload {
+                app_id: 2,
+                ..payload(now)
+            }),
+            sign(TicketPayload {
+                app_scope: 2,
+                ..payload(now)
+            }),
+            sign(TicketPayload {
+                app_claims: vec![1],
+                ..payload(now)
+            }),
+            sign(TicketPayload {
+                binding: None,
+                ..payload(now)
+            }),
+            sign(TicketPayload {
+                policy_epoch: 1,
+                ..payload(now)
+            }),
+            sign(TicketPayload {
+                issued_at: now.saturating_sub(60),
+                expires_at: now,
+                ..payload(now)
+            }),
+        ]
+        .iter()
+        .chain(std::iter::once(&future))
+        {
+            assert!(matches!(
+                guard.authorize(invalid, peer),
+                AuthDecision::Deny { .. }
+            ));
+            assert!(matches!(
+                guard.check_ticket(invalid),
+                PolicyDecision::Deny { .. }
+            ));
+        }
+        guard.apply(envelope(now, 4, Some(3), None))?;
+        assert_eq!(guard.authorize(&future, peer), AuthDecision::Allow);
+        Ok(())
+    }
+
+    #[test]
+    fn revoked_mapping_stays_blocked_for_idle_watch_only() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now, 3, None, None))?;
+        let watch = guard.watch(BINDING)?;
+        let other = ContentBinding {
+            mapping_id: [8; 16],
+            ..BINDING
+        };
+        let sibling = guard.watch(other)?;
+        let ticket = sign(payload(now));
+        assert_eq!(watch.check_ticket(&ticket), PolicyDecision::Allow);
+        assert!(matches!(
+            sibling.check_ticket(&ticket),
+            PolicyDecision::Deny { .. }
+        ));
+        guard.apply(envelope(
+            now,
+            4,
+            None,
+            Some(PolicyTarget::Mapping(BINDING.mapping_id)),
+        ))?;
+        let denied = PolicyDecision::Deny {
+            code: AppErrorCode::MappingRevoked,
+            reason: "restricted by reviewer".into(),
+        };
+        assert_eq!(guard.check_ticket(&ticket), denied);
+        assert_eq!(guard.check_binding(&other), PolicyDecision::Allow);
+        guard.apply(envelope(now, 5, None, None))?;
+        assert_eq!(watch.check_binding(&BINDING), denied);
+        assert_eq!(watch.check_content(&BINDING.content_id), denied);
+        assert_eq!(watch.check_ticket(&ticket), denied);
+        assert_eq!(sibling.check_binding(&other), PolicyDecision::Allow);
+        let fresh = guard.watch(BINDING)?;
+        assert_eq!(fresh.check_binding(&BINDING), PolicyDecision::Allow);
+        guard.apply(envelope(
+            now,
+            6,
+            Some(5),
+            Some(PolicyTarget::Content(BINDING.content_id)),
+        ))?;
+        for blocked in [&fresh, &sibling] {
+            assert!(matches!(
+                blocked.check_content(&BINDING.content_id),
+                PolicyDecision::Deny {
+                    code: AppErrorCode::ContentRevoked,
+                    ..
+                }
+            ));
+        }
+        assert_eq!(watch.check_binding(&BINDING), denied);
+        Ok(())
+    }
+
+    #[test]
+    fn signed_gap_and_partition_retire_even_unpolled_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now, 3, None, None))?;
+        let watch = guard.watch(BINDING)?;
+        let mut forged = envelope(now, 5, Some(4), None);
+        forged.signature = [0; 64];
+        assert_eq!(
+            guard.apply(forged),
+            Err(PolicyError::Proto(ProtoError::InvalidSignature))
+        );
+        assert_eq!(watch.check_binding(&BINDING), PolicyDecision::Allow);
+        assert_eq!(
+            guard.apply(envelope(now, 5, Some(4), None)),
+            Err(PolicyError::PolicyGap)
+        );
+        assert!(matches!(
+            guard.watch(BINDING),
+            Err(PolicyError::PolicyUnavailable)
+        ));
+        guard.apply(envelope(now, 5, None, None))?;
+        assert!(matches!(
+            watch.check_binding(&BINDING),
+            PolicyDecision::Deny { .. }
+        ));
+        let next = guard.watch(BINDING)?;
+        let cutoff = now.checked_add(60).ok_or("time overflow")?;
+        // Exercise an exact deadline without sleeping or racing a one-second timer.
+        {
+            let mut state = guard.0.state.write().map_err(|_| "policy lock poisoned")?;
+            assert_eq!(
+                state.policy.ensure_current(cutoff),
+                Err(PolicyError::PolicyUnavailable)
+            );
+            state.apply(&guard.0, envelope(cutoff, 6, None, None), cutoff)?;
+            state.policy.ensure_current(cutoff)?;
+        }
+        assert_eq!(
+            next.registration.denied.get(),
+            Some(&PolicyError::PolicyUnavailable)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn both_relay_routes_obey_live_peer_revocations() -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now, 3, None, None))?;
+        let relay = PeerId([5; 32]);
+        let rv = sign(TicketPayload {
+            relay_target: RelayTarget::Rv { rv_id: "rv".into() },
+            flags: TicketFlags::ALLOW_RELAY_DATA,
+            relay_instance: [1; 16],
+            relay_quota_bytes: 8192,
+            ..payload(now)
+        });
+        let member = sign(TicketPayload {
+            ticket_id: TicketId([2; 16]),
+            relay_target: RelayTarget::Peer {
+                relay_pk: relay,
+                static_endpoints: vec!["192.0.2.1:443".parse()?],
+            },
+            flags: TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_PEER_RELAY),
+            relay_instance: [2; 16],
+            relay_quota_bytes: 8192,
+            ..payload(now)
+        });
+        for ticket in [&rv, &member] {
+            assert_eq!(
+                guard.authorize(ticket, ticket.payload.responder_pk),
+                AuthDecision::Allow
+            );
+        }
+        guard.apply(envelope(now, 4, None, Some(PolicyTarget::Peer(relay))))?;
+        assert!(matches!(
+            guard.check_ticket(&member),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(guard.check_ticket(&rv), PolicyDecision::Allow);
+        guard.apply(envelope(
+            now,
+            5,
+            Some(4),
+            Some(PolicyTarget::Peer(rv.payload.responder_pk)),
+        ))?;
+        assert!(matches!(
+            guard.check_ticket(&rv),
+            PolicyDecision::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rollback_is_temporary_and_a_newer_snapshot_recovers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let clock = Clock::default();
+        assert_eq!(clock.sample(|| Ok(100))?, 100);
+        assert_eq!(clock.sample(|| Ok(99)), Err(PolicyError::PolicyUnavailable));
+        assert_eq!(
+            clock.sample(|| Err(PolicyError::PolicyUnavailable)),
+            Err(PolicyError::PolicyUnavailable)
+        );
+        assert_eq!(clock.sample(|| Ok(100))?, 100);
+        assert_eq!(clock.sample(|| Ok(101))?, 101);
+
+        let guard = guard();
+        let now = unix_time()?;
+        guard
+            .0
+            .clock
+            .0
+            .store(now.saturating_add(1000), Ordering::Release);
+        assert_eq!(
+            guard.check_binding(&BINDING),
+            PolicyDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                reason: PolicyError::PolicyUnavailable.to_string(),
+            }
+        );
+        guard.apply(envelope(now, 3, None, None))?;
+        assert_eq!(guard.check_binding(&BINDING), PolicyDecision::Allow);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_cache_evicts_expiring_entries_instead_of_refusing_inserts()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now, 3, None, None))?;
+        let id = |offset: u16| {
+            let mut id = [0; 16];
+            id[0..2].copy_from_slice(&offset.to_be_bytes());
+            TicketId(id)
+        };
+        let signed = |offset: u16| {
+            sign(TicketPayload {
+                ticket_id: id(offset),
+                expires_at: now.saturating_add(20).saturating_add(i64::from(offset)),
+                ..payload(now)
+            })
+        };
+        for offset in 1..=(MAX_VERIFIED.saturating_add(8)) {
+            let offset = u16::try_from(offset)?;
+            let ticket = signed(offset);
+            guard.0.ticket(&ticket)?;
+        }
+        let state = guard.0.state.read().map_err(|_| "policy lock poisoned")?;
+        assert_eq!(state.verified.len(), MAX_VERIFIED);
+        assert!(!state.verified.contains_key(&id(1)));
+        let newest = u16::try_from(MAX_VERIFIED.saturating_add(8))?;
+        assert!(state.verified.contains_key(&id(newest)));
+        Ok(())
+    }
+}

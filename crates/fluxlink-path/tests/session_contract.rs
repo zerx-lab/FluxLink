@@ -86,7 +86,11 @@ impl PolicyGuard for Governance {
 }
 
 fn ticket(id: u8, mapping: u8, issued_at: i64, expires_at: i64) -> TestResult<SignedTicket> {
-    let payload = TicketPayload {
+    sign_ticket(ticket_payload(id, mapping, issued_at, expires_at))
+}
+
+fn ticket_payload(id: u8, mapping: u8, issued_at: i64, expires_at: i64) -> TicketPayload {
+    TicketPayload {
         version: PROTOCOL_VERSION,
         ticket_id: TicketId([id; 16]),
         audit_trace_id: AuditTraceId([1; 16]),
@@ -112,7 +116,10 @@ fn ticket(id: u8, mapping: u8, issued_at: i64, expires_at: i64) -> TestResult<Si
             mapping_id: [mapping; 16],
         }),
         app_claims: Vec::new(),
-    };
+    }
+}
+
+fn sign_ticket(payload: TicketPayload) -> TestResult<SignedTicket> {
     let key_id = String::from("test");
     let key = any_eddsa_type(&PrivatePkcs8KeyDer::from(TEST_PKCS8.as_slice()))?;
     let signer = key
@@ -375,6 +382,53 @@ impl RelayTransport for InjectedEgress {
         }
         Ok(Box::new(Control(self.0.load(Ordering::Relaxed))))
     }
+}
+
+#[test]
+fn direct_grant_denies_relay_control_and_all_fallback_routes() -> TestResult {
+    let governance = Governance::default();
+    let egress = InjectedEgress(AtomicU8::new(PROTOCOL_VERSION));
+    let direct = |flags| {
+        sign_ticket(TicketPayload {
+            relay_target: RelayTarget::Direct,
+            relay_instance: [0; 16],
+            relay_quota_bytes: 0,
+            flags,
+            ..ticket_payload(1, 1, 10, 110)
+        })
+    };
+    for flags in [TicketFlags::empty(), TicketFlags::ALLOW_TCP_FALLBACK] {
+        assert!(matches!(
+            open_hosted_relay_control(&egress, &direct(flags)?, 10, &governance),
+            Err(PathError::AuthorizationDenied {
+                code: AppErrorCode::PolicyDenied,
+                ..
+            })
+        ));
+    }
+    for route in [
+        ConnectionPath::UdpRelay,
+        ConnectionPath::HostedRelay,
+        ConnectionPath::TcpFallback,
+    ] {
+        let auth = authorize(direct(TicketFlags::empty())?, 10, &governance)?;
+        assert!(matches!(
+            PeerConn::new(
+                PeerConnConfig::default(),
+                auth,
+                route,
+                None,
+                10,
+                &DefaultNetworkPolicy,
+                &governance
+            ),
+            Err(PathError::AuthorizationDenied {
+                code: AppErrorCode::PolicyDenied,
+                ..
+            })
+        ));
+    }
+    Ok(())
 }
 
 #[test]

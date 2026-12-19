@@ -68,7 +68,7 @@ pub struct PortMappingLease {
     pub lease_secs: u32,
 }
 
-/// Injectable port mapping boundary (default implementation enabled via `portmap` feature).
+/// Host-provided port mapping boundary. Enabling `portmap` does not install a mapper.
 pub trait PortMapper: Send + Sync {
     /// Requests a gateway port mapping or IPv6 pinhole.
     fn request_mapping(&self, req: PortMappingRequest) -> Result<PortMappingLease, PathError>;
@@ -105,6 +105,7 @@ pub trait RelayControl: Send + Sync {
 
 /// Bootstraps an approved non-UDP relay control channel from a signed capability.
 /// The endpoint-to-endpoint connection may be established later using the attached relay.
+/// Direct-only tickets cannot grant TCP fallback, even for the control channel.
 pub fn open_hosted_relay_control(
     transport: &dyn RelayTransport,
     ticket: &SignedTicket,

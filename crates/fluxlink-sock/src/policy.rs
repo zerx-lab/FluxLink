@@ -1,5 +1,6 @@
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use fluxlink_proto::nat::{Candidate, CandidateKind};
 use netdev::interface::state::OperState;
 use netdev::interface::types::InterfaceType;
 
@@ -84,6 +85,7 @@ pub struct InterfaceInfo {
 }
 
 /// Host-injected network policy governing interface selection, candidate filtering, and proxy behavior.
+/// Both selection callbacks see the complete address snapshot, before any filtering.
 pub trait NetworkPolicy: Send + Sync {
     /// Returns `true` if `iface` is permitted for `FluxLink` socket binding and candidate gathering.
     fn allow_interface(&self, iface: &InterfaceInfo) -> bool;
@@ -109,26 +111,25 @@ pub trait NetworkPolicy: Send + Sync {
 pub struct DefaultNetworkPolicy;
 
 impl DefaultNetworkPolicy {
-    /// Checks whether an IPv6 address is a usable global unicast address (excluding loopback,
-    /// unspecified, link-local `fe80::/10`, ULA `fc00::/7`, and multicast).
+    /// Currently allocated global unicast space, excluding documentation and benchmark ranges.
+    /// This also excludes IPv4 aliases, ULA (including `MappedAddr`) and scoped addresses.
     pub const fn is_global_unicast_v6(addr: Ipv6Addr) -> bool {
-        if addr.is_loopback() || addr.is_unspecified() || addr.is_multicast() {
-            return false;
-        }
-        let [seg0, ..] = addr.segments();
-        let is_link_local = (seg0 & 0xFFC0) == 0xFE80;
-        let is_ula = (seg0 & 0xFE00) == 0xFC00;
-        !is_link_local && !is_ula
+        let [first, second, third, ..] = addr.segments();
+        first & 0xe000 == 0x2000
+            && !matches!((first, second, third), (0x2001, 0xdb8, _) | (0x2001, 2, 0))
+            && !(first == 0x3fff && second < 0x1000)
     }
 
-    /// Checks whether an IPv4 address is eligible as a Host candidate (excludes loopback,
-    /// unspecified, link-local `169.254.0.0/16`, broadcast, and multicast).
+    /// Accepts IPv4 unicast including private LANs, but not this-network, reserved,
+    /// loopback, link-local, multicast, documentation or benchmark addresses.
     pub const fn is_usable_host_v4(addr: Ipv4Addr) -> bool {
-        !addr.is_loopback()
-            && !addr.is_unspecified()
+        let [first, second, ..] = addr.octets();
+        first != 0
+            && first < 224
+            && !addr.is_loopback()
             && !addr.is_link_local()
-            && !addr.is_broadcast()
-            && !addr.is_multicast()
+            && !addr.is_documentation()
+            && !matches!((first, second), (198, 18 | 19))
     }
 }
 
@@ -153,45 +154,122 @@ impl NetworkPolicy for DefaultNetworkPolicy {
 /// Enumerates local OS network interfaces via `netdev` (preserving RFC 8981 IPv6 flags)
 /// and filters interfaces and addresses through `policy`.
 pub fn collect_local_interfaces(policy: &dyn NetworkPolicy) -> Vec<InterfaceInfo> {
-    if !policy.allow_native_udp() {
+    local_interfaces(policy).collect()
+}
+
+/// Collects unverified Host candidates for the address returned by a bound UDP socket.
+/// Wildcards expand only within their own family, as in [`crate::bind_udp_socket`].
+/// For device-bound sockets, restrict the interface index through `policy` as well.
+/// No reachability probe is performed; IPv6 candidates carry their required source IP.
+pub fn collect_host_candidates(socket: SocketAddr, policy: &dyn NetworkPolicy) -> Vec<Candidate> {
+    if socket.port() == 0 {
         return Vec::new();
     }
+    host_candidates(socket, local_interfaces(policy))
+}
 
-    netdev::get_interfaces()
-        .into_iter()
-        .filter_map(|iface| {
-            let kind = map_interface_kind(iface.if_type);
-            let is_up = matches!(iface.oper_state, OperState::Up);
-
-            let mut addrs = Vec::with_capacity(iface.ipv4.len() + iface.ipv6.len());
-            for net in iface.ipv4 {
-                addrs.push(InterfaceAddr::V4(net.addr()));
+fn host_candidates(
+    socket: SocketAddr,
+    interfaces: impl Iterator<Item = InterfaceInfo>,
+) -> Vec<Candidate> {
+    let bound = socket.ip().to_canonical();
+    let mut candidates = Vec::new();
+    for iface in interfaces {
+        if !iface.is_up
+            || iface.kind == InterfaceKind::Loopback
+            || matches!(socket, SocketAddr::V6(v6) if v6.scope_id() != 0 && v6.scope_id() != iface.index)
+        {
+            continue;
+        }
+        for address in iface.addrs {
+            let (ip, local_source_v6) = match address {
+                InterfaceAddr::V4(v4)
+                    if bound.is_ipv4() && DefaultNetworkPolicy::is_usable_host_v4(v4) =>
+                {
+                    (IpAddr::V4(v4), None)
+                }
+                InterfaceAddr::V6 { addr, flags }
+                    if bound.is_ipv6()
+                        && flags.is_usable_for_p2p()
+                        && DefaultNetworkPolicy::is_global_unicast_v6(addr) =>
+                {
+                    (IpAddr::V6(addr), Some(addr))
+                }
+                _ => continue,
+            };
+            if !bound.is_unspecified() && ip != bound {
+                continue;
             }
-            for (idx, net) in iface.ipv6.into_iter().enumerate() {
-                let raw_flags = iface.ipv6_addr_flags.get(idx).copied().unwrap_or_default();
-                addrs.push(InterfaceAddr::V6 {
-                    addr: net.addr(),
-                    flags: map_ipv6_flags(raw_flags),
-                });
-            }
+            candidates.push(Candidate {
+                kind: CandidateKind::Host,
+                addr: SocketAddr::new(ip, socket.port()),
+                local_source_v6,
+                // ICE Host type preference. Reachability is a separate observation.
+                priority: 126,
+                verified_reachable: false,
+            });
+        }
+    }
+    candidates.sort_unstable_by_key(|candidate| candidate.addr);
+    candidates.dedup_by_key(|candidate| candidate.addr);
+    candidates
+}
 
-            let mut info = InterfaceInfo {
+fn local_interfaces(policy: &dyn NetworkPolicy) -> impl Iterator<Item = InterfaceInfo> {
+    let interfaces = if policy.allow_native_udp() {
+        netdev::get_interfaces()
+    } else {
+        Vec::new()
+    };
+    interfaces.into_iter().filter_map(move |iface| {
+        let kind = map_interface_kind(iface.if_type);
+        let is_up = matches!(iface.oper_state, OperState::Up);
+
+        let mut addrs = Vec::with_capacity(iface.ipv4.len().saturating_add(iface.ipv6.len()));
+        for net in iface.ipv4 {
+            addrs.push(InterfaceAddr::V4(net.addr()));
+        }
+        for (idx, net) in iface.ipv6.into_iter().enumerate() {
+            let raw_flags = iface.ipv6_addr_flags.get(idx).copied().unwrap_or_default();
+            addrs.push(InterfaceAddr::V6 {
+                addr: net.addr(),
+                flags: map_ipv6_flags(raw_flags),
+            });
+        }
+
+        filter_interface(
+            InterfaceInfo {
                 index: iface.index,
                 name: iface.name,
                 kind,
                 is_up,
-                addrs: Vec::new(),
-            };
-            if !policy.allow_interface(&info) {
-                return None;
+                addrs,
+            },
+            policy,
+        )
+    })
+}
+
+fn filter_interface(mut info: InterfaceInfo, policy: &dyn NetworkPolicy) -> Option<InterfaceInfo> {
+    if !policy.allow_interface(&info) {
+        return None;
+    }
+    // Retain the original storage when all addresses pass. After the first rejection,
+    // build the result separately so later callbacks still see every sibling address.
+    let mut filtered: Option<Vec<InterfaceAddr>> = None;
+    for (index, addr) in info.addrs.iter().enumerate() {
+        if policy.allow_candidate_addr(&info, addr) {
+            if let Some(accepted) = &mut filtered {
+                accepted.push(*addr);
             }
-            info.addrs = addrs
-                .into_iter()
-                .filter(|addr| policy.allow_candidate_addr(&info, addr))
-                .collect();
-            Some(info)
-        })
-        .collect()
+        } else if filtered.is_none() {
+            filtered = Some(info.addrs.get(..index)?.to_vec());
+        }
+    }
+    if let Some(accepted) = filtered {
+        info.addrs = accepted;
+    }
+    Some(info)
 }
 
 const fn map_interface_kind(kind: InterfaceType) -> InterfaceKind {
@@ -233,6 +311,149 @@ const fn map_ipv6_flags(flags: netdev::interface::ipv6_addr_flags::Ipv6AddrFlags
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nic(index: u32, addrs: Vec<InterfaceAddr>) -> InterfaceInfo {
+        InterfaceInfo {
+            index,
+            name: format!("eth{index}"),
+            kind: InterfaceKind::Physical,
+            is_up: true,
+            addrs,
+        }
+    }
+
+    #[test]
+    fn both_policy_callbacks_can_select_by_an_unadvertised_sibling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        struct SelectedLan;
+        const GATE: InterfaceAddr = InterfaceAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
+        const LAN: InterfaceAddr = InterfaceAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+
+        impl NetworkPolicy for SelectedLan {
+            fn allow_interface(&self, iface: &InterfaceInfo) -> bool {
+                iface.index == 2 && iface.addrs.contains(&GATE)
+            }
+
+            fn allow_candidate_addr(&self, iface: &InterfaceInfo, addr: &InterfaceAddr) -> bool {
+                iface.addrs.contains(&GATE) && *addr == LAN
+            }
+        }
+
+        let selected = filter_interface(nic(2, vec![GATE, LAN]), &SelectedLan)
+            .ok_or("missing selected interface")?;
+        assert_eq!(selected.addrs, [LAN]);
+        assert!(filter_interface(nic(3, vec![GATE, LAN]), &SelectedLan).is_none());
+        assert!(filter_interface(nic(2, vec![LAN]), &SelectedLan).is_none());
+        let candidates = host_candidates("0.0.0.0:5032".parse()?, std::iter::once(selected));
+        let [candidate] = candidates.as_slice() else {
+            return Err("expected one permitted address".into());
+        };
+        assert_eq!(candidate.addr, "192.168.1.2:5032".parse()?);
+        assert_eq!(candidate.kind, CandidateKind::Host);
+        assert_eq!(candidate.local_source_v6, None);
+        assert!(!candidate.verified_reachable);
+        Ok(())
+    }
+
+    #[test]
+    fn host_candidates_match_bound_family_source_and_interface()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let v4 = Ipv4Addr::new(10, 0, 0, 8);
+        let v6 = "2409:8a00::2".parse()?;
+        let addresses = || {
+            vec![
+                InterfaceAddr::V4(v4),
+                InterfaceAddr::V4(Ipv4Addr::new(10, 0, 0, 9)),
+                InterfaceAddr::V6 {
+                    addr: v6,
+                    flags: Ipv6AddrFlags::TEMPORARY,
+                },
+            ]
+        };
+        let gather = |socket| {
+            host_candidates(
+                socket,
+                [nic(2, addresses()), nic(3, addresses())].into_iter(),
+            )
+        };
+        let ipv4 = gather("0.0.0.0:5040".parse()?);
+        assert_eq!(ipv4.len(), 2);
+        let locked = gather("10.0.0.8:5040".parse()?);
+        let [only] = locked.as_slice() else {
+            return Err("an explicit bind must select only its own address".into());
+        };
+        assert_eq!(only.addr, SocketAddr::from((v4, 5040)));
+        assert_eq!(gather("[::ffff:10.0.0.8]:5040".parse()?), locked);
+        assert_eq!(gather("10.0.0.10:5040".parse()?), []);
+
+        let ipv6 = gather("[::]:5041".parse()?);
+        let [only] = ipv6.as_slice() else {
+            return Err("expected a single IPv6 candidate".into());
+        };
+        assert_eq!(only.addr, SocketAddr::from((v6, 5041)));
+        assert_eq!(only.local_source_v6, Some(v6));
+        assert!(!only.verified_reachable);
+        assert_eq!(gather("[2409:8a00::3]:5041".parse()?), []);
+        assert_eq!(gather("[::%4]:5041".parse()?), []);
+        assert_eq!(gather("[::%3]:5041".parse()?), ipv6);
+        Ok(())
+    }
+
+    #[test]
+    fn unsafe_host_addresses_stay_excluded_after_permissive_filtering()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let global = "2409:8a00::1".parse()?;
+        let mut addrs = vec![
+            InterfaceAddr::V4(Ipv4Addr::UNSPECIFIED),
+            InterfaceAddr::V4(Ipv4Addr::LOCALHOST),
+            InterfaceAddr::V4(Ipv4Addr::BROADCAST),
+            InterfaceAddr::V4(Ipv4Addr::new(0, 1, 2, 3)),
+            InterfaceAddr::V4(Ipv4Addr::new(169, 254, 1, 2)),
+            InterfaceAddr::V4(Ipv4Addr::new(224, 0, 0, 1)),
+            InterfaceAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),
+            InterfaceAddr::V4(Ipv4Addr::new(198, 18, 0, 1)),
+            InterfaceAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        ];
+        for addr in [
+            "::",
+            "::1",
+            "fe80::1",
+            "ff02::1",
+            "fd00:7f10::1",
+            "::ffff:127.0.0.1",
+            "2001:db8::1",
+            "3fff::1",
+        ] {
+            addrs.push(InterfaceAddr::V6 {
+                addr: addr.parse()?,
+                flags: Ipv6AddrFlags::empty(),
+            });
+        }
+        for flags in [
+            Ipv6AddrFlags::DEPRECATED,
+            Ipv6AddrFlags::TENTATIVE,
+            Ipv6AddrFlags::DUPLICATED,
+        ] {
+            addrs.push(InterfaceAddr::V6 {
+                addr: global,
+                flags,
+            });
+        }
+        let (ipv4, ipv6) = addrs
+            .into_iter()
+            .partition(|addr| matches!(addr, InterfaceAddr::V4(_)));
+        let mut down = nic(3, vec![InterfaceAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]);
+        down.is_up = false;
+        assert_eq!(
+            host_candidates("0.0.0.0:5030".parse()?, [nic(2, ipv4), down].into_iter()),
+            []
+        );
+        assert_eq!(
+            host_candidates("[::]:5030".parse()?, std::iter::once(nic(2, ipv6))),
+            []
+        );
+        Ok(())
+    }
 
     #[test]
     fn default_policy_filters_virtual_ula_and_rfc8981_deprecated_ipv6() {
@@ -321,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn native_udp_denial_yields_no_interfaces() {
+    fn native_udp_denial_yields_no_interfaces() -> Result<(), Box<dyn std::error::Error>> {
         struct ProxyOnly;
 
         impl NetworkPolicy for ProxyOnly {
@@ -343,6 +564,11 @@ mod tests {
             collect_local_interfaces(&ProxyOnly),
             [] as [InterfaceInfo; 0]
         );
+        assert_eq!(
+            collect_host_candidates("0.0.0.0:5031".parse()?, &ProxyOnly),
+            []
+        );
+        Ok(())
     }
 
     #[test]

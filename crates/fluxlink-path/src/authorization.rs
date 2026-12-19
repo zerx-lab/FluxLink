@@ -51,6 +51,11 @@ impl SessionAuthorization {
         self.ticket
     }
 
+    /// The authenticated roles, not necessarily the originally requested dialing order.
+    pub const fn peers(&self) -> PeerPair {
+        self.peers
+    }
+
     /// Current version agreed by both transport peers.
     pub const fn version(&self) -> ProtocolVersion {
         self.version

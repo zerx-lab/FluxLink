@@ -9,6 +9,7 @@
 
 pub mod authorization;
 pub mod budget;
+pub mod community;
 pub mod error;
 pub mod mux;
 pub mod native;
@@ -20,6 +21,7 @@ pub mod ports;
 pub mod protocol;
 pub mod quic;
 pub mod relay_control;
+pub mod rendezvous;
 pub mod rpk;
 pub mod session;
 

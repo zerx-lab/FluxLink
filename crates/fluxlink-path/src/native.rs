@@ -16,7 +16,7 @@ use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags
 use fluxlink_proto::{AppErrorCode, ProtoError};
 use fluxlink_sock::NetworkPolicy;
 use noq::{AsyncUdpSocket, Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 use crate::rpk::{Identity, RpkError, authenticated_peer};
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
     rpk_sni_for_peer,
 };
 
+mod punch;
 mod session;
 pub(crate) mod socket;
 
@@ -139,6 +140,18 @@ pub enum NativeError {
     HandshakeTimeout,
     #[error("ticket exchange timed out")]
     AuthorizationTimeout,
+    #[error("no usable direct candidate for this socket")]
+    NoCandidates,
+    #[error("too many direct candidates")]
+    TooManyCandidates,
+    #[error("signed punch budget exhausted")]
+    PunchBudget,
+    #[error("cannot account for more live punch tickets on this endpoint")]
+    PunchLedgerFull,
+    #[error("direct listener is already in use")]
+    ListenerBusy,
+    #[error("direct candidate race timed out")]
+    PunchTimeout,
     #[error("unexpected QUIC quarantine message or identity")]
     Quarantine,
     #[error("stream exceeded the receive limit")]
@@ -223,6 +236,7 @@ pub struct NativeEndpoint {
     config: PeerConnConfig,
     route: ConnectionPath,
     listening: bool,
+    punch: Option<punch::State>,
 }
 
 impl fmt::Debug for NativeEndpoint {
@@ -296,13 +310,16 @@ impl NativeEndpoint {
         } else {
             None
         };
-        let guarded = socket::Guarded::new(socket(runtime.as_ref())?, Arc::clone(&guards.network));
+        let socket = socket(runtime.as_ref())?;
+        let punch_sender = (route == ConnectionPath::Direct).then(|| socket.create_sender());
+        let guarded = socket::Guarded::new(socket, Arc::clone(&guards.network));
         let endpoint = Endpoint::new_with_abstract_socket(
             build_endpoint_config(),
             server,
             Box::new(guarded),
             runtime,
         )?;
+        let punch = punch_sender.map(|sender| punch::State::new(sender, &endpoint));
         Ok(Self {
             endpoint,
             identity,
@@ -310,11 +327,22 @@ impl NativeEndpoint {
             config,
             route,
             listening,
+            punch,
         })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, NativeError> {
         Ok(self.endpoint.local_addr()?)
+    }
+
+    pub(crate) fn direct_control(
+        &self,
+    ) -> Result<(&Endpoint, &Identity, &SessionGuards), NativeError> {
+        if self.route != ConnectionPath::Direct {
+            return Err(PathError::InvalidPathState.into());
+        }
+        self.guards.require_udp()?;
+        Ok((&self.endpoint, &self.identity, &self.guards))
     }
 
     /// Verify the intended identities and issuer before spending network or relay resources.
@@ -334,12 +362,7 @@ impl NativeEndpoint {
         if self.route == ConnectionPath::UdpRelay {
             auth.require_flag(TicketFlags::ALLOW_RELAY_DATA)?;
         }
-        let encoded = auth
-            .check(unix_time()?, self.guards.policy.as_ref())?
-            .encode();
-        if encoded.len() > TICKET_LIMIT {
-            return Err(NativeError::TooLong);
-        }
+        let encoded = self.encode_ticket(&auth)?;
         let sni = rpk_sni_for_peer(remote)?;
         let tls = self
             .identity
@@ -347,11 +370,91 @@ impl NativeEndpoint {
         let connecting = self
             .endpoint
             .connect_with(tls, remote_addr, &sni.to_str())?;
-        let connection = self
+        let dialed = self
             .guards
-            .while_authorized(Some(&auth), handshake(connecting))
+            .while_authorized(Some(&auth), self.dial(connecting, remote, &auth, encoded))
             .await?;
-        self.admit(connection, Some((remote, auth, encoded))).await
+        self.finish_dial(dialed, auth)
+    }
+
+    fn encode_ticket(&self, auth: &SessionAuthorization) -> Result<bytes::Bytes, NativeError> {
+        let encoded = auth
+            .check(unix_time()?, self.guards.policy.as_ref())?
+            .encode();
+        if encoded.len() > TICKET_LIMIT {
+            return Err(NativeError::TooLong);
+        }
+        Ok(encoded)
+    }
+
+    fn auth_deadline(&self) -> Result<Instant, NativeError> {
+        Instant::now()
+            .checked_add(Duration::from_millis(
+                self.config.quarantine.auth_timeout_ms.into(),
+            ))
+            .ok_or(NativeError::Clock)
+    }
+
+    // Do not grant server stream credit here. Only the winning dial may release its
+    // responder from quarantine, even if multiple authenticated ACKs arrive together.
+    async fn dial(
+        &self,
+        connecting: noq::Connecting,
+        remote: PeerId,
+        auth: &SessionAuthorization,
+        encoded: bytes::Bytes,
+    ) -> Result<Dialed, NativeError> {
+        let connection = handshake(connecting).await?;
+        let deadline = self.auth_deadline()?;
+        let exchange = async {
+            if authenticated_peer(&connection)? != remote
+                || ProtocolVersion::from_quic(&connection, PROTOCOL_VERSION)? != auth.version()
+            {
+                return Err(NativeError::Quarantine);
+            }
+            let ack = self.acknowledgement(&connection, auth)?;
+            ticket_only(&connection, async {
+                let (mut send, mut recv) = connection.open_bi().await?;
+                require_stream_zero(&recv)?;
+                send.write_chunk(encoded).await?;
+                send.finish()?;
+                if recv.read_to_end(ack.len()).await? != ack {
+                    return Err(NativeError::Quarantine);
+                }
+                if let Some(error) = connection.close_reason() {
+                    return Err(error.into());
+                }
+                Ok(())
+            })
+            .await
+        };
+        if let Err(error) = bounded(deadline, NativeError::AuthorizationTimeout, exchange).await {
+            close_denied(&connection, &error);
+            return Err(error);
+        }
+        Ok(Dialed {
+            connection,
+            deadline,
+        })
+    }
+
+    fn finish_dial(
+        &self,
+        dialed: Dialed,
+        auth: SessionAuthorization,
+    ) -> Result<NativeSession, NativeError> {
+        let Dialed {
+            connection,
+            deadline,
+        } = dialed;
+        let peer = self.peer(&connection, auth)?;
+        self.upgrade(&connection, &peer, deadline)?;
+        Ok(NativeSession::new(
+            connection,
+            peer,
+            Arc::clone(&self.guards),
+            None,
+        ))
     }
 
     /// Wait for one inbound attempt. The handshake and ticket timers start after it arrives.
@@ -363,14 +466,18 @@ impl NativeEndpoint {
         if !self.listening {
             return Err(PathError::InvalidPathState.into());
         }
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .ok_or(PathError::StaleConnection)?;
-        self.guards.require_udp()?;
-        let connection = handshake(incoming.accept()?).await?;
-        self.admit(connection, None).await
+        let incoming = match &self.punch {
+            Some(punch) => punch
+                .next_accept()
+                .await
+                .ok_or(PathError::StaleConnection)?,
+            None => self
+                .endpoint
+                .accept()
+                .await
+                .ok_or(PathError::StaleConnection)?,
+        };
+        self.admit(incoming, None).await
     }
 
     // A relay responder already has an allocation ticket before the inner client arrives.
@@ -385,77 +492,58 @@ impl NativeEndpoint {
 
     async fn admit(
         &self,
-        connection: Connection,
-        outbound: Option<(PeerId, SessionAuthorization, bytes::Bytes)>,
+        incoming: noq::Incoming,
+        expected: Option<(PeerId, &SignedTicket)>,
     ) -> Result<NativeSession, NativeError> {
-        let limit = Duration::from_millis(self.config.quarantine.auth_timeout_ms.into());
+        self.guards.require_udp()?;
+        let connection = handshake(incoming.accept()?).await?;
+        let deadline = self.auth_deadline()?;
         let exchange = async {
             let version = ProtocolVersion::from_quic(&connection, PROTOCOL_VERSION)?;
             let remote = authenticated_peer(&connection)?;
-            let (peer, reserved) = if let Some((expected, auth, bytes)) = outbound {
-                if expected != remote || auth.version() != version {
-                    return Err(NativeError::Quarantine);
-                }
-                let peer = self.peer(&connection, auth)?;
-                let ack = self.acknowledgement(&connection, &peer)?;
-                let exchange = ticket_only(&connection, async {
-                    let (mut send, mut recv) = connection.open_bi().await?;
-                    require_stream_zero(&recv)?;
-                    send.write_chunk(bytes).await?;
+            if expected.is_some_and(|(pin, _)| remote != pin) {
+                return Err(NativeError::Quarantine);
+            }
+            let (mut send, ticket) = ticket_only(&connection, async {
+                let (send, mut recv) = connection.accept_bi().await?;
+                require_stream_zero(&recv)?;
+                let ticket = SignedTicket::decode(&recv.read_to_end(TICKET_LIMIT).await?)?;
+                Ok((send, ticket))
+            })
+            .await?;
+            if expected.is_some_and(|(_, authorized)| authorized != &ticket) {
+                return Err(NativeError::Quarantine);
+            }
+            let peers = PeerPair {
+                initiator: remote,
+                responder: self.identity.peer_id(),
+                remote,
+            };
+            let auth = self.guards.authorize(ticket, peers, version)?;
+            let peer = self.peer(&connection, auth)?;
+            let ack = self.acknowledgement(&connection, peer.authorization())?;
+            self.upgrade(&connection, &peer, deadline)?;
+            let first = self
+                .guards
+                .while_authorized(Some(peer.authorization()), async {
+                    send.write_all(&ack).await?;
                     send.finish()?;
-                    if recv.read_to_end(ack.len()).await? != ack {
-                        return Err(NativeError::Quarantine);
-                    }
-                    Ok(())
-                });
-                self.guards
-                    .while_authorized(Some(peer.authorization()), exchange)
-                    .await?;
-                self.upgrade(&connection, &peer)?;
-                (peer, None)
-            } else {
-                let (mut send, ticket) = ticket_only(&connection, async {
-                    let (send, mut recv) = connection.accept_bi().await?;
-                    require_stream_zero(&recv)?;
-                    let ticket = SignedTicket::decode(&recv.read_to_end(TICKET_LIMIT).await?)?;
-                    Ok((send, ticket))
+                    // A conforming client grants this credit only after checking ACK + FIN.
+                    // Keep the unused stream for open_bi; no extra wire message or stream hole.
+                    Ok(connection.open_bi().await?)
                 })
                 .await?;
-                let peers = PeerPair {
-                    initiator: remote,
-                    responder: self.identity.peer_id(),
-                    remote,
-                };
-                let auth = self.guards.authorize(ticket, peers, version)?;
-                let peer = self.peer(&connection, auth)?;
-                let ack = self.acknowledgement(&connection, &peer)?;
-                self.upgrade(&connection, &peer)?;
-                let first = self
-                    .guards
-                    .while_authorized(Some(peer.authorization()), async {
-                        send.write_all(&ack).await?;
-                        send.finish()?;
-                        // A conforming client grants this credit only after checking ACK + FIN.
-                        // Keep the unused stream for open_bi; no extra wire message or stream hole.
-                        Ok(connection.open_bi().await?)
-                    })
-                    .await?;
-                (peer, Some(first))
-            };
             self.check(&peer)?;
-            Ok((peer, reserved))
+            Ok((peer, first))
         };
         // Cancellation also drops the sole connection and every temporary stream handle;
         // noq closes when its last handle goes away. No detached admission tasks exist.
-        match timeout(limit, exchange)
-            .await
-            .unwrap_or(Err(NativeError::AuthorizationTimeout))
-        {
-            Ok((peer, reserved)) => Ok(NativeSession::new(
+        match bounded(deadline, NativeError::AuthorizationTimeout, exchange).await {
+            Ok((peer, first)) => Ok(NativeSession::new(
                 connection,
                 peer,
                 Arc::clone(&self.guards),
-                reserved,
+                Some(first),
             )),
             Err(error) => {
                 close_denied(&connection, &error);
@@ -483,11 +571,9 @@ impl NativeEndpoint {
     fn acknowledgement(
         &self,
         connection: &Connection,
-        peer: &PeerConn,
+        auth: &SessionAuthorization,
     ) -> Result<[u8; 32], NativeError> {
-        let ticket = peer
-            .authorization()
-            .check(unix_time()?, self.guards.policy.as_ref())?;
+        let ticket = auth.check(unix_time()?, self.guards.policy.as_ref())?;
         let mut ack = [0; 32];
         connection
             .export_keying_material(
@@ -508,8 +594,16 @@ impl NativeEndpoint {
         )?)
     }
 
-    fn upgrade(&self, connection: &Connection, peer: &PeerConn) -> Result<(), NativeError> {
+    fn upgrade(
+        &self,
+        connection: &Connection,
+        peer: &PeerConn,
+        deadline: Instant,
+    ) -> Result<(), NativeError> {
         self.check(peer)?;
+        if Instant::now() >= deadline {
+            return Err(NativeError::AuthorizationTimeout);
+        }
         // DATAGRAM is negotiated in TLS and cannot be switched on later. Reject even if
         // the transport already evicted an early datagram from its bounded receive queue.
         if connection.stats().frame_rx.datagram != 0 {
@@ -535,14 +629,41 @@ async fn ticket_only<T>(
     }
 }
 
+struct Dialed {
+    connection: Connection,
+    deadline: Instant,
+}
+
+// Tokio polls the inner future first, including after a long executor stall. Check
+// both sides of the poll: even synchronous host authorization can consume the lease.
+async fn bounded<T>(
+    deadline: Instant,
+    expired: NativeError,
+    operation: impl Future<Output = Result<T, NativeError>>,
+) -> Result<T, NativeError> {
+    let mut operation = pin!(operation);
+    let checked = poll_fn(|cx| {
+        if Instant::now() >= deadline {
+            return std::task::Poll::Ready(None);
+        }
+        operation.as_mut().poll(cx).map(Some)
+    });
+    match timeout_at(deadline, checked).await {
+        Ok(Some(result)) if Instant::now() < deadline => result,
+        _ => Err(expired),
+    }
+}
+
 async fn handshake(connecting: noq::Connecting) -> Result<Connection, NativeError> {
-    timeout(HANDSHAKE_TIMEOUT, async {
+    let deadline = Instant::now()
+        .checked_add(HANDSHAKE_TIMEOUT)
+        .ok_or(NativeError::Clock)?;
+    bounded(deadline, NativeError::HandshakeTimeout, async {
         let connection = connecting.await?;
         connection.handshake_confirmed().await?;
         Ok(connection)
     })
     .await
-    .map_err(|_| NativeError::HandshakeTimeout)?
 }
 
 fn require_stream_zero(recv: &RecvStream) -> Result<(), NativeError> {
@@ -558,4 +679,25 @@ fn close_denied(connection: &Connection, error: &NativeError) {
         _ => AppErrorCode::PolicyDenied,
     };
     connection.close(VarInt::from_u32(code.as_u32()), b"authorization denied");
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+
+    use super::{Instant, NativeError, bounded};
+
+    #[tokio::test]
+    async fn already_ready_exchange_cannot_win_at_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Both the exchange and timer are ready when the executor resumes.
+        let result = bounded(
+            Instant::now(),
+            NativeError::AuthorizationTimeout,
+            ready(Ok(())),
+        )
+        .await;
+        assert!(matches!(result, Err(NativeError::AuthorizationTimeout)));
+        Ok(())
+    }
 }
