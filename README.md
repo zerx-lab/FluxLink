@@ -5,7 +5,7 @@
 本项目以**独立仓库、零业务依赖的 crate 集合**形态存在，核心传输层同时面向可靠多路复用流（Stream）与不可靠低延迟数据报（RFC 9221 DATAGRAM），旨在支撑**面向多宿主、多下载协议的开放 P2P 加速社区**，并原生保留向上扩展跨网设备直连、私有制品分发与虚拟组网（Mesh VPN）的架构空间：
 
 1. **多协议 P2P 加速社区（跨 HTTP / FTP / BT / ED2K 等）**：底层传输与流式校验仅识别内容主键 `content_id = (blake3_root_hash, total_bytes)`，天然协议无关且支持**跨协议互助**（例如 BT/FTP 下载完成的文件可直接加速 HTTP 下载，反之亦然）。各宿主客户端（FluxDown 为首个旗舰宿主，未来开放社区节点 `fluxlink-node` 与第三方客户端接入）经统一多协议 `ResourceKey` 目录接入社区网络。
-2. **授权与分级审计**。v2 票据绑定内容、映射、双方身份与中继代次。控制面记录授权，中继计量转发，直连使用端点签名回执。缺失和争议单独记录，独立内容验证是发布前提。
+2. **授权与分级审计**。P2SP 票据绑定内容、映射和双方身份。直连无需中继额度；中继另绑定目标、账本代次和配额。控制面记录授权，端点签名回执与中继计量分别核对。缺失和争议单独记录，独立内容验证是发布前提。
 3. **跨网设备直连（如 FluxDown `native/link` L2）**：补齐局域网直连（mDNS + HTTP/TCP，明确不做穿透）的跨网发现、打洞与长连接热切中继兜底能力（坐标：`FluxDown/.omp/knowledge/ops.md:154`）。
 4. **会合与限额中继服务（`fluxlink-rv`）**。目标部署不依赖业务数据库。每个激活实例独占易失的会话与配额账本，重启后必须重新激活并签票。
 5. **预留扩展（非 v1 核心）**：私有大模型/制品分发、跨公网目录同步、基于 QUIC DATAGRAM 的三层虚拟组网（`fluxlink-tun` / `fluxlink-mesh`）及远程桌面/联机隧道。
@@ -104,7 +104,14 @@ flowchart TB
 
 `fluxlink_xfer::FileSeed` 从宿主打开的文件核验可信根并建立索引。上传端用 `stream::serve_range` 服务一个区间。下载端用 `DownloadTask::begin_range` 取得租约，经 `stream::fetch_range` 收取响应，在宿主串行写入端调用 `PeerResponse::commit` 验证证明并提交。全部区间完成后调用 `publish` 做终验和同目录原子发布。真实回环用例见 `crates/fluxlink-lab/tests/direct_ranges.rs` 和 `crates/fluxlink-lab/tests/rv_transport.rs`。
 
-### 启用受控 UDP 中继
+### 受控直连和边下边传
+
+1. **控制面**：宿主把独立审核结果交给 `fluxlink_proto::governance::Directory`。`Rules::denied_classes` 按内容封禁所有镜像，`denied_sources` 只冻结对应来源。发布完整的已签策略并分发至双方和服务节点；公告、发现和签票分别经过 `admit`、`select` 和 `issue`。`Route::Direct` 不申请中继。用户没有同意、证据不足或文件类型未知时，保留原协议下载。
+2. **会合和直连**：`CommunityGuard` 验证独立钉扎的策略和票据，双方用同一张票。在各自的 `NativeEndpoint` 上调用 `rendezvous` 获取对方的观测地址，再调用 `punch` 竞速受信候选。会合只交换地址。已有授权候选时可直接调用 `punch`。不通时可换其他节点或保留回源；使用中继必须另获授权。
+3. **协作**：为每个任务用 `CommunityGuard::watch` 固定映射。根和大小经独立认证后，可用 `import_outboard` 装入宿主提供的 Bao 证明索引。`DownloadTask::partial_seed` 只开放已经验真并同步到暂存文件的区间。通过 `availability::announce` 通告进度，`Swarm::follow` 接收提示，`Exchange::serve` 响应对方的拉取。`Swarm::next` 同时调度原始源和对端，宿主在写入线程调用 `Pending::commit`，最后由 `DownloadTask::publish` 终验。完整示例见 `crates/fluxlink-lab/tests/cooperative.rs`。
+4. **撤销**：两端 `CommunityGuard::apply` 同步安装新策略，撤销的任务不能通过解禁原地恢复。受影响的对端会话关闭，晚到响应不得提交。`Exchange::finish` 将本端计量交给 `ObservabilitySink`，宿主使用端点密钥签名并上报。此接口不代替业务侧的身份认证、持久台账、策略推送和管理界面。
+
+### 启用受控 UDP 会合与中继
 
 `fluxlink-rv` 默认仅诊断。`--serve` 需要显式监听地址和控制员的 Ed25519 公钥（64 位十六进制）。先用 `--check-config` 校验配置，它不读取私钥、不绑定端口。启动时通过受保护的标准输入传入独立的 32 字节原始随机种子并关闭输入。禁止将私钥放在命令行、日志或仓库中。
 
@@ -114,10 +121,10 @@ fluxlink-rv --serve "$CONTROLLER_PUBLIC_KEY_HEX" --udp-listen 127.0.0.1:8443 < "
 ```
 
 1. 可信控制员用 `fluxlink_rv::Controller::connect` 钉扎 RV 公钥，调用 `activate` 提交节点名、序号和策略代次下限、独立的签票与治理公钥、有效的签名全量快照。每次服务启动只接受一次成功激活。
-2. 原生 RV 在激活连接上用 TLS exporter 绑定 `rv_id` 派生账本代次。签票方必须把 `activate` 返回的 `instance` 原样写入 `relay_instance`，同时绑定对应的 `rv_id`，不能自行生成代次。`register` 允许追加轮换的签票公钥。用签名策略撤销旧 key ID，不能覆盖已有 ID。
+2. `--serve` 在同一 UDP 监听地址区分会合和转发。`0x02` 只接受有开孔预算的 `Direct` 票，校验激活密钥、双方身份和当前策略，不占中继账本。`0x01` 申请数据中继，签票方必须把 `activate` 返回的 `instance` 原样写入 `relay_instance`，同时绑定对应的 `rv_id`，不能自行生成代次。`register` 允许追加轮换的签票公钥。用签名策略撤销旧 key ID，不能覆盖已有 ID。
 3. 在最长 60 秒的策略租约到期前调用 `apply` 推送续期或增量。用 `status` 核对代次和序号。缺口或过期将停止转发，恢复需要新鲜全量快照。
 4. 部署方须持续读取标准错误并限制审计记录的访问和留存。审计队列满或写入失败会停止服务。按 Ctrl+C 或在 Unix 上发送 SIGTERM 可正常停服。停止后最多等待 2 秒排空输出；超时以失败状态退出，未写出的记录可能丢失。
 
-当前服务只监听一个 UDP 地址。自动 NAT 候选竞速、活跃连接跨网热切换、代理或 WebSocket 适配、公网控制面和外部宿主接入仍须按[路线图](docs/06-roadmap-and-decisions.md)实现或验收。回环结果不能推断运营商网络性能。FluxDown 社区数据流例外 D7 仍待确认。
+当前服务只监听一个 UDP 地址。内嵌宿主也可独立运行 `RendezvousServer`，不启动中继。更复杂的 NAT 拓扑、活跃连接跨网热切换、代理或 WebSocket 适配、公网控制面和外部宿主接入仍须按[路线图](docs/06-roadmap-and-decisions.md)实现或验收。回环结果不能推断运营商网络性能。FluxDown 社区数据流例外 D7 仍待确认。
 
 v2 不兼容原有票据和撤销信封。部署时隔离旧版本，重新签发带实例代次和授权绑定的票据，先加载有效签名快照，再开放会话。详细规则见[安全契约](docs/04-security-integrity-and-privacy.md)与[治理契约](docs/07-community-governance-and-protocol-extensibility.md)。

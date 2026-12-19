@@ -65,6 +65,7 @@ TicketFlags (u16 bitflags):
   ALLOW_ROLE_REVERSAL = 1 << 5  // 允许 Stage 2 重试时交替发起/响应角色（双向匹配 {initiator_pk, responder_pk}）
 
 RelayTarget {
+  Direct                         // tag=2，纯直连，无中继授权
   Rv   { rv_id: String }
   Peer { relay_pk: [u8; 32], static_endpoints: Vec<SocketAddr> }
 }
@@ -78,8 +79,8 @@ TicketPayload {
   flags: TicketFlags,           // 传输行为能力位图
   initiator_pk: [u8; 32],       // 发起方 Ed25519 公钥
   responder_pk: [u8; 32],       // 响应方 Ed25519 公钥
-  relay_target: RelayTarget,    // 强绑定单一中继目标（防跨 RV / 跨 Peer Relay 并发多花）
-  relay_instance: [u8; 16],     // 每个账本生命周期唯一的非零代次；原生 RV 使用激活返回值
+  relay_target: RelayTarget,    // Direct 或强绑定单一中继目标
+  relay_instance: [u8; 16],     // Direct 必须全零；中继使用账本生命周期唯一的非零代次
   binding: Option<ContentBinding>, // P2SP 必填 {content_id, mapping_id: [u8; 16]}，映射 ID 非零
   relay_quota_bytes: u64,       // 中继硬配额（如 P2SP 64 KiB；开启 pq-hybrid 或 Persistent 场景按需放大）
   punch_budget: u16,            // 允许的最大探测次数上限
@@ -92,6 +93,8 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 ```
 
 ### 3.3 v2 协商、代次与租约
+
+`Direct` 使用新目标标签，原有 RV 和成员中继编码不变。旧版解码端会拒绝未知标签，须先部署支持新目标的客户端和会合端。纯直连票强制中继配额为零，禁止 `ALLOW_RELAY_DATA`、`ALLOW_PEER_RELAY` 和 `ALLOW_TCP_FALLBACK`。即使不需要中继，签名、绑定、有效期与策略检查也不可省略。已知地址可以直接连接；会合和候选开孔要求正数 `punch_budget`。
 
 - 双方须在认证通道中确认版本和能力。QUIC 与 TLS/TCP 使用独立的协议标识，WebSocket 子协议携带同一主版本。当前只接受 v2，拒绝旧票、未知必选能力和保留位，不自动降级。新旧部署隔离签票与路由。先升级验票端，再开放签票，排空旧会话后移除旧池。
 - 签名域为 `fluxlink-ticket-v2` 和 `fluxlink-policy-envelope-v2`，使用 `canonical_sign_bytes` 所定义的大端整数、定长字段、显式可选标签与长度前缀。只通过本地可信密钥表选择 `key_id`。先发布新公钥再切签发，保留旧验证密钥至租约排空。紧急吊销同时作用于在途会话。
