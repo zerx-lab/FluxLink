@@ -1,3 +1,4 @@
+use fluxlink_path::community::CommunityWatch;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::ContentBinding;
@@ -9,6 +10,12 @@ use crate::XferError;
 pub trait DownloadPolicyGuard: PolicyGuard {
     /// Checks the current authorization of the opaque resource mapping bound to this download.
     fn check_mapping(&self, binding: &ContentBinding) -> PolicyDecision;
+}
+
+impl DownloadPolicyGuard for CommunityWatch {
+    fn check_mapping(&self, binding: &ContentBinding) -> PolicyDecision {
+        self.check_binding(binding)
+    }
 }
 
 pub(crate) fn enforce_download_policy(
@@ -28,15 +35,15 @@ pub fn enforce_content_policy(
     enforce_decision(&guard.check_content(content_id))
 }
 
-fn enforce_decision(decision: &PolicyDecision) -> Result<(), XferError> {
+pub(crate) fn enforce_decision(decision: &PolicyDecision) -> Result<(), XferError> {
     match decision {
         PolicyDecision::Allow => Ok(()),
         PolicyDecision::Deny { code, .. } => match code {
             AppErrorCode::ContentRevoked => Err(XferError::ContentRevoked),
             AppErrorCode::MappingRevoked => Err(XferError::MappingRevoked),
-            AppErrorCode::PolicyDenied | AppErrorCode::LocalDataChanged => {
-                Err(XferError::PolicyDenied)
-            }
+            AppErrorCode::PolicyDenied
+            | AppErrorCode::LocalDataChanged
+            | AppErrorCode::Unavailable => Err(XferError::PolicyDenied),
         },
     }
 }

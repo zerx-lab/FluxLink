@@ -26,6 +26,9 @@ pub enum XferError {
     /// Transfer rejected by policy guard (`ERR_POLICY_DENIED`).
     #[error("transfer denied: ERR_POLICY_DENIED")]
     PolicyDenied,
+    /// The seed cannot serve the whole requested range yet. Try another source.
+    #[error("requested range is unavailable")]
+    Unavailable,
     /// A BLAKE3 data leaf failed verification against its authenticated tree path.
     #[error("BLAKE3 chunk group integrity mismatch at group {chunk_group_index}")]
     IntegrityMismatch {
@@ -98,6 +101,7 @@ impl XferError {
             Self::ContentRevoked => Some(AppErrorCode::ContentRevoked),
             Self::MappingRevoked => Some(AppErrorCode::MappingRevoked),
             Self::PolicyDenied => Some(AppErrorCode::PolicyDenied),
+            Self::Unavailable => Some(AppErrorCode::Unavailable),
             _ => None,
         }
     }

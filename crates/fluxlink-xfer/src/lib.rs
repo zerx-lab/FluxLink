@@ -3,22 +3,26 @@
 //! Uses `bao-tree` 16 KiB BLAKE3 chunk groups. [`DownloadTask`] binds peer and
 //! origin bytes to an immutable snapshot and controls staged writes and publication.
 
+pub mod availability;
 pub mod error;
 pub mod guard;
 pub mod merkle;
 pub mod range;
 pub mod stream;
+pub mod swarm;
 mod task;
 
 pub use error::XferError;
 pub use guard::{DownloadPolicyGuard, enforce_content_policy};
 pub use merkle::{
     BAO_BLOCK_SIZE, FileSeed, compute_outboard, decode_and_verify_range, encode_validated_range,
+    import_outboard,
 };
 pub use range::{
     CHUNK_GROUP_SIZE_BYTES, MAX_CONTENT_BYTES, MAX_RANGE_GROUPS, RANGE_REQUEST_WIRE_LEN,
     RangeRequest,
 };
 pub use task::{
-    CommittedRange, DownloadSnapshot, DownloadTask, IndependentVerifier, RangeLease, RootTrust,
+    CommittedRange, DownloadSnapshot, DownloadTask, IndependentVerifier, PartialSeed, RangeLease,
+    RootTrust,
 };

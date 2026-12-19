@@ -11,6 +11,9 @@ use fluxlink_xfer::{
     RootTrust, XferError, compute_outboard, encode_validated_range,
 };
 
+#[path = "snapshot/partial_seed.rs"]
+mod partial_seed;
+
 const GROUP: usize = 16_384;
 
 struct MappingPolicy {

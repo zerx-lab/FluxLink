@@ -2,17 +2,21 @@
 //! one request and one Bao response, delimited by FIN in their respective directions.
 
 use std::fmt;
+use std::future::poll_fn;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use fluxlink_path::PathError;
 use fluxlink_path::native::{NativeError, NativeSession, NativeStream, SessionCheck};
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::ticket::ContentBinding;
-use tokio::sync::{Semaphore, SemaphorePermit};
+use fluxlink_proto::ticket::{ContentBinding, SignedTicket};
+use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
+use crate::task::PartialSeed;
 use crate::{
     CommittedRange, DownloadTask, FileSeed, RANGE_REQUEST_WIRE_LEN, RangeLease, RangeRequest,
     XferError,
@@ -61,21 +65,34 @@ impl StreamError {
     fn reset_code(&self) -> AppErrorCode {
         match self {
             Self::Native(NativeError::Path(PathError::AuthorizationDenied { code, .. })) => *code,
+            Self::Busy
+            | Self::Worker(_)
+            | Self::Timeout
+            | Self::Xfer(
+                XferError::StaleRange
+                | XferError::OriginChanged
+                | XferError::Published
+                | XferError::Io { .. },
+            ) => AppErrorCode::Unavailable,
             Self::Xfer(error) => error.app_error_code().unwrap_or(AppErrorCode::PolicyDenied),
             _ => AppErrorCode::PolicyDenied,
         }
     }
 }
 
-fn authorize(session: &NativeSession, binding: ContentBinding) -> Result<(), StreamError> {
-    let payload = &session.ticket()?.payload;
+fn authorize(
+    session: &NativeSession,
+    binding: ContentBinding,
+) -> Result<&SignedTicket, StreamError> {
+    let ticket = session.ticket()?;
+    let payload = &ticket.payload;
     if payload.app_scope != P2SP_SCOPE {
         return Err(XferError::PolicyDenied.into());
     }
     if payload.binding != Some(binding) {
         return Err(XferError::BindingMismatch.into());
     }
-    Ok(())
+    Ok(ticket)
 }
 
 /// Serve one P2SP (scope 1) request for the host-selected mapping. The 30-second
@@ -86,9 +103,106 @@ pub async fn serve_range(
     seed: Arc<FileSeed>,
     binding: ContentBinding,
 ) -> Result<RangeRequest, StreamError> {
+    serve(session, Upload::Complete(seed), binding).await
+}
+
+/// Serve one request from this exact live task. The same deadline, stream budget,
+/// session authorization and proof format apply as for [`serve_range`].
+pub async fn serve_partial_range(
+    session: &NativeSession,
+    seed: Arc<PartialSeed<'_>>,
+) -> Result<RangeRequest, StreamError> {
+    let binding = seed.binding();
+    serve(session, Upload::Partial(seed), binding).await
+}
+
+enum Upload<'a> {
+    Complete(Arc<FileSeed>),
+    Partial(Arc<PartialSeed<'a>>),
+}
+
+impl Upload<'_> {
+    // Stop even when blocked in accept, read, the blocking pool, or QUIC flow
+    // control. Check the borrowed guard again on wake before polling any I/O.
+    async fn guarded<T>(
+        &self,
+        ticket: Option<&SignedTicket>,
+        operation: impl Future<Output = Result<T, StreamError>>,
+    ) -> Result<T, StreamError> {
+        let Self::Partial(seed) = self else {
+            return operation.await;
+        };
+        let mut operation = pin!(operation);
+        tokio::select! {
+            biased;
+            error = seed.invalidated() => Err(error.into()),
+            result = poll_fn(|cx| {
+                seed.check_upload(ticket)?;
+                operation.as_mut().poll(cx)
+            }) => result,
+        }
+    }
+
+    async fn encode(
+        &self,
+        authorization: SessionCheck,
+        ticket: &SignedTicket,
+        request: RangeRequest,
+        slot: SemaphorePermit<'static>,
+    ) -> Result<(Bytes, SemaphorePermit<'static>), StreamError> {
+        match self {
+            Self::Complete(seed) => {
+                let seed = Arc::clone(seed);
+                let mut read = PendingRead(spawn_blocking(move || {
+                    authorization.check()?;
+                    Ok((seed.encode(&request)?, slot))
+                }));
+                (&mut read.0).await?
+            }
+            Self::Partial(seed) => {
+                let reader = seed.reader();
+                // The borrowed guard cannot move to a 'static blocking job. Once
+                // dequeued, ask the serving future for fresh permission. Dropping
+                // that future also cancels a job waiting at this barrier.
+                let (started, ready) = oneshot::channel();
+                let mut read = PendingRead(spawn_blocking(move || {
+                    let (grant, permission) = oneshot::channel();
+                    started.send(grant).map_err(|_| XferError::Unavailable)?;
+                    permission
+                        .blocking_recv()
+                        .map_err(|_| XferError::Unavailable)?;
+                    authorization.check()?;
+                    Ok((reader.encode(&request)?, slot))
+                }));
+                if let Ok(grant) = ready.await {
+                    seed.check_upload(Some(ticket))?;
+                    grant.send(()).map_err(|()| XferError::Unavailable)?;
+                }
+                (&mut read.0).await?
+            }
+        }
+    }
+}
+
+async fn serve(
+    session: &NativeSession,
+    seed: Upload<'_>,
+    binding: ContentBinding,
+) -> Result<RangeRequest, StreamError> {
     timeout(RANGE_TIMEOUT, async {
-        let mut stream = session.accept_bi().await?;
-        let result = respond(session, &mut stream, seed, binding).await;
+        let mut stream = seed
+            .guarded(None, async { Ok(session.accept_bi().await?) })
+            .await?;
+        let result = match authorize(session, binding) {
+            Ok(ticket) => {
+                seed.guarded(
+                    Some(ticket),
+                    respond(session, &mut stream, &seed, binding, ticket),
+                )
+                .await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = &result {
             // The session may already be closed. Preserve the original local diagnosis
             // (especially a changed seed) even when the reset cannot be delivered.
@@ -113,11 +227,13 @@ impl<T> Drop for PendingRead<T> {
 async fn respond(
     session: &NativeSession,
     stream: &mut NativeStream<'_>,
-    seed: Arc<FileSeed>,
+    seed: &Upload<'_>,
     binding: ContentBinding,
+    ticket: &SignedTicket,
 ) -> Result<RangeRequest, StreamError> {
-    authorize(session, binding)?;
-    if seed.content_id() != binding.content_id {
+    if let Upload::Complete(file) = seed
+        && file.content_id() != binding.content_id
+    {
         return Err(XferError::BindingMismatch.into());
     }
     // Count accepted streams even while a peer withholds the request's FIN.
@@ -127,15 +243,23 @@ async fn respond(
         return Err(XferError::BindingMismatch.into());
     }
 
-    let authorization = session.authorization_check();
-    let mut read = PendingRead(spawn_blocking(move || {
-        // The blocking pool may not have started this job immediately. Recheck the
-        // immutable session's live policy and expiry before touching the file.
-        authorization.check()?;
-        Ok::<_, StreamError>((seed.encode(&request)?, slot))
-    }));
-    let (encoded, _slot) = (&mut read.0).await??;
+    let (mut encoded, _slot) = seed
+        .encode(session.authorization_check(), ticket, request, slot)
+        .await?;
+    if let Upload::Partial(partial) = seed {
+        // A write can complete multiple batches without yielding. Check task policy
+        // between them as well as on every wake and before committing FIN.
+        const BATCH: usize = 64 * 1024;
+        while encoded.len() > BATCH {
+            partial.check_upload(Some(ticket))?;
+            stream.write_bytes(encoded.split_to(BATCH)).await?;
+        }
+        partial.check_upload(Some(ticket))?;
+    }
     stream.write_bytes(encoded).await?;
+    if let Upload::Partial(partial) = seed {
+        partial.check_upload(Some(ticket))?;
+    }
     stream.finish()?;
     Ok(request)
 }

@@ -9,18 +9,23 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use bao_tree::blake3::Hasher;
 use bao_tree::io::sync::Outboard;
+use bytes::Bytes;
 use fluxlink_path::native::SessionCheck;
 use fluxlink_proto::control::ContentId;
-use fluxlink_proto::ticket::ContentBinding;
+use fluxlink_proto::ticket::{ContentBinding, SignedTicket};
 use tokio::sync::watch;
 
-use crate::guard::enforce_download_policy;
-use crate::merkle::{RangeData, content_tree, verify_raw_range};
+use crate::guard::{enforce_decision, enforce_download_policy};
+use crate::merkle::{
+    RangeData, StagedError, content_tree, encode_staged, matches_outboard, verify_range_reader,
+    verify_raw_range,
+};
 use crate::stream::StreamError;
-use crate::{DownloadPolicyGuard, RangeRequest, XferError, merkle::verify_range_reader};
+use crate::{CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, RangeRequest, XferError};
 
 const MAX_ACTIVE_RANGES: usize = 256;
 const MAX_CONFIRMED_SPANS: usize = 4096;
+const SPAN_HEADROOM: usize = 64;
 
 /// An immutable task version selected by the host before any source is scheduled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,7 +71,7 @@ impl fmt::Debug for RootTrust<'_> {
 #[derive(Debug)]
 pub struct RangeLease {
     active: Arc<AtomicUsize>,
-    invalidation: watch::Receiver<()>,
+    invalidation: watch::Receiver<Status>,
     released: AtomicBool,
     mapping_id: [u8; 16],
     request: RangeRequest,
@@ -135,17 +140,82 @@ pub struct DownloadTask<'a> {
     trust: RootTrust<'a>,
     guard: &'a dyn DownloadPolicyGuard,
     staged: File,
-    staging_path: PathBuf,
+    staging_path: Arc<Path>,
     destination_path: PathBuf,
     // Each task instance has its own allocation, also used to reject foreign leases.
     active: Arc<AtomicUsize>,
-    invalidation: watch::Sender<()>,
-    confirmed: BTreeMap<u64, u64>,
+    lifetime: TaskLifetime,
+    // No file I/O or callback runs under the progress lock. Only the task mutates it.
+    confirmed: watch::Sender<BTreeMap<u64, u64>>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Status {
     stop: Option<Stop>,
+    finalizing: bool,
+}
+
+impl Status {
+    fn check(self) -> Result<(), XferError> {
+        self.stop.map_or(Ok(()), |reason| Err(reason.error()))
+    }
+
+    fn check_upload(self) -> Result<(), XferError> {
+        self.check()?;
+        if self.finalizing {
+            return Err(XferError::Unavailable);
+        }
+        Ok(())
+    }
+}
+
+// A seed can signal a revocation, but it must never extend the lifetime of its task.
+struct TaskLifetime(Arc<watch::Sender<Status>>);
+
+impl Drop for TaskLifetime {
+    fn drop(&mut self) {
+        stop_epoch(&self.0, Stop::Abandoned);
+    }
+}
+
+fn stop_epoch(status: &watch::Sender<Status>, reason: Stop) {
+    status.send_if_modified(|state| {
+        // Once final verification owns the stage, an old reader may observe
+        // the successful rename as a missing path. Only the publisher judges it.
+        if state.stop.is_some() || (state.finalizing && matches!(reason, Stop::LocalDataChanged)) {
+            return false;
+        }
+        state.stop = Some(reason);
+        true
+    });
+}
+
+fn check_epoch(
+    status: &watch::Sender<Status>,
+    guard: &dyn DownloadPolicyGuard,
+    binding: &ContentBinding,
+) -> Result<(), XferError> {
+    status.borrow().check()?;
+    finish_policy_check(status, enforce_download_policy(guard, binding))
+}
+
+fn finish_policy_check(
+    status: &watch::Sender<Status>,
+    result: Result<(), XferError>,
+) -> Result<(), XferError> {
+    match result {
+        Err(XferError::ContentRevoked) => stop_epoch(status, Stop::Revoked),
+        Err(XferError::MappingRevoked) => stop_epoch(status, Stop::MappingRevoked),
+        _ => {}
+    }
+    status.borrow().check()?;
+    result
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Stop {
+    Abandoned,
+    LocalDataChanged,
     OriginChanged,
     Revoked,
     MappingRevoked,
@@ -158,6 +228,8 @@ enum Stop {
 impl Stop {
     fn error(self) -> XferError {
         match self {
+            Self::Abandoned => XferError::StaleRange,
+            Self::LocalDataChanged => XferError::LocalDataChanged,
             Self::OriginChanged => XferError::OriginChanged,
             Self::Revoked => XferError::ContentRevoked,
             Self::MappingRevoked => XferError::MappingRevoked,
@@ -175,7 +247,7 @@ impl fmt::Debug for DownloadTask<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DownloadTask")
             .field("snapshot", &self.snapshot)
-            .field("stop", &self.stop)
+            .field("stop", &self.lifetime.0.borrow().stop)
             .finish_non_exhaustive()
     }
 }
@@ -264,8 +336,12 @@ impl<'a> DownloadTask<'a> {
             if stage_metadata(&staged, &staging_path)?.len() != len {
                 return Err(XferError::FinalRootMismatch);
             }
-        } else {
-            staged.set_len(len)?;
+        } else if let Err(error) = staged.set_len(len) {
+            // Only clean up the exclusive entry we created, never a replacement.
+            stage_metadata(&staged, &staging_path)?;
+            drop(staged);
+            fs::remove_file(&staging_path)?;
+            return Err(error.into());
         }
 
         Ok(Self {
@@ -273,13 +349,71 @@ impl<'a> DownloadTask<'a> {
             trust,
             guard,
             staged,
-            staging_path,
+            staging_path: staging_path.into(),
             destination_path,
             active: Arc::new(AtomicUsize::new(0)),
-            invalidation: watch::Sender::new(()),
-            confirmed: BTreeMap::new(),
-            stop: None,
+            lifetime: TaskLifetime(Arc::new(watch::Sender::new(Status::default()))),
+            confirmed: watch::Sender::new(BTreeMap::new()),
         })
+    }
+
+    /// Exact host-selected identity of this download generation.
+    pub const fn snapshot(&self) -> DownloadSnapshot {
+        self.snapshot
+    }
+
+    /// Ordered, coalesced half-open chunk-group spans, including a short final group.
+    /// This scheduling view does not grant permission to advertise or serve bytes.
+    pub fn confirmed_groups(&self) -> impl Iterator<Item = Range<u64>> + '_ {
+        let mut next = 0;
+        std::iter::from_fn(move || {
+            if self.lifetime.0.borrow().stop.is_some() {
+                return None;
+            }
+            // Never lend a lock to a caller that may hold the iterator across I/O.
+            let map = self.confirmed.borrow();
+            let (&start, &end) = map.range(next..).next()?;
+            next = end;
+            Some(groups(start, end))
+        })
+    }
+
+    /// Shares synced progress without borrowing the writer or rebuilding its index.
+    /// The guard must outlive the seed. The host supplies a memory or disk Bao index
+    /// for this authenticated representation. Opening the read handle is blocking.
+    pub fn partial_seed<O>(&self, outboard: Arc<O>) -> Result<PartialSeed<'a>, XferError>
+    where
+        O: Outboard + Send + Sync + 'static,
+    {
+        let status = &self.lifetime.0;
+        check_epoch(status, self.guard, &self.snapshot.binding)?;
+        status.borrow().check_upload()?;
+        if !matches!(self.trust, RootTrust::AuthenticatedRoot) {
+            return Err(XferError::PolicyDenied);
+        }
+        let id = &self.snapshot.binding.content_id;
+        if !matches_outboard(outboard.as_ref(), id) {
+            return Err(XferError::UnverifiedRange);
+        }
+        check_stage(&self.staged, &self.staging_path, id, status)?;
+        // A separate open avoids sharing a seek position with the writer on Windows.
+        let file = File::open(&self.staging_path)?;
+        check_stage(&file, &self.staging_path, id, status)?;
+        check_stage(&self.staged, &self.staging_path, id, status)?;
+        let seed = PartialSeed {
+            guard: self.guard,
+            reader: Arc::new(PartialReader {
+                snapshot: self.snapshot,
+                status: Arc::clone(status),
+                confirmed: self.confirmed.subscribe(),
+                file,
+                path: Arc::clone(&self.staging_path),
+                outboard,
+                retired: AtomicBool::new(false),
+            }),
+        };
+        seed.check_policy()?;
+        Ok(seed)
     }
 
     /// Claims an uncommitted range. Hedged requests may overlap. The first successful commit
@@ -295,10 +429,12 @@ impl<'a> DownloadTask<'a> {
         if self.active.load(Ordering::Relaxed) >= MAX_ACTIVE_RANGES {
             return Err(XferError::RangeLimit);
         }
+        let invalidation = self.lifetime.0.subscribe();
+        invalidation.borrow().check()?;
         self.active.fetch_add(1, Ordering::Relaxed);
         Ok(RangeLease {
             active: Arc::clone(&self.active),
-            invalidation: self.invalidation.subscribe(),
+            invalidation,
             released: AtomicBool::new(false),
             mapping_id: self.snapshot.binding.mapping_id,
             request,
@@ -307,7 +443,10 @@ impl<'a> DownloadTask<'a> {
 
     /// Cancels a claim. A late completion for the cancelled claim cannot commit.
     pub fn cancel(&mut self, lease: &RangeLease) -> Result<(), XferError> {
-        if self.stop.is_some() || !Arc::ptr_eq(&self.active, &lease.active) || !lease.release() {
+        if self.lifetime.0.borrow().stop.is_some()
+            || !Arc::ptr_eq(&self.active, &lease.active)
+            || !lease.release()
+        {
             return Err(XferError::StaleRange);
         }
         Ok(())
@@ -351,7 +490,7 @@ impl<'a> DownloadTask<'a> {
         encoded: impl Read,
     ) -> Result<CommittedRange, XferError> {
         let range = self.stage_peer(lease, binding, encoded)?;
-        Ok(self.checkpoint(&lease.request, range))
+        self.checkpoint(&lease.request, range)
     }
 
     pub(crate) fn commit_session_peer(
@@ -374,7 +513,7 @@ impl<'a> DownloadTask<'a> {
         let range = self.stage_peer(lease, &lease.binding(), encoded)?;
         // Disk writes and sync can block past the connection's lifetime.
         check(self)?;
-        Ok(self.checkpoint(&lease.request, range))
+        Ok(self.checkpoint(&lease.request, range)?)
     }
 
     fn stage_peer(
@@ -446,8 +585,7 @@ impl<'a> DownloadTask<'a> {
         self.check_space(&range)?;
         verify_raw_range(&self.staged, outboard, &request)?;
         self.check_policy()?;
-        self.confirm(range);
-        Ok(())
+        self.confirm(range)
     }
 
     /// Revalidates the entire staged file and publishes it with an atomic same-directory rename.
@@ -455,9 +593,11 @@ impl<'a> DownloadTask<'a> {
     pub fn publish(&mut self) -> Result<(), XferError> {
         self.check_policy()?;
         let id = self.snapshot.binding.content_id;
-        if id.total_bytes != 0 && self.confirmed.get(&0) != Some(&id.total_bytes) {
+        if id.total_bytes != 0 && self.confirmed.borrow().get(&0) != Some(&id.total_bytes) {
             return Err(XferError::IncompleteDownload);
         }
+        // Retire partial uploads before the blocking final pass, including on rename failure.
+        self.lifetime.0.send_modify(|state| state.finalizing = true);
         if let Err(error) = self.verify_for_publish(&id) {
             match error {
                 XferError::FinalRootMismatch => self.stop(Stop::RootMismatch),
@@ -489,10 +629,10 @@ impl<'a> DownloadTask<'a> {
 
     /// Discards the private staged bytes for an abandoned, invalidated or revoked task.
     pub fn discard(self) -> Result<(), XferError> {
-        if matches!(self.stop, Some(Stop::Published)) {
+        if matches!(self.lifetime.0.borrow().stop, Some(Stop::Published)) {
             return Err(XferError::Published);
         }
-        drop(self.invalidation);
+        drop(self.lifetime);
         stage_metadata(&self.staged, &self.staging_path)?;
         drop(self.staged);
         fs::remove_file(self.staging_path)?;
@@ -500,24 +640,18 @@ impl<'a> DownloadTask<'a> {
     }
 
     fn stop(&mut self, reason: Stop) {
-        if self.stop.is_none() {
-            self.stop = Some(reason);
-            self.invalidation.send_replace(());
-            self.confirmed.clear();
-        }
+        stop_epoch(&self.lifetime.0, reason);
+        self.confirmed.send_modify(BTreeMap::clear);
     }
 
-    fn check_policy(&mut self) -> Result<(), XferError> {
-        if let Some(reason) = self.stop {
-            return Err(reason.error());
-        }
-        let result = enforce_download_policy(self.guard, &self.snapshot.binding);
-        match result {
-            Err(XferError::ContentRevoked) => self.revoke(),
-            Err(XferError::MappingRevoked) => self.stop(Stop::MappingRevoked),
-            _ => {}
-        }
-        result
+    /// Recheck this task's own content and mapping policy, not a remote reset or a
+    /// different session's denial. A confirmed revocation permanently ends this epoch.
+    pub fn check_policy(&mut self) -> Result<(), XferError> {
+        check_epoch(&self.lifetime.0, self.guard, &self.snapshot.binding)
+    }
+
+    pub(crate) fn near_confirmed_limit(&self) -> bool {
+        self.confirmed.borrow().len() >= MAX_CONFIRMED_SPANS.saturating_sub(SPAN_HEADROOM)
     }
 
     fn request(&self, start_group: u64, group_count: u32) -> RangeRequest {
@@ -536,13 +670,12 @@ impl<'a> DownloadTask<'a> {
     }
 
     fn check_space(&self, range: &Range<u64>) -> Result<(), XferError> {
-        let left = self
-            .confirmed
+        let confirmed = self.confirmed.borrow();
+        let left = confirmed
             .range(..=range.start)
             .next_back()
             .map(|(_, end)| *end);
-        let right = self
-            .confirmed
+        let right = confirmed
             .range(range.start..)
             .next()
             .map(|(start, _)| *start);
@@ -550,7 +683,7 @@ impl<'a> DownloadTask<'a> {
         {
             return Err(XferError::RangeOverlap);
         }
-        if self.confirmed.len() >= MAX_CONFIRMED_SPANS
+        if confirmed.len() >= MAX_CONFIRMED_SPANS
             && left != Some(range.start)
             && right != Some(range.end)
         {
@@ -559,17 +692,24 @@ impl<'a> DownloadTask<'a> {
         Ok(())
     }
 
-    fn confirm(&mut self, mut range: Range<u64>) {
-        if let Some((&left_start, &left_end)) = self.confirmed.range(..range.start).next_back()
-            && left_end == range.start
-        {
-            self.confirmed.remove(&left_start);
-            range.start = left_start;
-        }
-        if let Some(right_end) = self.confirmed.remove(&range.end) {
-            range.end = right_end;
-        }
-        self.confirmed.insert(range.start, range.end);
+    fn confirm(&mut self, mut range: Range<u64>) -> Result<(), XferError> {
+        // A concurrent guard check by a seed can stop the epoch. Serialize just the
+        // checkpoint, never the preceding disk sync, with that transition.
+        let status = self.lifetime.0.borrow();
+        status.check()?;
+        self.confirmed.send_modify(|confirmed| {
+            if let Some((&left_start, &left_end)) = confirmed.range(..range.start).next_back()
+                && left_end == range.start
+            {
+                confirmed.remove(&left_start);
+                range.start = left_start;
+            }
+            if let Some(right_end) = confirmed.remove(&range.end) {
+                range.end = right_end;
+            }
+            confirmed.insert(range.start, range.end);
+        });
+        Ok(())
     }
 
     fn write_confirmed(
@@ -583,17 +723,178 @@ impl<'a> DownloadTask<'a> {
         self.staged.write_all(data)?;
         self.staged.sync_data()?;
         self.check_policy()?;
-        Ok(self.checkpoint(request, range))
+        self.checkpoint(request, range)
     }
 
-    fn checkpoint(&mut self, request: &RangeRequest, range: Range<u64>) -> CommittedRange {
-        self.confirm(range);
-        CommittedRange {
+    fn checkpoint(
+        &mut self,
+        request: &RangeRequest,
+        range: Range<u64>,
+    ) -> Result<CommittedRange, XferError> {
+        self.confirm(range)?;
+        Ok(CommittedRange {
             snapshot: self.snapshot,
             start_group: request.start_group,
             group_count: request.group_count,
-        }
+        })
     }
+}
+
+fn groups(start: u64, end: u64) -> Range<u64> {
+    start / CHUNK_GROUP_SIZE_BYTES..end.div_ceil(CHUNK_GROUP_SIZE_BYTES)
+}
+
+/// Read-only view of a live authenticated download. Commits made after creation
+/// become visible on the same handle. Dropping or replacing the task retires it.
+pub struct PartialSeed<'a> {
+    guard: &'a dyn DownloadPolicyGuard,
+    reader: Arc<PartialReader>,
+}
+
+impl fmt::Debug for PartialSeed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PartialSeed")
+            .field("snapshot", &self.reader.snapshot)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialSeed<'_> {
+    /// Exact mapping to require on the authenticated upload session.
+    pub fn binding(&self) -> ContentBinding {
+        self.reader.snapshot.binding
+    }
+
+    /// Snapshot of confirmed half-open chunk-group spans, not byte offsets.
+    /// This blocking check does not replace revalidation at the time of upload.
+    pub fn available(&self) -> Result<Vec<Range<u64>>, XferError> {
+        self.check_policy()?;
+        self.reader.check_source()?;
+        let spans = self
+            .reader
+            .confirmed
+            .borrow()
+            .iter()
+            .map(|(&start, &end)| groups(start, end))
+            .collect();
+        self.check_policy()?;
+        Ok(spans)
+    }
+
+    /// Blocking read for a host-authorized request. Only a fully confirmed,
+    /// freshly verified response can escape the staging area.
+    pub fn encode(&self, request: &RangeRequest) -> Result<Bytes, XferError> {
+        self.check_policy()?;
+        let response = self.reader.encode(request)?;
+        self.check_policy()?;
+        Ok(response)
+    }
+
+    fn check_policy(&self) -> Result<(), XferError> {
+        self.check_upload(None)
+    }
+
+    // The session's guard and the task's original guard need not be the same.
+    // Only a ticket already checked against this exact scope and mapping is passed here.
+    pub(crate) fn check_upload(&self, ticket: Option<&SignedTicket>) -> Result<(), XferError> {
+        let status = &self.reader.status;
+        status.borrow().check_upload()?;
+        if let Some(ticket) = ticket {
+            finish_policy_check(status, enforce_decision(&self.guard.check_ticket(ticket)))?;
+        }
+        check_epoch(status, self.guard, &self.binding())?;
+        status.borrow().check_upload()
+    }
+
+    pub(crate) async fn invalidated(&self) -> XferError {
+        let mut status = self.reader.status.subscribe();
+        if let Err(error) = status.borrow().check_upload() {
+            return error;
+        }
+        let _closed = status.changed().await;
+        status
+            .borrow()
+            .stop
+            .map_or(XferError::Unavailable, Stop::error)
+    }
+
+    pub(crate) fn reader(&self) -> Arc<PartialReader> {
+        Arc::clone(&self.reader)
+    }
+}
+
+// Only this owned part crosses the blocking pool boundary. The serving future
+// retains the task's original borrowed policy for the lifetime of the exchange.
+pub(crate) struct PartialReader {
+    snapshot: DownloadSnapshot,
+    status: Arc<watch::Sender<Status>>,
+    confirmed: watch::Receiver<BTreeMap<u64, u64>>,
+    file: File,
+    path: Arc<Path>,
+    outboard: Arc<dyn Outboard + Send + Sync>,
+    retired: AtomicBool,
+}
+
+impl PartialReader {
+    fn check_source(&self) -> Result<(), XferError> {
+        self.status.borrow().check_upload()?;
+        if self.retired.load(Ordering::Acquire) {
+            return Err(XferError::UnverifiedRange);
+        }
+        let id = &self.snapshot.binding.content_id;
+        check_stage(&self.file, &self.path, id, &self.status)?;
+        if !matches_outboard(self.outboard.as_ref(), id) {
+            stop_epoch(&self.status, Stop::LocalDataChanged);
+            return Err(XferError::LocalDataChanged);
+        }
+        self.status.borrow().check_upload()
+    }
+
+    pub(crate) fn encode(&self, request: &RangeRequest) -> Result<Bytes, XferError> {
+        if request.content_id != self.snapshot.binding.content_id {
+            return Err(XferError::BindingMismatch);
+        }
+        let range = request.byte_range()?;
+        self.status.borrow().check_upload()?;
+        // A single coalesced span must cover the entire request. Never read a
+        // sparse hole or a prefix written by a failed or in-flight commit.
+        if self
+            .confirmed
+            .borrow()
+            .range(..=range.start)
+            .next_back()
+            .is_none_or(|(_, &end)| end < range.end)
+        {
+            return Err(XferError::Unavailable);
+        }
+        self.check_source()?;
+        let response = match encode_staged(&self.file, self.outboard.as_ref(), request, range) {
+            Ok(response) => response,
+            Err(StagedError::LocalDataChanged) => {
+                stop_epoch(&self.status, Stop::LocalDataChanged);
+                return Err(XferError::LocalDataChanged);
+            }
+            Err(StagedError::Retired(error)) => {
+                self.retired.store(true, Ordering::Release);
+                return Err(error);
+            }
+        };
+        self.check_source()?;
+        Ok(response)
+    }
+}
+
+fn check_stage(
+    staged: &File,
+    path: &Path,
+    id: &ContentId,
+    status: &watch::Sender<Status>,
+) -> Result<(), XferError> {
+    if !stage_metadata(staged, path).is_ok_and(|meta| meta.len() == id.total_bytes) {
+        stop_epoch(status, Stop::LocalDataChanged);
+        return Err(XferError::LocalDataChanged);
+    }
+    Ok(())
 }
 
 // The host owns the private directory. Reject observable changes of the staging

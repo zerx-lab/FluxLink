@@ -7,7 +7,7 @@ use bao_tree::io::sync::{
     CreateOutboard, DecodeResponseIter, Outboard, ReadAt, encode_ranges_validated,
 };
 use bao_tree::io::{BaoContentItem, DecodeError, EncodeError, round_up_to_chunks};
-use bao_tree::{BaoTree, BlockSize, ByteRanges};
+use bao_tree::{BaoTree, BlockSize, ByteRanges, TreeNode};
 use bytes::Bytes;
 use fluxlink_proto::control::ContentId;
 
@@ -28,6 +28,26 @@ pub fn compute_outboard(data: &[u8]) -> Result<(ContentId, PreOrderOutboard<Vec<
         total_bytes: len,
     };
     Ok((content_id, outboard))
+}
+
+/// Bind a host-delivered, pre-order Bao proof index (without a size prefix) to
+/// an independently authenticated root. Loading checks the exact layout length,
+/// not the truth of the supplied nodes. Every used proof is verified against
+/// `expected` during origin commit, recovery and partial upload. No file payload
+/// or second copy of the index is required on a downloader.
+pub fn import_outboard(
+    expected: ContentId,
+    data: Vec<u8>,
+) -> Result<PreOrderOutboard<Vec<u8>>, XferError> {
+    let tree = content_tree(expected.total_bytes)?;
+    if u64::try_from(data.len()).ok() != Some(tree.outboard_size()) {
+        return Err(XferError::UnverifiedRange);
+    }
+    Ok(PreOrderOutboard {
+        root: Hash::from(expected.blake3_root_hash),
+        tree,
+        data,
+    })
 }
 
 // The caller either owns the bytes or has checked the file's in-memory index budget.
@@ -53,9 +73,49 @@ pub(crate) fn content_tree(len: u64) -> Result<BaoTree, XferError> {
     Ok(BaoTree::new(len, BAO_BLOCK_SIZE))
 }
 
-fn matches_outboard(outboard: &impl Outboard, id: &ContentId) -> bool {
+pub(crate) fn matches_outboard(outboard: &dyn Outboard, id: &ContentId) -> bool {
     outboard.root().as_bytes() == &id.blake3_root_hash
         && outboard.tree() == BaoTree::new(id.total_bytes, BAO_BLOCK_SIZE)
+}
+
+// The host supplies the proof nodes, not the trust anchor. Even an index whose
+// backing store changes during a read cannot redirect verification to a new root.
+struct BoundIndex<'a> {
+    id: &'a ContentId,
+    source: &'a dyn Outboard,
+}
+
+impl Outboard for BoundIndex<'_> {
+    fn root(&self) -> Hash {
+        Hash::from(self.id.blake3_root_hash)
+    }
+
+    fn tree(&self) -> BaoTree {
+        BaoTree::new(self.id.total_bytes, BAO_BLOCK_SIZE)
+    }
+
+    fn load(&self, node: TreeNode) -> io::Result<Option<(Hash, Hash)>> {
+        self.source.load(node)
+    }
+}
+
+pub(crate) enum StagedError {
+    LocalDataChanged,
+    Retired(XferError),
+}
+
+pub(crate) fn encode_staged(
+    file: &std::fs::File,
+    source: &dyn Outboard,
+    request: &RangeRequest,
+    range: Range<u64>,
+) -> Result<Bytes, StagedError> {
+    let capacity = request.max_response_bytes().map_err(StagedError::Retired)?;
+    let index = BoundIndex {
+        id: &request.content_id,
+        source,
+    };
+    encode_response_staged(file, &index, range, capacity)
 }
 
 /// Encodes a bounded range after verifying local bytes against the requested root and outboard.
@@ -83,17 +143,39 @@ fn encode_response(
     byte_range: Range<u64>,
     capacity: usize,
 ) -> Result<Bytes, XferError> {
+    encode_response_staged(data, outboard, byte_range, capacity).map_err(|error| match error {
+        StagedError::LocalDataChanged | StagedError::Retired(XferError::UnverifiedRange) => {
+            XferError::LocalDataChanged
+        }
+        StagedError::Retired(error) => error,
+    })
+}
+
+fn encode_response_staged(
+    data: impl ReadAt,
+    outboard: &impl Outboard,
+    byte_range: Range<u64>,
+    capacity: usize,
+) -> Result<Bytes, StagedError> {
     let chunk_ranges = round_up_to_chunks(&ByteRanges::from(byte_range));
     let mut encoded = Vec::with_capacity(capacity);
     match encode_ranges_validated(data, outboard, &chunk_ranges, &mut encoded) {
         Ok(()) => Ok(Bytes::from(encoded)),
-        Err(
-            EncodeError::LeafHashMismatch(_)
-            | EncodeError::ParentHashMismatch(_)
-            | EncodeError::SizeMismatch,
-        ) => Err(XferError::LocalDataChanged),
-        Err(EncodeError::Io(error)) => Err(source_error(error)),
-        Err(err) => Err(io::Error::from(err).into()),
+        Err(error) => Err(staged_error(error)),
+    }
+}
+
+fn staged_error(error: EncodeError) -> StagedError {
+    match error {
+        EncodeError::LeafHashMismatch(_) | EncodeError::SizeMismatch => {
+            StagedError::LocalDataChanged
+        }
+        EncodeError::Io(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+            StagedError::LocalDataChanged
+        }
+        EncodeError::ParentHashMismatch(_) => StagedError::Retired(XferError::UnverifiedRange),
+        EncodeError::Io(error) => StagedError::Retired(error.into()),
+        other => StagedError::Retired(io::Error::from(other).into()),
     }
 }
 
@@ -197,7 +279,11 @@ pub(crate) fn verify_raw_range(
         return Err(XferError::UnverifiedRange);
     }
     let chunk_ranges = round_up_to_chunks(&ByteRanges::from(range));
-    match encode_ranges_validated(data, outboard, &chunk_ranges, io::sink()) {
+    let index = BoundIndex {
+        id: &req.content_id,
+        source: outboard,
+    };
+    match encode_ranges_validated(data, index, &chunk_ranges, io::sink()) {
         Ok(()) => Ok(()),
         Err(EncodeError::Io(error)) if error.kind() != io::ErrorKind::UnexpectedEof => {
             Err(error.into())
