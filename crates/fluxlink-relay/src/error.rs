@@ -1,3 +1,4 @@
+use fluxlink_proto::revocation::PolicyError;
 use fluxlink_proto::{AppErrorCode, ProtoError};
 
 /// Errors returned by `fluxlink-relay` state machines.
@@ -81,4 +82,34 @@ pub enum RelayError {
         /// Lookup session ID.
         session_id: u32,
     },
+}
+
+impl From<PolicyError> for RelayError {
+    fn from(error: PolicyError) -> Self {
+        match error {
+            PolicyError::Proto(error) => Self::Proto(error),
+            PolicyError::PolicyUnavailable => Self::PolicyUnavailable,
+            PolicyError::PolicyGap => Self::PolicyGap,
+            PolicyError::StalePolicyEnvelope {
+                current_sequence,
+                incoming_sequence,
+            } => Self::StalePolicyEnvelope {
+                current_sequence,
+                incoming_sequence,
+            },
+            PolicyError::Unauthorized => Self::Unauthorized,
+            PolicyError::TicketExpired { expires_at, now } => {
+                Self::TicketExpired { expires_at, now }
+            }
+            // Keep relay audit messages stable; signed control-plane details stay local.
+            PolicyError::Revoked { code, .. } => Self::Revoked {
+                code,
+                reason: String::from(match code {
+                    AppErrorCode::ContentRevoked => "content unavailable",
+                    AppErrorCode::MappingRevoked => "mapping revoked",
+                    _ => "authorization revoked",
+                }),
+            },
+        }
+    }
 }

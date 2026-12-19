@@ -7,9 +7,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ed25519_dalek::VerifyingKey;
+use fluxlink_path::native::SessionGuards;
 use fluxlink_path::relay_control::HopKeys;
-use fluxlink_proto::ticket::{PeerId, SignedTicket, TicketId};
+use fluxlink_path::rendezvous::RendezvousTable;
+use fluxlink_path::{AuthDecision, PolicyDecision, PolicyGuard, SessionAuthorizer};
+use fluxlink_proto::AppErrorCode;
+use fluxlink_proto::control::ContentId;
+use fluxlink_proto::ticket::{PeerId, RelayTarget, SignedTicket, TicketId};
 use fluxlink_relay::{AuditSink, RelaySessionId, RelaySessionTable, SessionAttachRequest};
+use fluxlink_sock::DefaultNetworkPolicy;
 use tokio::sync::{oneshot, watch};
 
 use crate::control::Command;
@@ -18,6 +24,7 @@ use crate::{Activation, KeyRegistration, RelayStatus, RvConfig, ServiceError};
 const MAX_TICKET_KEYS: usize = 32;
 pub(crate) const MAX_PENDING: usize = 512;
 const MAX_PENDING_PER_PEER: usize = 8;
+const MAX_PENDING_PER_IP: usize = 64;
 
 pub(crate) type Shared = Arc<Mutex<Registry>>;
 
@@ -26,6 +33,8 @@ struct Active {
     table: RelaySessionTable,
     policy_key: KeyRegistration,
     ticket_keys: HashMap<String, VerifyingKey>,
+    direct: Arc<RendezvousTable>,
+    direct_time: i64,
     waiting: HashMap<TicketId, Waiting>,
     // A sender is removed together with the corresponding session, waking both peers.
     controls: HashMap<RelaySessionId, watch::Sender<()>>,
@@ -35,6 +44,68 @@ pub(crate) struct Registry {
     config: RvConfig,
     active: Option<Active>,
     audit: Option<Box<dyn AuditSink>>,
+}
+
+// A private adapter, not a second issuer or policy store. The controller's
+// activation installs public verification keys; registrations cannot supply one.
+struct DirectTrust(Shared);
+
+impl DirectTrust {
+    fn check(&self, permitted: impl FnOnce(&Active, i64) -> bool) -> PolicyDecision {
+        let allowed = self.0.lock().is_ok_and(|mut state| {
+            let (Some(active), Ok(now)) = (state.active.as_mut(), crate::server::now()) else {
+                return false;
+            };
+            // Follow the shared clock floor without touching the relay ledger.
+            active.direct_time = active
+                .direct_time
+                .max(now)
+                .max(active.table.last_observed_time());
+            permitted(active, active.direct_time)
+        });
+        if allowed {
+            PolicyDecision::Allow
+        } else {
+            PolicyDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                reason: "direct rendezvous unavailable".into(),
+            }
+        }
+    }
+}
+
+impl SessionAuthorizer for DirectTrust {
+    fn authorize(&self, ticket: &SignedTicket, peer: PeerId) -> AuthDecision {
+        let p = &ticket.payload;
+        let key = self.0.lock().ok().and_then(|state| {
+            state
+                .active
+                .as_ref()?
+                .ticket_keys
+                .get(&ticket.key_id)
+                .copied()
+        });
+        if p.relay_target == RelayTarget::Direct
+            && (peer == p.initiator_pk || peer == p.responder_pk)
+            && key.is_some_and(|key| ticket.verify(&key).is_ok())
+        {
+            AuthDecision::Allow
+        } else {
+            AuthDecision::Deny {
+                reason: "untrusted rendezvous ticket".into(),
+            }
+        }
+    }
+}
+
+impl PolicyGuard for DirectTrust {
+    fn check_ticket(&self, ticket: &SignedTicket) -> PolicyDecision {
+        self.check(|active, now| active.permits_direct(ticket, now))
+    }
+
+    fn check_content(&self, id: &ContentId) -> PolicyDecision {
+        self.check(|active, now| active.table.policy().check_content(*id, now).is_ok())
+    }
 }
 
 struct Participant {
@@ -130,6 +201,23 @@ impl Registry {
         }
     }
 
+    pub(crate) fn direct_guards(registry: &Shared) -> SessionGuards {
+        let trust = Arc::new(DirectTrust(Arc::clone(registry)));
+        let authorizer = Arc::clone(&trust);
+        SessionGuards {
+            network: Arc::new(DefaultNetworkPolicy),
+            authorizer,
+            policy: trust,
+            // The active signed policy supplies the moving epoch floor.
+            min_policy_epoch: 0,
+        }
+    }
+
+    pub(crate) fn rendezvous(&self) -> Result<Arc<RendezvousTable>, ServiceError> {
+        let active = self.active.as_ref().ok_or(ServiceError::Unavailable)?;
+        Ok(Arc::clone(&active.direct))
+    }
+
     pub(crate) fn command(
         &mut self,
         command: Command,
@@ -138,7 +226,7 @@ impl Registry {
     ) -> Result<RelayStatus, ServiceError> {
         // Retire old leases before replacing an expired snapshot, even between timer ticks.
         // Every successful command returns status at the same observed time as admission.
-        self.prune(now)?;
+        let mut direct = self.prune(now)?;
         match command {
             Command::Activate(activation) => {
                 self.activate(
@@ -150,9 +238,13 @@ impl Registry {
             Command::Register { instance, key } => self.active_for(instance)?.register(key)?,
             Command::Apply { instance, envelope } => {
                 let active = self.active_for(instance)?;
-                if envelope.key_id != active.policy_key.id {
+                if envelope.key_id != active.policy_key.id
+                    || envelope.revision.min_policy_epoch > envelope.revision.sequence
+                {
                     return Err(ServiceError::Rejected);
                 }
+                let skipped = active.table.policy().last_sequence().checked_add(1)
+                    != Some(envelope.revision.sequence);
                 let result =
                     active
                         .table
@@ -167,6 +259,14 @@ impl Registry {
                         .check_ticket(&w.ticket, observed)
                         .is_ok()
                 });
+                // A jumping snapshot restores new admissions but cannot attest to
+                // uninterrupted authorization for registrations already in flight.
+                direct = active
+                    .direct
+                    .retain_pending(|ticket| {
+                        (result.is_err() || !skipped) && active.permits_direct(ticket, observed)
+                    })
+                    .map_err(|_| ServiceError::Unavailable)?;
                 result?;
             }
             Command::Status => {}
@@ -179,7 +279,7 @@ impl Registry {
             instance: active.instance,
             sequence: active.table.policy().last_sequence(),
             active_sessions: active.table.len() as u64,
-            pending_peers: active.waiting.len() as u64,
+            pending_peers: active.waiting.len().saturating_add(direct) as u64,
             policy_current: active.table.policy().ensure_current(observed).is_ok(),
         })
     }
@@ -202,6 +302,10 @@ impl Registry {
             || policy_key.key.is_weak()
             || snapshot.key_id != policy_key.id
             || snapshot.revision.base_sequence.is_some()
+            // The direct and relay paths compare ticket epochs to the applied
+            // sequence. A floor above that sequence can never admit a ticket.
+            || min_epoch > snapshot.revision.sequence
+            || snapshot.revision.min_policy_epoch > snapshot.revision.sequence
         {
             return Err(ServiceError::Rejected);
         }
@@ -214,6 +318,11 @@ impl Registry {
             table,
             policy_key,
             ticket_keys: HashMap::new(),
+            direct: Arc::new(
+                RendezvousTable::managed(MAX_PENDING, MAX_PENDING_PER_PEER, MAX_PENDING_PER_IP)
+                    .map_err(|_| ServiceError::Unavailable)?,
+            ),
+            direct_time: now,
             waiting: HashMap::new(),
             controls: HashMap::new(),
         };
@@ -247,13 +356,20 @@ impl Registry {
         Ok(result?)
     }
 
-    pub(crate) fn prune(&mut self, now: i64) -> Result<(), ServiceError> {
-        if let Some(active) = self.active.as_mut() {
-            active.table.prune(now)?;
-            active.reconcile_controls();
-            active.expire_waiting();
-        }
-        Ok(())
+    /// Return the number of direct waiters still eligible at this clock tick.
+    pub(crate) fn prune(&mut self, now: i64) -> Result<usize, ServiceError> {
+        let Some(active) = self.active.as_mut() else {
+            return Ok(0);
+        };
+        active.table.prune(now.max(active.direct_time))?;
+        active.reconcile_controls();
+        active.expire_waiting();
+        let observed = active.table.last_observed_time();
+        let current = active.table.policy().ensure_current(observed).is_ok();
+        active
+            .direct
+            .retain_pending(|ticket| current && ticket.payload.is_active_at(observed))
+            .map_err(|_| ServiceError::Unavailable)
     }
 
     pub(crate) fn shutdown(&mut self) {
@@ -265,6 +381,16 @@ impl Registry {
 }
 
 impl Active {
+    fn permits_direct(&self, ticket: &SignedTicket, now: i64) -> bool {
+        let policy = self.table.policy();
+        ticket.payload.policy_epoch <= policy.last_sequence()
+            && policy.check_ticket(ticket, now).is_ok()
+    }
+
+    fn epoch_current(&self, ticket: &SignedTicket) -> bool {
+        ticket.payload.policy_epoch <= self.table.policy().last_sequence()
+    }
+
     fn register(&mut self, key: KeyRegistration) -> Result<(), ServiceError> {
         // Never rebind an identifier or admit an alias for a revoked public key.
         if self.ticket_keys.len() >= MAX_TICKET_KEYS
@@ -317,7 +443,19 @@ impl Active {
             .ticket_keys
             .get(&ticket.key_id)
             .ok_or(ServiceError::Rejected)?;
-        let result = self.table.validate_candidate(ticket, key, now);
+        let result = self
+            .table
+            .validate_candidate(ticket, key, now)
+            .map_err(ServiceError::from)
+            .and_then(|()| {
+                // Relay and direct rendezvous on this RV share one rule: a ticket
+                // epoch may not run ahead of the applied policy sequence.
+                if self.epoch_current(ticket) {
+                    Ok(())
+                } else {
+                    Err(ServiceError::Rejected)
+                }
+            });
         // Validation may evict expired sessions even on rejection. Wake those peers
         // before another allocation can replace the retired session in the table.
         self.reconcile_controls();
@@ -332,7 +470,7 @@ impl Active {
             {
                 self.waiting.remove(&p.ticket_id);
             }
-            return Err(error.into());
+            return Err(error);
         }
         Ok(())
     }

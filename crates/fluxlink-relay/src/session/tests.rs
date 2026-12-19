@@ -37,32 +37,31 @@ fn request() -> SessionAttachRequest {
     }
 }
 fn ticket(signer: &SigningKey, mapping: u8) -> SignedTicket {
-    SignedTicket::sign(
-        "issuer".into(),
-        TicketPayload {
-            version: PROTOCOL_VERSION,
-            ticket_id: TicketId([mapping; 16]),
-            audit_trace_id: AuditTraceId([8; 16]),
-            app_id: 1,
-            policy_epoch: 5,
-            flags: TicketFlags::ALLOW_PEER_RELAY.union(TicketFlags::ALLOW_RELAY_DATA),
-            initiator_pk: A,
-            responder_pk: B,
-            relay_target: target(),
-            relay_instance: [1; 16],
-            binding: Some(ContentBinding {
-                content_id: CONTENT,
-                mapping_id: [mapping; 16],
-            }),
-            relay_quota_bytes: 2400,
-            punch_budget: 0,
-            issued_at: 1500,
-            expires_at: 1540,
-            app_scope: 1,
-            app_claims: Vec::new(),
-        },
-        signer,
-    )
+    SignedTicket::sign("issuer".into(), ticket_payload(mapping), signer)
+}
+fn ticket_payload(mapping: u8) -> TicketPayload {
+    TicketPayload {
+        version: PROTOCOL_VERSION,
+        ticket_id: TicketId([mapping; 16]),
+        audit_trace_id: AuditTraceId([8; 16]),
+        app_id: 1,
+        policy_epoch: 5,
+        flags: TicketFlags::ALLOW_PEER_RELAY.union(TicketFlags::ALLOW_RELAY_DATA),
+        initiator_pk: A,
+        responder_pk: B,
+        relay_target: target(),
+        relay_instance: [1; 16],
+        binding: Some(ContentBinding {
+            content_id: CONTENT,
+            mapping_id: [mapping; 16],
+        }),
+        relay_quota_bytes: 2400,
+        punch_budget: 0,
+        issued_at: 1500,
+        expires_at: 1540,
+        app_scope: 1,
+        app_claims: Vec::new(),
+    }
 }
 fn policy(
     signer: &SigningKey,
@@ -94,6 +93,37 @@ fn table(signer: &SigningKey, instance: u8) -> Result<RelaySessionTable, RelayEr
     let mut table = RelaySessionTable::new(target(), [instance; 16], 1, 1, 8, 8)?;
     table.apply_policy_envelope(policy(signer, 1, 1, None), &signer.verifying_key(), 1500)?;
     Ok(table)
+}
+
+#[test]
+fn direct_grants_cannot_activate_or_attach_to_a_relay() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(matches!(
+        RelaySessionTable::new(RelayTarget::Direct, [1; 16], 1, 1, 8, 8),
+        Err(RelayError::Unauthorized)
+    ));
+
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let payload = TicketPayload {
+        relay_target: RelayTarget::Direct,
+        relay_instance: [0; 16],
+        relay_quota_bytes: 0,
+        flags: TicketFlags::empty(),
+        ..ticket_payload(1)
+    };
+    let grant = SignedTicket::sign("issuer".into(), payload, &signer);
+    grant.verify(&key)?;
+    assert_eq!(
+        relay.validate_candidate(&grant, &key, 1500),
+        Err(RelayError::Unauthorized)
+    );
+    assert_eq!(
+        relay.attach(grant, &key, &request(), 1500),
+        Err(RelayError::Unauthorized)
+    );
+    assert!(relay.is_empty());
+    Ok(())
 }
 
 #[test]

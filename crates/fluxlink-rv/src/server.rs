@@ -6,16 +6,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
 use fluxlink_path::mux::multiplex;
+use fluxlink_path::native::SessionGuards;
 use fluxlink_path::relay_control::{ATTACH, HopKeys, MAX_ATTACH};
+use fluxlink_path::rendezvous::REGISTER;
 use fluxlink_path::rpk::{Identity, authenticated_peer};
 use fluxlink_path::{ConnectionPath, build_endpoint_config, build_transport_config};
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::ticket::{PeerId, SignedTicket};
+use fluxlink_proto::ticket::{PeerId, RelayTarget, SignedTicket};
 use fluxlink_relay::AuditSink;
 use noq::{Connection, Endpoint, Incoming, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
 use crate::control::{Command, MAX_COMMAND, activation_instance};
 use crate::registry::{MAX_PENDING, Registration, Registry, Shared};
@@ -86,7 +88,7 @@ impl RelayServer {
         let worker_limit = config
             .max_sessions
             .saturating_mul(2)
-            .saturating_add(HANDSHAKES + CONTROLLERS + MAX_PENDING);
+            .saturating_add(HANDSHAKES + CONTROLLERS + 2 * MAX_PENDING);
         let registry = Arc::new(Mutex::new(Registry::new(config, audit)));
         let stats = Arc::new(ServerStats::default());
         let runtime = noq::default_runtime().ok_or(ServiceError::Unavailable)?;
@@ -139,6 +141,7 @@ impl RelayServer {
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> Result<(), ServiceError> {
         let handshakes = Arc::new(Semaphore::new(HANDSHAKES));
         let controllers = Arc::new(Semaphore::new(CONTROLLERS));
+        let direct = Arc::new(Registry::direct_guards(&self.registry));
         let mut workers = JoinSet::new();
         let mut clock = interval(Duration::from_secs(1));
         clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -146,7 +149,9 @@ impl RelayServer {
         loop {
             tokio::select! {
                 () = &mut shutdown => break,
-                _ = clock.tick() => self.registry.lock().map_err(|_| ServiceError::Unavailable)?.prune(now()?)?,
+                _ = clock.tick() => {
+                    self.registry.lock().map_err(|_| ServiceError::Unavailable)?.prune(now()?)?;
+                }
                 joined = workers.join_next(), if !workers.is_empty() => {
                     if matches!(joined, Some(Err(_))) { return Err(ServiceError::Unavailable); }
                 }
@@ -170,8 +175,9 @@ impl RelayServer {
                     let admin = self.controller;
                     let slots = Arc::clone(&controllers);
                     let stats = Arc::clone(&self.stats);
+                    let guards = Arc::clone(&direct);
                     workers.spawn(async move {
-                        if handle(incoming, admin, admission, slots, registry).await.is_err() {
+                        if handle(incoming, admin, admission, slots, registry, guards).await.is_err() {
                             stats.refused.fetch_add(1, Ordering::Relaxed);
                         }
                     });
@@ -205,7 +211,7 @@ pub(crate) fn validate_controller(controller: PeerId) -> Result<(), ConfigError>
     }
 }
 
-fn now() -> Result<i64, ServiceError> {
+pub(crate) fn now() -> Result<i64, ServiceError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -231,6 +237,7 @@ async fn handle(
     admission: OwnedSemaphorePermit,
     slots: Arc<Semaphore>,
     registry: Shared,
+    guards: Arc<SessionGuards>,
 ) -> Result<(), ServiceError> {
     let addr = incoming.remote_address();
     let connection = timeout(HANDSHAKE_TIMEOUT, async {
@@ -251,7 +258,7 @@ async fn handle(
         drop(admission);
         manage(&connection, &registry).await
     } else {
-        attach(&connection, peer, addr, admission, &registry).await
+        participate(&connection, peer, addr, admission, &registry, &guards).await
     };
     if result.is_err() {
         connection.close(
@@ -264,14 +271,15 @@ async fn handle(
     result
 }
 
-async fn attach(
+async fn participate(
     connection: &Connection,
     peer: PeerId,
     addr: SocketAddr,
     admission: OwnedSemaphorePermit,
     registry: &Shared,
+    guards: &SessionGuards,
 ) -> Result<(), ServiceError> {
-    let (mut send, ticket) = timeout(HANDSHAKE_TIMEOUT, async {
+    let (mut send, message) = timeout(HANDSHAKE_TIMEOUT, async {
         let (send, mut receive) = connection
             .accept_bi()
             .await
@@ -283,13 +291,34 @@ async fn attach(
             .read_to_end(MAX_ATTACH)
             .await
             .map_err(|_| ServiceError::InvalidCommand)?;
-        let body = message
-            .strip_prefix(&[ATTACH])
-            .ok_or(ServiceError::InvalidCommand)?;
-        Ok::<_, ServiceError>((send, SignedTicket::decode(body)?))
+        Ok::<_, ServiceError>((send, message))
     })
     .await
     .map_err(|_| ServiceError::Timeout)??;
+    if message.first() == Some(&REGISTER) {
+        let observer = registry
+            .lock()
+            .map_err(|_| ServiceError::Unavailable)?
+            .rendezvous()?;
+        // The observer bounds registrations separately. Do not let parked clients
+        // consume the handshake slots needed for live controller updates.
+        drop(admission);
+        let until = Instant::now()
+            .checked_add(PAIR_TIMEOUT)
+            .ok_or(ServiceError::Timeout)?;
+        return observer
+            .register(guards, peer, addr, send, message, until)
+            .await
+            .map_err(|_| ServiceError::Rejected);
+    }
+    let body = message
+        .strip_prefix(&[ATTACH])
+        .ok_or(ServiceError::InvalidCommand)?;
+    let ticket = SignedTicket::decode(body)?;
+    drop(message);
+    if ticket.payload.relay_target == RelayTarget::Direct {
+        return Err(ServiceError::Rejected);
+    }
     let (_registration, grant) =
         Registration::begin(registry, peer, addr, ticket, now, |ticket| {
             Ok(HopKeys::derive(connection, ticket)?)

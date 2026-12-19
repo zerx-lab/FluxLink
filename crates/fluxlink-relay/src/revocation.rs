@@ -1,58 +1,31 @@
-use std::collections::HashSet;
-
 use ed25519_dalek::VerifyingKey;
-use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{
-    ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget,
-};
-use fluxlink_proto::ticket::{ContentBinding, SignedTicket, TicketPayload};
+use fluxlink_proto::control::{ContentId, PolicyEnvelope};
+use fluxlink_proto::revocation::PolicyState;
+use fluxlink_proto::ticket::{ContentBinding, SignedTicket};
 
 use crate::RelayError;
 
-const MAX_POLICY_LEASE_SECS: u32 = 60;
-
-/// A fresh signed snapshot is mandatory at startup and after any missing delta.
+/// Relay error boundary for the shared signed-policy state machine.
 #[derive(Debug)]
-pub struct RevocationStore {
-    sequence: u64,
-    min_epoch: u64,
-    max_lease_secs: u32,
-    current: Option<PolicyRevision>,
-    revoked: HashSet<PolicyTarget>,
-    revoked_keys: HashSet<String>,
-}
+pub struct RevocationStore(PolicyState);
 
 impl RevocationStore {
     /// Supply the minimum snapshot revision from the authenticated activation or a durable checkpoint.
     pub fn new(min_sequence: u64, min_epoch: u64) -> Self {
-        Self {
-            sequence: min_sequence.saturating_sub(1),
-            min_epoch,
-            max_lease_secs: MAX_POLICY_LEASE_SECS,
-            current: None,
-            revoked: HashSet::new(),
-            revoked_keys: HashSet::new(),
-        }
+        Self(PolicyState::new(min_sequence, min_epoch))
     }
 
     /// Further restrict the protocol's maximum lifetime for subsequent signed revisions.
     pub fn set_max_lease_secs(&mut self, seconds: std::num::NonZeroU32) {
-        self.max_lease_secs = seconds.get().min(MAX_POLICY_LEASE_SECS);
+        self.0.set_max_lease_secs(seconds);
     }
 
     pub const fn last_sequence(&self) -> u64 {
-        self.sequence
+        self.0.last_sequence()
     }
 
     pub fn ensure_current(&self, now: i64) -> Result<(), RelayError> {
-        if self
-            .current
-            .is_some_and(|r| r.issued_at <= now && now < r.expires_at)
-        {
-            Ok(())
-        } else {
-            Err(RelayError::PolicyUnavailable)
-        }
+        self.0.ensure_current(now).map_err(Into::into)
     }
 
     /// The host selects a trusted governance key by `key_id`. Unauthenticated input never changes state.
@@ -62,134 +35,22 @@ impl RevocationStore {
         verifying_key: &VerifyingKey,
         now: i64,
     ) -> Result<(), RelayError> {
-        envelope.verify(verifying_key)?;
-        let r = envelope.revision;
-        if r.sequence <= self.sequence {
-            return Err(RelayError::StalePolicyEnvelope {
-                current_sequence: self.sequence,
-                incoming_sequence: r.sequence,
-            });
-        }
-        if r.issued_at > now
-            || r.expires_at <= r.issued_at
-            || r.expires_at.saturating_sub(r.issued_at) > i64::from(self.max_lease_secs)
-        {
-            return Err(RelayError::PolicyUnavailable);
-        }
-        let unavailable = r.expires_at <= now || r.min_policy_epoch < self.min_epoch;
-        let gap = r.base_sequence.is_some_and(|base| {
-            base != self.sequence
-                || base.checked_add(1) != Some(r.sequence)
-                || self.ensure_current(now).is_err()
-        });
-        if unavailable || gap {
-            // A signed but unusable revision can prove that a previous snapshot is stale.
-            // Only a full snapshot covering both authenticated floors may restore service.
-            self.current = None;
-            self.sequence = r.sequence.saturating_sub(1);
-            self.min_epoch = self.min_epoch.max(r.min_policy_epoch);
-            return Err(if unavailable {
-                RelayError::PolicyUnavailable
-            } else {
-                RelayError::PolicyGap
-            });
-        }
-        if r.base_sequence.is_none() {
-            self.revoked.clear();
-            self.revoked_keys.clear();
-        }
-        for entry in envelope.entries {
-            match entry.target {
-                PolicyTarget::SigningKeyId(id) => update(&mut self.revoked_keys, id, entry.action),
-                target => update(&mut self.revoked, target, entry.action),
-            }
-        }
-        self.sequence = r.sequence;
-        self.min_epoch = r.min_policy_epoch;
-        self.current = Some(r);
-        Ok(())
+        self.0
+            .apply_verified_envelope(envelope, verifying_key, now)
+            .map_err(Into::into)
     }
 
     pub fn check_content(&self, id: ContentId, now: i64) -> Result<(), RelayError> {
-        self.ensure_current(now)?;
-        if self.revoked.contains(&PolicyTarget::GlobalKillSwitch)
-            || self.revoked.contains(&PolicyTarget::Content(id))
-        {
-            return Err(RelayError::Revoked {
-                code: AppErrorCode::ContentRevoked,
-                reason: String::from("content unavailable"),
-            });
-        }
-        Ok(())
+        self.0.check_content(id, now).map_err(Into::into)
     }
 
     pub fn check_binding(&self, binding: ContentBinding, now: i64) -> Result<(), RelayError> {
-        self.check_content(binding.content_id, now)?;
-        if self
-            .revoked
-            .contains(&PolicyTarget::Mapping(binding.mapping_id))
-        {
-            return Err(RelayError::Revoked {
-                code: AppErrorCode::MappingRevoked,
-                reason: String::from("mapping revoked"),
-            });
-        }
-        Ok(())
+        self.0.check_binding(binding, now).map_err(Into::into)
     }
 
     /// Policy evaluation only. Admission also verifies the ticket signature and local target.
     pub fn check_ticket(&self, ticket: &SignedTicket, now: i64) -> Result<(), RelayError> {
-        self.check_lease(&ticket.payload, &ticket.key_id, now)
-    }
-
-    pub(crate) fn check_lease(
-        &self,
-        lease: &TicketPayload,
-        key_id: &str,
-        now: i64,
-    ) -> Result<(), RelayError> {
-        self.ensure_current(now)?;
-        if now < lease.issued_at {
-            return Err(RelayError::Unauthorized);
-        }
-        if now >= lease.expires_at {
-            return Err(RelayError::TicketExpired {
-                expires_at: lease.expires_at,
-                now,
-            });
-        }
-        if let Some(binding) = lease.binding {
-            self.check_binding(binding, now)?;
-        }
-        if lease.policy_epoch < self.min_epoch
-            || self.revoked_keys.contains(key_id)
-            || [
-                PolicyTarget::GlobalKillSwitch,
-                PolicyTarget::Ticket(lease.ticket_id),
-                PolicyTarget::Peer(lease.initiator_pk),
-                PolicyTarget::Peer(lease.responder_pk),
-                PolicyTarget::AppId(lease.app_id),
-            ]
-            .iter()
-            .any(|target| self.revoked.contains(target))
-        {
-            return Err(RelayError::Revoked {
-                code: AppErrorCode::PolicyDenied,
-                reason: String::from("authorization revoked"),
-            });
-        }
-        Ok(())
-    }
-}
-
-fn update<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, target: T, action: PolicyAction) {
-    match action {
-        PolicyAction::Revoke => {
-            set.insert(target);
-        }
-        PolicyAction::Clear => {
-            set.remove(&target);
-        }
+        self.0.check_ticket(ticket, now).map_err(Into::into)
     }
 }
 
@@ -197,8 +58,8 @@ fn update<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, target: T, action: Poli
 mod tests {
     use super::*;
     use ed25519_dalek::SigningKey;
-    use fluxlink_proto::ProtoError;
-    use fluxlink_proto::control::RevocationEntry;
+    use fluxlink_proto::control::{PolicyAction, PolicyRevision, PolicyTarget, RevocationEntry};
+    use fluxlink_proto::{AppErrorCode, ProtoError};
 
     #[test]
     fn signed_snapshot_gap_expiry_and_recovery() -> Result<(), Box<dyn std::error::Error>> {

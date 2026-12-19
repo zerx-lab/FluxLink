@@ -156,7 +156,7 @@ impl RelaySessionTable {
         max_sessions: usize,
         max_replay_entries: usize,
     ) -> Result<Self, RelayError> {
-        if instance == [0; 16] || min_sequence == 0 {
+        if matches!(target, RelayTarget::Direct) || instance == [0; 16] || min_sequence == 0 {
             return Err(RelayError::Unauthorized);
         }
         Ok(Self {

@@ -503,6 +503,82 @@ fn snapshot_after_a_gap_does_not_restore_parked_peers_or_rewind_status() -> Test
     Ok(())
 }
 
+#[test]
+fn epoch_sequence_rule_is_validated_at_activation_apply_and_relay_admission() -> Test {
+    let config = || RvConfig {
+        max_sessions: 1,
+        max_replay_entries: 1,
+        ..RvConfig::default()
+    };
+    let mut low_floor = activation();
+    low_floor.min_epoch = 0x1021;
+    let mut rejected = Registry::new(config(), Box::new(NoopAuditSink));
+    assert!(matches!(
+        rejected.command(Command::Activate(Box::new(low_floor)), Some(INSTANCE), 124),
+        Err(ServiceError::Rejected)
+    ));
+    let mut inflated = activation();
+    inflated.snapshot = PolicyEnvelope::sign(
+        PolicyRevision {
+            min_policy_epoch: 0x1021,
+            ..inflated.snapshot.revision
+        },
+        Vec::new(),
+        "policy".into(),
+        &SigningKey::from_bytes(&[2; 32]),
+    );
+    let mut rejected = Registry::new(config(), Box::new(NoopAuditSink));
+    assert!(matches!(
+        rejected.command(Command::Activate(Box::new(inflated)), Some(INSTANCE), 124),
+        Err(ServiceError::Rejected)
+    ));
+
+    let registry = activated()?;
+    let inconsistent = PolicyEnvelope::sign(
+        PolicyRevision {
+            sequence: 0x1021,
+            base_sequence: Some(0x1020),
+            min_policy_epoch: 0x1022,
+            issued_at: 124,
+            expires_at: 150,
+        },
+        Vec::new(),
+        "policy".into(),
+        &SigningKey::from_bytes(&[2; 32]),
+    );
+    let result = registry.lock().map_err(|_| "registry lock")?.command(
+        Command::Apply {
+            instance: INSTANCE,
+            envelope: inconsistent,
+        },
+        None,
+        124,
+    );
+    assert!(matches!(result, Err(ServiceError::Rejected)));
+    assert!(command(&registry, Command::Status, 124)?.policy_current);
+
+    let mut payload = ticket(1, INSTANCE, 124, 149).payload;
+    payload.policy_epoch = 0x1021;
+    let ahead = SignedTicket::sign("ticket".into(), payload, &SigningKey::from_bytes(&[1; 32]));
+    assert!(matches!(
+        Registration::begin(
+            &registry,
+            peer(3),
+            address(3),
+            ahead,
+            || Ok(124),
+            |_| {
+                Ok(HopKeys {
+                    to_relay: [3; 32],
+                    from_relay: [13; 32],
+                })
+            },
+        ),
+        Err(ServiceError::Rejected)
+    ));
+    Ok(())
+}
+
 #[tokio::test]
 async fn stopping_attach_stream_releases_waiter_without_client_disconnect() -> Test {
     let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
