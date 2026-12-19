@@ -9,8 +9,10 @@ pub mod admission;
 mod codec;
 pub mod control;
 pub mod error;
+pub mod governance;
 pub mod nat;
 pub mod policy;
+pub mod revocation;
 pub mod ticket;
 pub mod wire;
 

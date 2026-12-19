@@ -82,10 +82,10 @@ pub enum ReceiptEvidence {
     Disputed,
 }
 
-const RECEIPT_SIGN_DOMAIN: &[u8] = b"fluxlink-receipt-v2";
+const RECEIPT_SIGN_DOMAIN: &[u8] = b"fluxlink-receipt-v3";
 
 fn transcript(r: &TransferReceipt) -> Bytes {
-    let mut buf = BytesMut::with_capacity(192);
+    let mut buf = BytesMut::with_capacity(200);
     buf.put_slice(RECEIPT_SIGN_DOMAIN);
     buf.put_slice(&r.audit_trace_id.0);
     buf.put_slice(&r.ticket_id.0);
@@ -99,6 +99,7 @@ fn transcript(r: &TransferReceipt) -> Bytes {
         buf.put_u8(0);
     }
     buf.put_u64(r.verified_bytes);
+    buf.put_u64(r.sent_bytes);
     buf.put_u64(r.duration_ms);
     if let Some(code) = &r.terminal_code {
         buf.put_u8(1);
@@ -147,6 +148,7 @@ impl SignedReceipt {
             }
         };
         let verified_bytes = take_u64(&mut src)?;
+        let sent_bytes = take_u64(&mut src)?;
         let duration_ms = take_u64(&mut src)?;
         let terminal_code = match take_u8(&mut src)? {
             0 => None,
@@ -179,6 +181,7 @@ impl SignedReceipt {
                 remote_peer,
                 content_id,
                 verified_bytes,
+                sent_bytes,
                 duration_ms,
                 terminal_code,
             },
@@ -217,15 +220,20 @@ impl SignedReceipt {
         if self.receipt.local_peer == other.receipt.local_peer {
             return Err(ProtoError::InvalidReceipt);
         }
+        let exceeded = self.receipt.verified_bytes > other.receipt.sent_bytes
+            || other.receipt.verified_bytes > self.receipt.sent_bytes;
         Ok(
-            if self.receipt.verified_bytes == other.receipt.verified_bytes
-                && self.receipt.terminal_code == other.receipt.terminal_code
-            {
+            if !exceeded && self.receipt.terminal_code == other.receipt.terminal_code {
                 ReceiptEvidence::Corroborated
             } else {
                 ReceiptEvidence::Disputed
             },
         )
+    }
+
+    /// Only locally verified received bytes count as delivery credit for the remote peer.
+    pub const fn credited_bytes(&self) -> u64 {
+        self.receipt.verified_bytes
     }
 }
 
@@ -334,7 +342,7 @@ mod tests {
             app_scope: 2,
             app_claims: vec![],
         };
-        let report = |key: &SigningKey, remote_peer, verified_bytes| {
+        let report = |key: &SigningKey, remote_peer, verified_bytes, sent_bytes| {
             SignedReceipt::sign(
                 TransferReceipt {
                     ticket_id: issued.ticket_id,
@@ -344,14 +352,15 @@ mod tests {
                     remote_peer,
                     content_id: None,
                     verified_bytes,
+                    sent_bytes,
                     duration_ms: 333,
                     terminal_code: None,
                 },
                 key,
             )
         };
-        let first = report(&a, issued.responder_pk, 512);
-        let mut second = report(&b, issued.initiator_pk, 513);
+        let first = report(&a, issued.responder_pk, 512, 512);
+        let mut second = report(&b, issued.initiator_pk, 513, 512);
         assert_eq!(
             first.reconcile(&issued, None)?,
             ReceiptEvidence::SingleReport
@@ -370,9 +379,26 @@ mod tests {
             Err(ProtoError::InvalidSignature)
         );
         assert_eq!(
-            first.reconcile(&issued, Some(&report(&b, issued.initiator_pk, 512)))?,
+            first.reconcile(&issued, Some(&report(&b, issued.initiator_pk, 512, 512)))?,
             ReceiptEvidence::Corroborated
         );
+
+        // A hedge loser or dropped response can leave a sender crediting more
+        // sent bytes than the receiver verified. That is consistent, not disputed.
+        let sender = report(&a, issued.responder_pk, 400, 1024);
+        let receiver = report(&b, issued.initiator_pk, 700, 400);
+        assert_eq!(
+            sender.reconcile(&issued, Some(&receiver))?,
+            ReceiptEvidence::Corroborated
+        );
+        assert_eq!(sender.credited_bytes(), 400);
+        assert_eq!(receiver.credited_bytes(), 700);
+        assert_eq!(
+            sender.reconcile(&issued, Some(&report(&b, issued.initiator_pk, 1025, 400)))?,
+            ReceiptEvidence::Disputed
+        );
+        let wire = sender.encode();
+        assert_eq!(SignedReceipt::decode(&wire)?.receipt, sender.receipt);
         Ok(())
     }
 }

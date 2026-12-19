@@ -14,6 +14,8 @@ pub enum AppErrorCode {
     PolicyDenied = 0x464C_0003,
     /// The source mapping is revoked. Other mappings of the same content remain independent.
     MappingRevoked = 0x464C_0004,
+    /// The seeder lacks this range or has no free upload slot. Try another source.
+    Unavailable = 0x464C_0005,
 }
 
 impl AppErrorCode {
@@ -29,6 +31,7 @@ impl AppErrorCode {
             0x464C_0002 => Some(Self::ContentRevoked),
             0x464C_0003 => Some(Self::PolicyDenied),
             0x464C_0004 => Some(Self::MappingRevoked),
+            0x464C_0005 => Some(Self::Unavailable),
             _ => None,
         }
     }
@@ -41,6 +44,7 @@ impl fmt::Display for AppErrorCode {
             Self::ContentRevoked => f.write_str("ERR_CONTENT_REVOKED"),
             Self::PolicyDenied => f.write_str("ERR_POLICY_DENIED"),
             Self::MappingRevoked => f.write_str("ERR_MAPPING_REVOKED"),
+            Self::Unavailable => f.write_str("ERR_UNAVAILABLE"),
         }
     }
 }

@@ -1,0 +1,163 @@
+//! Pure selection over the host's authenticated, short-lived tracker records.
+//! Network classifications and advertised bytes are ranking hints, never proof.
+
+use std::ops::Range;
+
+use crate::ticket::PeerId;
+
+use super::{Directory, GovernanceError, Participant};
+
+const MAX_PEERS: usize = 16;
+const MAX_SPANS: usize = 4096;
+
+/// Fresh observations scoped to the active network/socket. Missing data must
+/// remain unknown. `egress` is an opaque host-local diversity bucket, not an IP.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Connectivity {
+    pub ipv6: bool,
+    pub inbound: bool,
+    pub stable_mapping: bool,
+    pub carrier: Option<u32>,
+    pub region: Option<u32>,
+    pub egress: Option<u64>,
+}
+
+impl Connectivity {
+    fn affinity(self, other: Self) -> (u8, bool, bool) {
+        let direct = if self.inbound || other.inbound || (self.ipv6 && other.ipv6) {
+            3
+        } else {
+            u8::from(self.stable_mapping) + u8::from(other.stable_mapping)
+        };
+        (
+            direct,
+            self.carrier.is_some() && self.carrier == other.carrier,
+            self.region.is_some() && self.region == other.region,
+        )
+    }
+}
+
+/// Authenticated announcement. Advertise disjoint, sorted, verified byte spans.
+/// Two explicitly opted-in downloaders can meet before either owns a group.
+#[derive(Debug)]
+pub struct Offer<'a> {
+    pub participant: Participant,
+    pub network: Connectivity,
+    pub available_bytes: &'a [Range<u64>],
+    pub co_download: bool,
+    pub upload_bytes_per_sec: u64,
+    pub expires_at: i64,
+}
+
+impl Offer<'_> {
+    fn useful(&self, wanted: &Range<u64>) -> Option<u64> {
+        if self.available_bytes.len() > MAX_SPANS || self.upload_bytes_per_sec == 0 {
+            return None;
+        }
+        let mut end = 0;
+        let mut useful = 0_u64;
+        for span in self.available_bytes {
+            if span.start < end
+                || span.is_empty()
+                || span.end > self.participant.binding.content_id.total_bytes
+            {
+                return None;
+            }
+            end = span.end;
+            useful = useful.saturating_add(
+                span.end
+                    .min(wanted.end)
+                    .saturating_sub(span.start.max(wanted.start)),
+            );
+        }
+        (useful != 0 || self.co_download).then_some(useful)
+    }
+}
+
+#[derive(Debug)]
+pub struct Selection {
+    pub requester: Participant,
+    pub network: Connectivity,
+    pub wanted_bytes: Range<u64>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Candidate {
+    peer: PeerId,
+    egress: Option<u64>,
+    useful: bool,
+    affinity: (u8, bool, bool),
+    matched: u64,
+    upload: u64,
+}
+
+impl Directory {
+    /// Validate the requester *before* ranking. Return identities, never arbitrary
+    /// dial addresses. Call `issue` again under the current policy for each match.
+    pub fn select(
+        &self,
+        request: &Selection,
+        offers: &[Offer<'_>],
+        now: i64,
+    ) -> Result<Vec<PeerId>, GovernanceError> {
+        let local = request.requester;
+        self.admit(local, now)?;
+        if request.wanted_bytes.is_empty()
+            || request.wanted_bytes.end > local.binding.content_id.total_bytes
+        {
+            return Err(GovernanceError::Ineligible);
+        }
+        let limit = request.limit.min(MAX_PEERS).min(offers.len());
+        let mut selected = Vec::with_capacity(limit);
+        let mut egress = Vec::with_capacity(limit);
+        // Validate and score each offer once; only exit diversity changes per round.
+        let mut candidates = Vec::new();
+        for offer in offers {
+            let peer = offer.participant;
+            if peer.peer == local.peer
+                || peer.binding != local.binding
+                || peer.app_id != local.app_id
+                || offer.expires_at <= now
+                || self.admit(peer, now).is_err()
+            {
+                continue;
+            }
+            let Some(useful) = offer.useful(&request.wanted_bytes) else {
+                continue;
+            };
+            candidates.push(Candidate {
+                peer: peer.peer,
+                egress: offer.network.egress,
+                useful: useful != 0,
+                affinity: request.network.affinity(offer.network),
+                matched: useful.min(offer.upload_bytes_per_sec),
+                upload: offer.upload_bytes_per_sec,
+            });
+        }
+        // Greedy diversity: prefer another exit over a second correlated path.
+        // Only retain K results; the registry supplies a bounded, content-indexed slice.
+        for _ in 0..limit {
+            let best = candidates
+                .iter()
+                .filter(|candidate| !selected.contains(&candidate.peer))
+                .max_by_key(|candidate| {
+                    let fresh_exit = candidate.egress.is_none_or(|id| !egress.contains(&id));
+                    (
+                        candidate.useful,
+                        fresh_exit,
+                        candidate.affinity,
+                        candidate.matched,
+                        candidate.upload,
+                        candidate.peer,
+                    )
+                });
+            let Some(candidate) = best else { break };
+            selected.push(candidate.peer);
+            if let Some(id) = candidate.egress {
+                egress.push(id);
+            }
+        }
+        Ok(selected)
+    }
+}

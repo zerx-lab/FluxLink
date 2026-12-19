@@ -96,7 +96,7 @@ impl TicketFlags {
     }
 }
 
-/// Single bound relay target preventing cross-relay concurrent quota double-spend.
+/// Binds a ticket to at most one relay, preventing cross-relay quota double-spend.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RelayTarget {
     /// Official or community stateless rendezvous/relay server identified by `rv_id`.
@@ -111,6 +111,8 @@ pub enum RelayTarget {
         /// Challenge-verified static endpoints advertised by the Peer Relay.
         static_endpoints: Vec<SocketAddr>,
     },
+    /// Direct UDP only. No relay activation, forwarding, quota or TCP fallback.
+    Direct,
 }
 
 /// Audit-enhanced, business-decoupled capability ticket payload.
@@ -132,13 +134,13 @@ pub struct TicketPayload {
     pub initiator_pk: PeerId,
     /// Responder peer public key.
     pub responder_pk: PeerId,
-    /// Single bound relay target.
+    /// Bound relay or explicit direct-only authorization.
     pub relay_target: RelayTarget,
-    /// Fresh activation ID allocated by the control plane per ledger lifetime.
+    /// Fresh activation ID per ledger lifetime; all zeroes only for [`RelayTarget::Direct`].
     pub relay_instance: [u8; 16],
     /// Mandatory for P2SP. Neither URLs nor opaque claims are parsed by relays.
     pub binding: Option<ContentBinding>,
-    /// Hard relay byte quota enforced by the relay ledger.
+    /// Hard relay byte quota enforced by the relay ledger; zero for [`RelayTarget::Direct`].
     pub relay_quota_bytes: u64,
     /// Maximum punch probe budget allowed for this session.
     pub punch_budget: u16,
@@ -153,13 +155,24 @@ pub struct TicketPayload {
 }
 
 impl TicketPayload {
-    /// Validates structural invariants of the ticket validity window.
+    /// Validates the target, content binding, peer pair and ticket validity window.
     pub fn validate_window(&self) -> Result<(), ProtoError> {
         if self.version != PROTOCOL_VERSION {
             return Err(ProtoError::UnsupportedVersion(self.version));
         }
-        if self.relay_instance == [0; 16]
-            || (self.app_scope == 1 && self.binding.is_none())
+        if matches!(self.relay_target, RelayTarget::Direct) {
+            if self.relay_instance != [0; 16]
+                || self.relay_quota_bytes != 0
+                || self.flags.contains(TicketFlags::ALLOW_RELAY_DATA)
+                || self.flags.contains(TicketFlags::ALLOW_PEER_RELAY)
+                || self.flags.contains(TicketFlags::ALLOW_TCP_FALLBACK)
+            {
+                return Err(ProtoError::NonzeroReserved);
+            }
+        } else if self.relay_instance == [0; 16] {
+            return Err(ProtoError::MissingBinding);
+        }
+        if (self.app_scope == 1 && self.binding.is_none())
             || matches!(self.binding, Some(b) if b.mapping_id == [0; 16])
         {
             return Err(ProtoError::MissingBinding);
@@ -232,6 +245,7 @@ impl TicketPayload {
                     }
                 }
             }
+            RelayTarget::Direct => buf.put_u8(2),
         }
         buf.put_slice(&self.relay_instance);
         if let Some(binding) = self.binding {
@@ -285,6 +299,7 @@ fn decode_relay_target(src: &mut &[u8]) -> Result<RelayTarget, ProtoError> {
                 static_endpoints,
             })
         }
+        2 => Ok(RelayTarget::Direct),
         raw => Err(ProtoError::UnknownTag {
             field: "relay target kind",
             raw,
@@ -500,6 +515,75 @@ mod tests {
         Ok(())
     }
 
+    fn direct_payload() -> TicketPayload {
+        TicketPayload {
+            relay_target: RelayTarget::Direct,
+            relay_instance: [0; 16],
+            relay_quota_bytes: 0,
+            ..sample_payload(TicketFlags::ALLOW_ROLE_REVERSAL)
+        }
+    }
+
+    #[test]
+    fn direct_ticket_wire_tag_and_signature_bind_the_route()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut tag: &[u8] = &[2];
+        assert_eq!(decode_relay_target(&mut tag)?, RelayTarget::Direct);
+        assert_eq!(tag, b"");
+        let mut unknown: &[u8] = &[3];
+        assert_eq!(
+            decode_relay_target(&mut unknown),
+            Err(ProtoError::UnknownTag {
+                field: "relay target kind",
+                raw: 3
+            })
+        );
+
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let ticket = SignedTicket::sign("issuer".into(), direct_payload(), &issuer);
+        let mut decoded = SignedTicket::decode(&ticket.encode())?;
+        assert_eq!(decoded, ticket);
+        decoded.verify(&issuer.verifying_key())?;
+        decoded.payload.relay_target = RelayTarget::Rv {
+            rv_id: "other".into(),
+        };
+        decoded.payload.relay_instance = [1; 16];
+        assert_eq!(
+            decoded.verify(&issuer.verifying_key()),
+            Err(ProtoError::InvalidSignature)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn direct_ticket_rejects_relay_terms_even_when_signed() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let key = issuer.verifying_key();
+        for (instance, quota, flags) in [
+            ([1; 16], 0, TicketFlags::empty()),
+            ([0; 16], 1, TicketFlags::empty()),
+            ([0; 16], 0, TicketFlags::ALLOW_RELAY_DATA),
+            ([0; 16], 0, TicketFlags::ALLOW_PEER_RELAY),
+            ([0; 16], 0, TicketFlags::ALLOW_TCP_FALLBACK),
+        ] {
+            let payload = TicketPayload {
+                relay_instance: instance,
+                relay_quota_bytes: quota,
+                flags,
+                ..direct_payload()
+            };
+            let signed = SignedTicket::sign("issuer".into(), payload, &issuer);
+            assert_eq!(signed.verify(&key), Err(ProtoError::NonzeroReserved));
+        }
+
+        let mut direct = direct_payload();
+        direct.validate_window()?;
+        direct.binding = None;
+        assert_eq!(direct.validate_window(), Err(ProtoError::MissingBinding));
+        Ok(())
+    }
+
     #[test]
     fn ticket_wire_roundtrip_and_malformed_input() -> Result<(), Box<dyn std::error::Error>> {
         let signing_key = SigningKey::from_bytes(&[0x5Au8; 32]);
@@ -518,6 +602,9 @@ mod tests {
                 TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_ROLE_REVERSAL),
             );
             payload.relay_target = target;
+            payload.relay_instance = [0; 16];
+            assert_eq!(payload.validate_window(), Err(ProtoError::MissingBinding));
+            payload.relay_instance = [3; 16];
             let signed = SignedTicket::sign(String::from("cp-key-2026"), payload, &signing_key);
             let wire = signed.encode();
 

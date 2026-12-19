@@ -183,7 +183,7 @@ pub struct ContentMetadata {
 }
 
 /// Scope targeted by a signed [`PolicyEnvelope`] entry.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PolicyTarget {
     /// Global emergency kill-switch stopping all community acceleration.
     GlobalKillSwitch,
@@ -477,8 +477,10 @@ pub struct TransferReceipt {
     pub remote_peer: PeerId,
     /// Optional content ID transferred during this session.
     pub content_id: Option<ContentId>,
-    /// Total verified payload bytes transferred.
+    /// Payload bytes received from `remote_peer`, verified and committed locally.
     pub verified_bytes: u64,
+    /// Payload bytes sent to `remote_peer` and accepted by QUIC.
+    pub sent_bytes: u64,
     /// Session duration in milliseconds.
     pub duration_ms: u64,
     /// Optional terminal error/governance code label.
