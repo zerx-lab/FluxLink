@@ -145,10 +145,8 @@ fn grant(
             flags: TicketFlags::empty(),
             initiator_pk,
             responder_pk,
-            relay_target: RelayTarget::Rv {
-                rv_id: "loopback".into(),
-            },
-            relay_instance: [3; 16],
+            relay_target: RelayTarget::Direct,
+            relay_instance: [0; 16],
             relay_quota_bytes: 0,
             punch_budget: 0,
             issued_at: now.saturating_sub(1),

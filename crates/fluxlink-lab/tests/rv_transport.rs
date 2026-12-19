@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use fluxlink_path::native::{NativeError, NativeSession, SessionGuards};
+use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
 use fluxlink_path::relay_control::{RelayEndpoint, join};
+use fluxlink_path::rendezvous::rendezvous;
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
     AuthDecision, PathError, PeerConnConfig, PolicyDecision, PolicyGuard, SessionAuthorizer,
@@ -126,9 +127,9 @@ impl Grant {
         })
     }
 
-    fn sign(&self) -> SignedTicket {
+    fn payload(&self) -> TicketPayload {
         let issued_at = self.issued_at;
-        let payload = TicketPayload {
+        TicketPayload {
             version: PROTOCOL_VERSION,
             ticket_id: TicketId([self.id; 16]),
             audit_trace_id: AuditTraceId([9; 16]),
@@ -146,8 +147,44 @@ impl Grant {
             expires_at: issued_at.saturating_add(120),
             app_scope: 1,
             app_claims: Vec::new(),
+        }
+    }
+
+    fn sign(&self) -> SignedTicket {
+        SignedTicket::sign(self.issuer.into(), self.payload(), &signer(self.key))
+    }
+
+    fn direct(&self, policy_epoch: u64) -> SignedTicket {
+        let payload = TicketPayload {
+            policy_epoch,
+            flags: TicketFlags::empty(),
+            relay_target: RelayTarget::Direct,
+            relay_instance: [0; 16],
+            relay_quota_bytes: 0,
+            punch_budget: 1,
+            ..self.payload()
         };
         SignedTicket::sign(self.issuer.into(), payload, &signer(self.key))
+    }
+
+    fn guards(&self) -> SessionGuards {
+        let host = Arc::new(self.host());
+        let authorizer = Arc::clone(&host);
+        SessionGuards {
+            network: Arc::new(DefaultNetworkPolicy),
+            policy: host,
+            authorizer,
+            min_policy_epoch: 1,
+        }
+    }
+
+    fn endpoint(&self, local: u8) -> Test<NativeEndpoint> {
+        Ok(NativeEndpoint::from_udp(
+            udp()?,
+            Identity::from_seed([local; 32])?,
+            self.guards(),
+            PeerConnConfig::default(),
+        )?)
     }
 
     fn host(&self) -> Host {
@@ -311,12 +348,6 @@ impl Service {
         local: u8,
         remote: u8,
     ) -> Test<NativeSession> {
-        let guards = SessionGuards {
-            network: Arc::new(DefaultNetworkPolicy),
-            policy: Arc::new(grant.host()),
-            authorizer: Arc::new(grant.host()),
-            min_policy_epoch: 1,
-        };
         let route = RelayEndpoint {
             address: self.addr,
             public_key: peer(SERVER),
@@ -327,7 +358,7 @@ impl Service {
             udp()?,
             route,
             Identity::from_seed([local; 32])?,
-            guards,
+            grant.guards(),
             PeerConnConfig::default(),
             peer(remote),
             ticket,
@@ -362,6 +393,15 @@ impl Service {
         Ok((alice?, bob?))
     }
 
+    async fn direct_denied(&self, endpoint: &NativeEndpoint, ticket: &SignedTicket) -> Test {
+        let result = rendezvous(endpoint, self.addr, peer(SERVER), ticket, DEADLINE).await;
+        assert!(
+            matches!(&result, Err(error) if error.is_policy_denied()),
+            "{result:?}"
+        );
+        Ok(())
+    }
+
     async fn denied(&self, grant: &Grant) -> Test {
         let result = timeout(DEADLINE, self.join_one(grant, grant.sign(), ALICE, BOB)).await?;
         let error = result.err().ok_or("unexpected relay admission")?;
@@ -380,6 +420,113 @@ impl Service {
         );
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn activated_rv_pairs_direct_sockets_without_forwarding_or_spending_relay_capacity() -> Test {
+    let service = Service::start().await?;
+    let mut grant = Grant::new(RelayStatus::default(), b"direct pair")?;
+    let ticket = grant.direct(1);
+    let alice = grant.endpoint(ALICE)?;
+    let bob = grant.endpoint(BOB)?;
+    service.direct_denied(&alice, &ticket).await?;
+
+    let active = service.admin.activate(&activation()?).await?;
+    let server = peer(SERVER);
+    let (to_bob, to_alice) = tokio::try_join!(
+        rendezvous(&alice, service.addr, server, &ticket, DEADLINE),
+        rendezvous(&bob, service.addr, server, &ticket, DEADLINE)
+    )?;
+    assert_eq!(to_bob.addr, bob.local_addr()?);
+    assert_eq!(to_alice.addr, alice.local_addr()?);
+    let sessions = timeout(DEADLINE, async {
+        tokio::try_join!(alice.connect(to_bob.addr, peer(BOB), ticket), bob.accept())
+    })
+    .await??;
+    assert_eq!(service.admin.status().await?, active);
+    assert_eq!(service.stats.forwarded_packets(), 0);
+    assert_eq!(
+        service.records.lock().map_err(|_| "audit lock")?.as_slice(),
+        []
+    );
+
+    // There is room for just one replay entry and one session. A distinct
+    // relay ticket must still be admitted while the direct pair is connected.
+    grant.instance = active.instance;
+    grant.id = 2;
+    let relay = service.pair(&grant).await?;
+    assert_eq!(service.admin.status().await?.active_sessions, 1);
+    drop((relay, sessions));
+    service.stop().await
+}
+
+#[tokio::test]
+async fn direct_registration_requires_current_policy_and_a_registered_ticket_signer() -> Test {
+    let service = Service::start().await?;
+    let active = service.admin.activate(&activation()?).await?;
+    let mut grant = Grant::new(active, b"direct policy")?;
+    let alice = grant.endpoint(ALICE)?;
+    service.direct_denied(&alice, &grant.direct(2)).await?;
+    // Relay admission applies the same epoch-to-sequence rule as direct rendezvous.
+    let mut ahead = grant.payload();
+    ahead.policy_epoch = 2;
+    let ahead = SignedTicket::sign(grant.issuer.into(), ahead, &signer(grant.key));
+    let denied = timeout(DEADLINE, service.join_one(&grant, ahead, ALICE, BOB)).await?;
+    assert!(denied.is_err(), "relay ticket ahead of sequence admitted");
+    grant.key = 7;
+    let foreign = grant.endpoint(ALICE)?;
+    service.direct_denied(&foreign, &grant.direct(1)).await?;
+    grant.issuer = "rotated";
+    let rotated = grant.endpoint(ALICE)?;
+    let ticket = grant.direct(1);
+    service.direct_denied(&rotated, &ticket).await?;
+    service
+        .admin
+        .register(active.instance, &key(grant.issuer, grant.key))
+        .await?;
+
+    {
+        let mut waiting = std::pin::pin!(service.direct_denied(&rotated, &ticket));
+        tokio::select! {
+            ready = service.wait_counts(0, 1) => ready?,
+            result = &mut waiting => {
+                result?;
+                return Err("registered issuer refused before policy update".into());
+            }
+        }
+        let withdrawn = policy(
+            2,
+            Some(1),
+            vec![RevocationEntry {
+                target: PolicyTarget::Peer(peer(BOB)),
+                action: PolicyAction::Revoke,
+                reason: "withdrawn".into(),
+            }],
+        )?;
+        let status = service.admin.apply(active.instance, &withdrawn).await?;
+        assert_eq!(status.pending_peers, 0);
+        waiting.await?;
+    }
+    service.direct_denied(&rotated, &ticket).await?;
+    service
+        .admin
+        .apply(active.instance, &policy(3, None, vec![])?)
+        .await?;
+    assert!(matches!(
+        service
+            .admin
+            .apply(active.instance, &policy(5, Some(4), vec![])?)
+            .await,
+        Err(ServiceError::Rejected)
+    ));
+    assert!(!service.admin.status().await?.policy_current);
+    service.direct_denied(&rotated, &ticket).await?;
+    assert_eq!(service.stats.forwarded_packets(), 0);
+    assert_eq!(
+        service.records.lock().map_err(|_| "audit lock")?.as_slice(),
+        []
+    );
+    service.stop().await
 }
 
 #[tokio::test]
@@ -407,7 +554,10 @@ async fn local_revocation_interrupts_unpaired_join_and_frees_the_waiting_slot() 
         ));
     }
     service.wait_counts(0, 0).await?;
-    assert!(service.records.lock().map_err(|_| "audit lock")?.is_empty());
+    assert_eq!(
+        service.records.lock().map_err(|_| "audit lock")?.as_slice(),
+        []
+    );
     grant.revoked.store(false, Ordering::Release);
     let pair = service.pair(&grant).await?;
     assert_eq!(service.admin.status().await?.active_sessions, 1);
