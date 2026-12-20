@@ -478,7 +478,7 @@ mod tests {
         assert!(!policy.allow_interface(&utun));
 
         let good_v6 = InterfaceAddr::V6 {
-            addr: Ipv6Addr::new(0x2409, 0x8a00, 0, 1, 0, 0, 0, 2),
+            addr: "2409:8a00:0:1::2".parse()?,
             flags: Ipv6AddrFlags::TEMPORARY,
         };
         let deprecated_v6 = InterfaceAddr::V6 {
@@ -539,6 +539,7 @@ mod tests {
                 }
             ));
         }
+        Ok(())
     }
 
     #[test]
@@ -587,5 +588,6 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 }
