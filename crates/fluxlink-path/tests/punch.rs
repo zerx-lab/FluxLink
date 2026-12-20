@@ -275,6 +275,55 @@ async fn only_one_authenticated_path_gets_client_stream_credit() -> TestResult {
 }
 
 #[tokio::test]
+async fn shared_socket_routes_second_ticket_before_first() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let address = b.local_addr()?;
+    let candidates = [candidate(a.local_addr()?, 1)];
+    let first = ticket(30, 1)?;
+    let second = ticket(31, 1)?;
+    let one = SignedTicket::decode(&first.encode())?;
+    let two = SignedTicket::decode(&second.encode())?;
+    let (left, right, (later, earlier)) = Box::pin(timeout(LIMIT, async {
+        tokio::try_join!(
+            biased;
+            b.punch(peer(A), first, &candidates),
+            b.punch(peer(A), second, &candidates),
+            async {
+                let later = a.connect(address, peer(B), two).await?;
+                let earlier = a.connect(address, peer(B), one).await?;
+                Ok((later, earlier))
+            }
+        )
+    }))
+    .await??;
+    assert_eq!(left.ticket()?, earlier.ticket()?);
+    assert_eq!(right.ticket()?, later.ticket()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_initial_is_claimed_by_late_responder() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let address = b.local_addr()?;
+    let candidates = [candidate(a.local_addr()?, 1)];
+    let signed = ticket(32, 1)?;
+    let expected = SignedTicket::decode(&signed.encode())?;
+    let (client, server) = Box::pin(timeout(LIMIT, async {
+        tokio::try_join!(a.connect(address, peer(B), signed), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            b.punch(peer(A), expected, &candidates).await
+        })
+    }))
+    .await??;
+    assert_eq!(client.ticket()?, server.ticket()?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn wrong_ticket_is_not_acknowledged_or_allowed_to_steal_listener() -> TestResult {
     let policy = Arc::new(Policy::default());
     let a = endpoint(A, &policy)?;
@@ -363,15 +412,19 @@ async fn accept_queue_and_responder_punch_coexist() -> TestResult {
     let direct_ticket = SignedTicket::decode(&signed.encode())?;
     let accept_ticket = ticket(21, 1)?;
     let for_a = [candidate(b.local_addr()?, 1)];
-    let for_b = [candidate(a.local_addr()?, 1)];
+    // The second address is eligible but outside this ticket's one-attempt budget.
+    let for_b = [
+        candidate(a.local_addr()?, 2),
+        candidate(other.local_addr()?, 1),
+    ];
     let b_addr = b.local_addr()?;
-    let (punch, accepted, direct, unrelated) = Box::pin(timeout(LIMIT, async {
-        tokio::try_join!(
-            b.punch(peer(A), signed, &for_b),
-            b.accept(),
-            a.punch(peer(B), direct_ticket, &for_a),
-            other.connect(b_addr, peer(B), accept_ticket)
-        )
+    let (punch, accepted, (direct, unrelated)) = Box::pin(timeout(LIMIT, async {
+        // Keep the race pending until the unrelated connection clears admission.
+        tokio::try_join!(b.punch(peer(A), signed, &for_b), b.accept(), async {
+            let unrelated = other.connect(b_addr, peer(B), accept_ticket).await?;
+            let direct = a.punch(peer(B), direct_ticket, &for_a).await?;
+            Ok((direct, unrelated))
+        })
     }))
     .await??;
     assert_eq!(punch.ticket()?.payload.ticket_id, TicketId([20; 16]));

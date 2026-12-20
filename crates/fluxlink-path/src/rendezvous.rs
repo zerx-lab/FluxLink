@@ -241,7 +241,16 @@ pub async fn rendezvous(
     };
     match timeout_at(until, permit.watch(exchange)).await {
         Err(_) | Ok(Err(NativeError::AuthorizationTimeout)) => Err(RendezvousError::Timeout),
-        Ok(result) => Ok(result?),
+        Ok(result) => result.map_err(|error| {
+            let error = RendezvousError::Native(error);
+            match error.close_code().map(VarInt::into_inner) {
+                Some(code) if code == u64::from(OBSERVER_TIMEOUT) => RendezvousError::Timeout,
+                Some(code) if code == u64::from(AppErrorCode::Unavailable.as_u32()) => {
+                    NativeError::ListenerBusy.into()
+                }
+                _ => error,
+            }
+        }),
     }
 }
 
@@ -631,16 +640,12 @@ fn arrive<'a>(
         next_token,
     } = &mut *state;
     let id = ticket.payload.ticket_id;
-    if !entries.contains_key(&id) {
-        if entries.len() >= capacity {
-            return Err(NativeError::ListenerBusy);
-        }
-        let ip = addr.ip();
-        if entries.values().filter(|w| w.peer == peer).count() >= per_peer
-            || entries.values().filter(|w| w.ip == ip).count() >= per_ip
-        {
-            return Err(NativeError::ListenerBusy);
-        }
+    let previous = entries.get(&id);
+    if previous.is_none()
+        && (entries.len() >= capacity
+            || entries.values().filter(|w| w.peer == peer).count() >= per_peer)
+    {
+        return Err(NativeError::ListenerBusy);
     }
     // Only new waiters and same-peer moves consume a slot at this IP.
     let ip = addr.ip();
@@ -784,6 +789,33 @@ mod tests {
             Arrival::First(slot, receive) => Ok((slot, receive)),
             Arrival::Second(_) => Err("expected first registration".into()),
         }
+    }
+
+    #[test]
+    fn replacement_cannot_move_into_a_full_ip() -> Test {
+        let table = Mutex::new(TableState::default());
+        let moving = signed(1);
+        let occupied = signed(2);
+        let (original, mut receive) = first(&table, &moving, 1, 1001, 4, 2, 1)?;
+        let full = SocketAddr::from(([127, 0, 0, 2], 1002));
+        let holder = arrive(&table, &occupied, PeerId([2; 32]), full, 4, 2, 1)?;
+        assert!(matches!(
+            arrive(&table, &moving, PeerId([1; 32]), full, 4, 2, 1),
+            Err(NativeError::ListenerBusy)
+        ));
+        assert!(matches!(
+            receive.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        drop(holder);
+        let replacement = arrive(&table, &moving, PeerId([1; 32]), full, 4, 2, 1)?;
+        assert!(matches!(replacement, Arrival::First(..)));
+        assert!(matches!(
+            receive.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        drop(original);
+        Ok(())
     }
 
     #[test]

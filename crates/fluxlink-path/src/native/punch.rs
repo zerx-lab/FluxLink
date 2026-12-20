@@ -21,7 +21,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::{
-    Dialed, NativeEndpoint, NativeError, NativeSession, bounded, quarantine_transport, unix_time,
+    Admission, Dialed, NativeEndpoint, NativeError, NativeSession, bounded, quarantine_transport,
+    unix_time,
 };
 use crate::{PathError, PeerPair, ProtocolVersion, SessionAuthorization, rpk_sni_for_peer};
 
@@ -90,10 +91,35 @@ impl State {
     }
 
     pub(super) async fn next_accept(&self) -> Option<Incoming> {
-        self.accept.lock().await.recv().await
+        loop {
+            let available = self.routes.available.notified();
+            {
+                let mut queues = self.routes.queues.lock().ok()?;
+                let Queues {
+                    races,
+                    accepts,
+                    closed,
+                } = &mut *queues;
+                if *closed {
+                    return None;
+                }
+                if let Some(index) = accepts
+                    .iter()
+                    .position(|request| !races.contains_key(&canonical(request.remote_address())))
+                {
+                    return accepts.remove(index);
+                }
+            }
+            available.await;
+        }
     }
 
-    fn register(&self, addresses: &[SocketAddr]) -> (Registration, mpsc::Receiver<Incoming>) {
+    fn register(
+        &self,
+        addresses: &[SocketAddr],
+        remote: PeerId,
+        ticket: &SignedTicket,
+    ) -> (Registration, mpsc::Receiver<Admission>) {
         let id = self.routes.next_race.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(MAX_PARALLEL);
         if let Ok(mut queues) = self.routes.queues.lock() {
@@ -211,9 +237,34 @@ async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Du
             }));
         }
     }
-    if let Err(error) = routes.accepts.try_send(incoming) {
-        match error {
-            TrySendError::Full(incoming) | TrySendError::Closed(incoming) => incoming.ignore(),
+    if let Ok(mut queues) = routes.queues.lock() {
+        queues.closed = true;
+        routes.available.notify_waiters();
+    }
+}
+
+fn queued_race(routes: &Routes) -> Option<Incoming> {
+    let mut queues = routes.queues.lock().ok()?;
+    let index = queues.accepts.iter().position(|request| {
+        queues
+            .races
+            .contains_key(&canonical(request.remote_address()))
+    })?;
+    queues.accepts.remove(index)
+}
+
+fn deliver(routes: &Routes, address: SocketAddr, mut admission: Admission) {
+    if let Ok(queues) = routes.queues.lock()
+        && let Some(list) = queues.races.get(&address)
+    {
+        for route in list {
+            if route.remote != admission.remote || route.signature != admission.ticket.signature {
+                continue;
+            }
+            admission = match route.sender.try_send(admission) {
+                Ok(()) => return,
+                Err(TrySendError::Full(request) | TrySendError::Closed(request)) => request,
+            };
         }
     }
     super::close_denied(&admission.connection, &NativeError::Quarantine);
@@ -382,7 +433,7 @@ impl NativeEndpoint {
         }
         let expected = auth.check(unix_time()?, self.guards.policy.as_ref())?;
         selected.truncate(state.reserve(expected, selected.len())?);
-        let (registration, incoming) = state.register(&accepted);
+        let (registration, incoming) = state.register(&selected, remote, expected);
         let listening = async {
             self.open_mappings(state, &auth, &mut selected).await?;
             self.listen_candidates(state, &auth, expected, &mut selected, incoming)

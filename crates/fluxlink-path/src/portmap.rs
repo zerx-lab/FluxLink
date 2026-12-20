@@ -63,7 +63,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn portmap_discovery_config_builds_igd_and_crab_nat_options() {
+    fn portmap_discovery_config_builds_igd_and_crab_nat_options()
+    -> Result<(), Box<dyn std::error::Error>> {
         let cfg = PortMapDiscoveryConfig {
             ip_version: GatewayIpVersion::V6,
             ..PortMapDiscoveryConfig::default()

@@ -402,3 +402,27 @@ async fn manage(connection: &Connection, registry: &Shared) -> Result<(), Servic
         send.finish().map_err(|_| ServiceError::Transport)?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_close_distinguishes_timeout_capacity_and_rejection()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            close_code(&registration_error(&NativeError::AuthorizationTimeout)),
+            OBSERVER_TIMEOUT
+        );
+        assert_eq!(
+            AppErrorCode::from_u32(close_code(&registration_error(&NativeError::ListenerBusy)))
+                .ok_or("unknown busy code")?,
+            AppErrorCode::Unavailable
+        );
+        assert_eq!(
+            close_code(&registration_error(&NativeError::Quarantine)),
+            AppErrorCode::PolicyDenied.as_u32()
+        );
+        Ok(())
+    }
+}

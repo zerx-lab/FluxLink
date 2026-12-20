@@ -319,7 +319,13 @@ impl NativeEndpoint {
             Box::new(guarded),
             runtime,
         )?;
-        let punch = punch_sender.map(|sender| punch::State::new(sender, &endpoint));
+        let punch = punch_sender.map(|sender| {
+            punch::State::new(
+                sender,
+                &endpoint,
+                Duration::from_millis(config.quarantine.auth_timeout_ms.into()),
+            )
+        });
         Ok(Self {
             endpoint,
             identity,
@@ -477,7 +483,13 @@ impl NativeEndpoint {
                 .await
                 .ok_or(PathError::StaleConnection)?,
         };
-        self.admit(incoming, None).await
+        self.guards.require_udp()?;
+        let admission = Admission::read(
+            incoming,
+            Duration::from_millis(self.config.quarantine.auth_timeout_ms.into()),
+        )
+        .await?;
+        self.admit(admission).await
     }
 
     // A relay responder already has an allocation ticket before the inner client arrives.
@@ -490,14 +502,15 @@ impl NativeEndpoint {
             .await
     }
 
-    async fn admit(
-        &self,
-        incoming: noq::Incoming,
-        expected: Option<(PeerId, &SignedTicket)>,
-    ) -> Result<NativeSession, NativeError> {
-        self.guards.require_udp()?;
-        let connection = handshake(incoming.accept()?).await?;
-        let deadline = self.auth_deadline()?;
+    async fn admit(&self, admission: Admission) -> Result<NativeSession, NativeError> {
+        let Admission {
+            connection,
+            deadline,
+            remote,
+            version,
+            mut send,
+            ticket,
+        } = admission;
         let exchange = async {
             let peers = PeerPair {
                 initiator: remote,
@@ -597,6 +610,52 @@ impl NativeEndpoint {
         connection.set_receive_window(VarInt::from_u32(BUSINESS_WINDOW));
         connection.set_max_concurrent_bi_streams(VarInt::from_u32(BUSINESS_STREAMS));
         Ok(())
+    }
+}
+
+// A quarantined stream-zero request. Only the selected listener may authorize
+// the complete ticket, grant stream credit and acknowledge it.
+struct Admission {
+    connection: Connection,
+    deadline: Instant,
+    remote: PeerId,
+    version: ProtocolVersion,
+    send: SendStream,
+    ticket: SignedTicket,
+}
+
+impl Admission {
+    async fn read(incoming: noq::Incoming, timeout: Duration) -> Result<Self, NativeError> {
+        let connection = handshake(incoming.accept()?).await?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(NativeError::Clock)?;
+        let read = async {
+            let version = ProtocolVersion::from_quic(&connection, PROTOCOL_VERSION)?;
+            let remote = authenticated_peer(&connection)?;
+            let (send, ticket) = ticket_only(&connection, async {
+                let (send, mut recv) = connection.accept_bi().await?;
+                require_stream_zero(&recv)?;
+                let ticket = SignedTicket::decode(&recv.read_to_end(TICKET_LIMIT).await?)?;
+                Ok((send, ticket))
+            })
+            .await?;
+            Ok((version, remote, send, ticket))
+        };
+        match bounded(deadline, NativeError::AuthorizationTimeout, read).await {
+            Ok((version, remote, send, ticket)) => Ok(Self {
+                connection,
+                deadline,
+                remote,
+                version,
+                send,
+                ticket,
+            }),
+            Err(error) => {
+                close_denied(&connection, &error);
+                Err(error)
+            }
+        }
     }
 }
 
