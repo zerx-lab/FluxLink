@@ -138,6 +138,40 @@ mod tests {
     use super::{UplinkBudget, UplinkError, udp_egress_bytes};
 
     #[test]
+    fn failed_send_spends_exactly_the_attempted_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let quota = NonZeroU64::new(100).ok_or("nonzero quota")?;
+        let budget = UplinkBudget::new(quota, quota);
+        let now = Instant::now();
+        let failed = budget.try_send_with_clock::<()>(
+            75,
+            || now,
+            || Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into())),
+        )?;
+        assert!(
+            matches!(failed, Poll::Ready(Err(e)) if e.kind() == std::io::ErrorKind::BrokenPipe)
+        );
+        let retry = budget.try_send_with_clock(100, || now, || Poll::Ready(Ok(())));
+        assert!(
+            matches!(retry, Err(UplinkError::Wait(delay)) if delay == Duration::from_millis(750))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn udp_cost_rejects_zero_segments_and_overflow() -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(udp_egress_bytes(1, Some(0), false, 0), None);
+        assert_eq!(udp_egress_bytes(1, None, true, usize::MAX), None);
+        assert_eq!(udp_egress_bytes(2, Some(1), false, usize::MAX / 2), None);
+        assert_eq!(udp_egress_bytes(usize::MAX, None, false, 0), None);
+        let largest = usize::MAX.checked_sub(28).ok_or("IPv4 overhead")?;
+        assert_eq!(
+            udp_egress_bytes(largest, None, false, 0),
+            Some(u64::try_from(usize::MAX)?)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn concurrent_senders_share_credit_and_batch_overhead() -> Result<(), Box<dyn std::error::Error>>
     {
         let rate = NonZeroU64::new(100).ok_or("nonzero rate")?;

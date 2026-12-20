@@ -456,7 +456,8 @@ mod tests {
     }
 
     #[test]
-    fn default_policy_filters_virtual_ula_and_rfc8981_deprecated_ipv6() {
+    fn default_policy_filters_virtual_ula_and_rfc8981_deprecated_ipv6()
+    -> Result<(), Box<dyn std::error::Error>> {
         let policy = DefaultNetworkPolicy;
 
         let eth0 = InterfaceInfo {
@@ -573,10 +574,14 @@ mod tests {
     }
 
     #[test]
-    fn collect_local_interfaces_respects_default_policy_invariants() {
+    fn collect_local_interfaces_respects_default_policy_invariants()
+    -> Result<(), Box<dyn std::error::Error>> {
         let ifaces = collect_local_interfaces(&DefaultNetworkPolicy);
         for iface in ifaces {
-            assert!(iface.is_up);
+            iface
+                .is_up
+                .then_some(())
+                .ok_or_else(|| format!("down interface returned: {}", iface.name))?;
             assert_eq!(iface.kind, InterfaceKind::Physical);
             for addr in iface.addrs {
                 match addr {
