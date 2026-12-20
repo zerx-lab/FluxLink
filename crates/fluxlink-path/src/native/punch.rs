@@ -220,6 +220,30 @@ impl Drop for Registration {
     }
 }
 
+// Only the dispatcher appends, so deadlines are ordered even when a consumer
+// takes an entry from the middle. Remove under the same lock as next_accept(),
+// then release noq's DCID without holding the queue lock.
+fn expire_accepts(routes: &Routes) -> Option<Instant> {
+    loop {
+        let mut queues = routes.queues.lock().ok()?;
+        if queues.races.is_empty() {
+            return None;
+        }
+        let index = queues.accepts.iter().position(|entry| {
+            !queues
+                .races
+                .contains_key(&canonical(entry.request.remote_address()))
+        })?;
+        let expires = queues.accepts.get(index)?.expires;
+        if expires > Instant::now() {
+            return Some(expires);
+        }
+        let entry = queues.accepts.remove(index)?;
+        drop(queues);
+        entry.request.ignore();
+    }
+}
+
 async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Duration) {
     let mut pending = Vec::new();
     loop {
