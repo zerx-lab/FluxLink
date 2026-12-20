@@ -35,7 +35,7 @@ struct Active {
     ticket_keys: HashMap<String, VerifyingKey>,
     direct: Arc<RendezvousTable>,
     direct_time: i64,
-    waiting: HashMap<TicketId, Waiting>,
+    waiting: Pending,
     // A sender is removed together with the corresponding session, waking both peers.
     controls: HashMap<RelaySessionId, watch::Sender<()>>,
 }
@@ -184,6 +184,7 @@ impl Drop for Registration {
             active.controls.remove(&id);
         } else if active
             .waiting
+            .tickets
             .get(&self.ticket)
             .is_some_and(|w| Arc::ptr_eq(&w.slot, &self.slot))
         {
@@ -252,7 +253,7 @@ impl Registry {
                 // Even an error can be an authenticated gap: stop forwarding immediately.
                 active.reconcile_controls();
                 let observed = active.table.last_observed_time();
-                active.waiting.retain(|_, w| {
+                active.waiting.retain(|w| {
                     active
                         .table
                         .policy()
@@ -279,7 +280,7 @@ impl Registry {
             instance: active.instance,
             sequence: active.table.policy().last_sequence(),
             active_sessions: active.table.len() as u64,
-            pending_peers: active.waiting.len().saturating_add(direct) as u64,
+            pending_peers: active.waiting.tickets.len().saturating_add(direct) as u64,
             policy_current: active.table.policy().ensure_current(observed).is_ok(),
         })
     }
@@ -323,7 +324,7 @@ impl Registry {
                     .map_err(|_| ServiceError::Unavailable)?,
             ),
             direct_time: now,
-            waiting: HashMap::new(),
+            waiting: Pending::default(),
             controls: HashMap::new(),
         };
         active.register(ticket_key)?;
@@ -420,12 +421,13 @@ impl Active {
     fn expire_waiting(&mut self) {
         let observed = self.table.last_observed_time();
         if self.table.policy().ensure_current(observed).is_err() {
-            self.waiting.clear();
+            self.waiting.tickets.clear();
+            self.waiting.counts.clear();
         } else {
             // Policy updates check all directives synchronously. Between updates only
             // time and cancellation can invalidate a parked peer's authorization.
             self.waiting
-                .retain(|_, w| !w.reply.is_closed() && w.ticket.payload.expires_at > observed);
+                .retain(|w| !w.reply.is_closed() && w.ticket.payload.expires_at > observed);
         }
     }
 
@@ -465,6 +467,7 @@ impl Active {
             // but never let an unrelated ticket with the same ID evict a waiter.
             if self
                 .waiting
+                .tickets
                 .get(&p.ticket_id)
                 .is_some_and(|other| other.party.peer != peer && other.ticket == *ticket)
             {
@@ -478,19 +481,8 @@ impl Active {
     fn join(&mut self, waiting: Waiting, now: i64) -> Result<(), ServiceError> {
         let p = &waiting.ticket.payload;
         let ticket_id = p.ticket_id;
-        let Some(other) = self.waiting.get(&ticket_id) else {
-            if self.waiting.len() >= MAX_PENDING
-                || self
-                    .waiting
-                    .values()
-                    .filter(|w| w.party.peer == waiting.party.peer)
-                    .count()
-                    >= MAX_PENDING_PER_PEER
-            {
-                return Err(ServiceError::Unavailable);
-            }
-            self.waiting.insert(ticket_id, waiting);
-            return Ok(());
+        let Some(other) = self.waiting.tickets.get(&ticket_id) else {
+            return self.waiting.park(waiting);
         };
         if waiting.party.peer == other.party.peer
             || waiting.party.addr == other.party.addr

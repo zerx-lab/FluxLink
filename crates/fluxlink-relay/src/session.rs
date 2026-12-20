@@ -108,7 +108,14 @@ impl Session {
                     .saturating_mul(1000),
                 bytes_forwarded: self.forwarded,
                 outcome,
-                reason: None,
+                reason: match outcome {
+                    RelayAuditOutcome::Expired => Some("ticket_expired"),
+                    RelayAuditOutcome::RejectedRevoked => Some("policy_denied"),
+                    RelayAuditOutcome::QuotaExhausted => Some("quota_exhausted"),
+                    RelayAuditOutcome::RejectedReplay => Some("sequence_replay"),
+                    RelayAuditOutcome::RejectedAuth => Some("unauthorized"),
+                    RelayAuditOutcome::Attached | RelayAuditOutcome::ForwardedClosed => None,
+                },
             });
         }
     }
@@ -272,11 +279,7 @@ impl RelaySessionTable {
     fn expire_tickets(&mut self, now: i64) {
         for id in self.ledger.expired_sessions(now).flatten() {
             if let Some(session) = self.sessions.remove(&id) {
-                session.audit(
-                    self.audit.as_deref(),
-                    now,
-                    RelayAuditOutcome::RejectedReplay,
-                );
+                session.audit(self.audit.as_deref(), now, RelayAuditOutcome::Expired);
             }
         }
     }
@@ -293,17 +296,18 @@ impl RelaySessionTable {
     }
 
     /// Verify an unpaired candidate without allocating IDs or reserving capacity.
-    /// Like `attach`, this observes the clock and retires expired tickets.
+    /// Like `attach_directional`, this observes the clock and retires expired tickets.
     /// The authenticated peer and its role must be checked by the control adapter.
-    /// `attach` checks the ticket again after both peers have arrived.
+    /// `attach_directional` checks the ticket again after both peers have arrived.
     pub fn validate_candidate(
         &mut self,
         ticket: &SignedTicket,
         trusted_key: &VerifyingKey,
         now: i64,
     ) -> Result<(), RelayError> {
-        self.check_candidate(ticket, trusted_key, now)?;
-        self.ledger.check_capacity(&ticket.payload)
+        self.check_candidate(ticket, trusted_key, now)
+            .and_then(|_| self.ledger.check_capacity(&ticket.payload))
+            .inspect_err(|err| self.audit_rejection(ticket, err))
     }
 
     fn check_candidate(
@@ -342,6 +346,7 @@ impl RelaySessionTable {
         self.attach_inner(ticket, trusted_key, req, None, now)
     }
 
+    /// Resolve `trusted_key` by the ticket's key ID in the local trust store.
     /// Use four independent exporter keys. The request keys authenticate peer-to-relay
     /// traffic; `outbound` signs relay-to-peer frames in the order `[a, b]`.
     pub fn attach_directional(
@@ -355,24 +360,21 @@ impl RelaySessionTable {
         self.attach_inner(ticket, trusted_key, req, Some(&outbound), now)
     }
 
-    fn attach_inner(
+    fn reserve_pair(
         &mut self,
-        ticket: SignedTicket,
+        ticket: &SignedTicket,
         trusted_key: &VerifyingKey,
         req: &SessionAttachRequest,
-        outbound: Option<&[[u8; 32]; 2]>,
+        [out_a, out_b]: &[[u8; 32]; 2],
         now: i64,
     ) -> Result<(RelaySessionId, RelaySessionId), RelayError> {
-        let now = self.check_candidate(&ticket, trusted_key, now)?;
+        self.check_candidate(ticket, trusted_key, now)?;
         if !ticket.payload.matches_peers(req.peer_a, req.peer_b) {
             return Err(RelayError::Unauthorized);
         }
-        let (in_a, in_b) = (&req.hop_key_a, &req.hop_key_b);
-        let (out_a, out_b) = match outbound {
-            Some([a, b]) if independent_keys(&[in_a, in_b, a, b]) => (a, b),
-            None if independent_keys(&[in_a, in_b]) => (in_a, in_b),
-            _ => return Err(RelayError::Unauthorized),
-        };
+        if !independent_keys(&[&req.hop_key_a, &req.hop_key_b, out_a, out_b]) {
+            return Err(RelayError::Unauthorized);
+        }
         if self.len() >= self.max_sessions {
             return Err(RelayError::SessionTableFull {
                 capacity: self.max_sessions,
@@ -390,15 +392,6 @@ impl RelaySessionTable {
         // Final fallible admission step, before publishing either hop.
         self.ledger.reserve(&ticket.payload, a)?;
         self.next_id = last;
-        let session = Session {
-            started: now,
-            forwarded: 0,
-            ticket,
-            a: Hop::new(a, req.peer_a, req.addr_a, *in_a, *out_a),
-            b: Hop::new(b, req.peer_b, req.addr_b, *in_b, *out_b),
-        };
-        session.audit(self.audit.as_deref(), now, RelayAuditOutcome::Attached);
-        self.sessions.insert(a, session);
         Ok((a, b))
     }
 
@@ -494,7 +487,7 @@ impl RelaySessionTable {
         let (ticket_id, expiry) = (p.ticket_id, p.expires_at);
         // Policy updates synchronously evict every affected session. Only time changes between updates.
         if now >= expiry {
-            self.close_with(id, RelayAuditOutcome::RejectedReplay);
+            self.close_with(id, RelayAuditOutcome::Expired);
             return Err(RelayError::TicketExpired {
                 expires_at: expiry,
                 now,

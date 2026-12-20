@@ -100,6 +100,7 @@ struct Event {
     bytes: u64,
     duration: u64,
     outcome: RelayAuditOutcome,
+    reason: Option<&'static str>,
 }
 
 impl AuditSink for Audit {
@@ -111,6 +112,7 @@ impl AuditSink for Audit {
             bytes: entry.bytes_forwarded,
             duration: entry.duration_ms,
             outcome: entry.outcome,
+            reason: entry.reason,
         };
         if self.events.try_send(event).is_err() {
             self.failed.send_replace(true);
@@ -128,13 +130,14 @@ fn write_audit(
     while let Some(event) = events.blocking_recv() {
         writeln!(
             output,
-            "audit trace={:032x} ticket={:032x} app={} bytes={} duration_ms={} outcome={:?}",
+            "audit trace={:032x} ticket={:032x} app={} bytes={} duration_ms={} outcome={:?} reason={}",
             u128::from_be_bytes(event.trace),
             u128::from_be_bytes(event.ticket),
             event.app,
             event.bytes,
             event.duration,
-            event.outcome
+            event.outcome,
+            event.reason.unwrap_or("-")
         )?;
     }
     let message = summary.blocking_recv().map_err(io::Error::other)?;
@@ -275,8 +278,8 @@ mod tests {
             app_id: 3,
             bytes_forwarded: 42,
             duration_ms: 500,
-            outcome: RelayAuditOutcome::ForwardedClosed,
-            reason: None,
+            outcome: RelayAuditOutcome::Expired,
+            reason: Some("ticket_expired"),
         });
         let server = RelayServer::new(
             config,
@@ -298,7 +301,7 @@ mod tests {
         reader.read_to_string(&mut log)?;
         let (before, after) = log.split_once("shutdown forwarded=").ok_or("no summary")?;
         assert!(before.contains(
-            "trace=01010101010101010101010101010101 ticket=02020202020202020202020202020202 app=3 bytes=42 duration_ms=500 outcome=ForwardedClosed"
+            "trace=01010101010101010101010101010101 ticket=02020202020202020202020202020202 app=3 bytes=42 duration_ms=500 outcome=Expired reason=ticket_expired"
         ));
         assert_eq!(after.trim(), "0 dropped=0 refused=0");
 

@@ -13,8 +13,10 @@ pub enum RelayAuditOutcome {
     RejectedAuth,
     /// Rejected or terminated due to `RevocationStore` match.
     RejectedRevoked,
-    /// Rejected due to sequence replay or expired ticket.
+    /// Rejected due to sequence replay.
     RejectedReplay,
+    /// Ticket reached the end of its validity interval.
+    Expired,
 }
 
 /// Structured relay audit event correlating relay activity with control-plane tickets.
@@ -32,8 +34,8 @@ pub struct RelayAuditRecord {
     pub duration_ms: u64,
     /// Outcome classification.
     pub outcome: RelayAuditOutcome,
-    /// Optional reason detail.
-    pub reason: Option<String>,
+    /// Stable reason code, never copied from ticket or policy text.
+    pub reason: Option<&'static str>,
 }
 
 /// Pluggable relay observability/audit output sink (JSON logs, `OTel`, or host pipeline).

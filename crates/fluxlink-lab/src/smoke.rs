@@ -170,7 +170,7 @@ pub fn run_cross_crate_contract_smoke() -> Result<(), Box<dyn std::error::Error>
     let (header, inner) = RelayHeader::decode_frame(&frame)?;
     if forwarded_to != b_addr
         || header.session_id != sid_b.0
-        || !header.verify_hop_tag(&key_b, inner)
+        || !header.verify_hop_tag(&outbound_b, inner)
     {
         return Err("relay forwarded to unexpected peer address".into());
     }
@@ -334,7 +334,13 @@ mod tests {
             Err(XferError::MappingRevoked)
         );
         assert_eq!(task.publish(), Err(XferError::MappingRevoked));
+        #[cfg(unix)]
         task.discard()?;
+        #[cfg(not(unix))]
+        {
+            assert!(matches!(task.discard(), Err(XferError::Io { .. })));
+            std::fs::remove_file(directory.join("stage"))?;
+        }
         let mut fresh = DownloadTask::create(
             DownloadSnapshot {
                 epoch: 2,

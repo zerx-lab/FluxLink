@@ -9,6 +9,7 @@ use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, TicketId, TicketPayload,
 };
 
+const OUTBOUND: [[u8; 32]; 2] = [[51; 32], [68; 32]];
 const A: PeerId = PeerId([1; 32]);
 const B: PeerId = PeerId([2; 32]);
 const CONTENT: ContentId = ContentId {
@@ -119,7 +120,7 @@ fn direct_grants_cannot_activate_or_attach_to_a_relay() -> Result<(), Box<dyn st
         Err(RelayError::Unauthorized)
     );
     assert_eq!(
-        relay.attach(grant, &key, &request(), 1500),
+        relay.attach_directional(grant, &key, &request(), OUTBOUND, 1500),
         Err(RelayError::Unauthorized)
     );
     assert!(relay.is_empty());
@@ -132,7 +133,7 @@ fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
     let signer = SigningKey::from_bytes(&[7; 32]);
     let key = signer.verifying_key();
     let mut table = table(&signer, 1)?;
-    let (a, b) = table.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, b) = table.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     assert_ne!(a, b);
     let rebound = "127.0.0.1:20002".parse()?;
     let forged = RelayHeader::seal_frame(&[255; 32], a.0, 1, &[192; 1200])?;
@@ -155,7 +156,7 @@ fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
     assert_eq!(dst, ADDRESS_B);
     let (header, inner) = RelayHeader::decode_frame(&frame)?;
     assert_eq!(header.session_id, b.0);
-    assert!(header.verify_hop_tag(&[34; 32], inner));
+    assert!(header.verify_hop_tag(&[68; 32], inner));
     assert_eq!(inner, &[192; 1200]);
     assert_eq!(
         table.route_datagram(&packet, rebound, 1500),
@@ -174,7 +175,7 @@ fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
     assert_eq!(table.route_datagram(&back, ADDRESS_B, 1501)?.0, rebound);
     table.close(b);
     assert_eq!(
-        table.attach(ticket(&signer, 1), &key, &request(), 1501),
+        table.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1501),
         Err(RelayError::QuotaExhausted {
             remaining: 0,
             requested: 1
@@ -191,7 +192,7 @@ impl AuditSink for Records {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(RelayAuditRecord { reason: None, ..*e });
+            .push(RelayAuditRecord { ..*e });
     }
 }
 
@@ -203,9 +204,9 @@ fn peer_limit_and_audit_survive_reconnect() -> Result<(), Box<dyn std::error::Er
     let mut relay = table(&signer, 1)?;
     relay.set_per_peer_ledger_limit(std::num::NonZeroUsize::MIN);
     relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
-    let (id, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (id, _) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     relay.close(id);
-    let (id, _) = relay.attach(ticket(&signer, 2), &key, &request(), 1501)?;
+    let (id, _) = relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1501)?;
     let frame = RelayHeader::seal_frame(&[17; 32], id.0, u32::MAX, &[192; 12])?;
     relay.route_datagram(&frame, ADDRESS_A, 1500)?;
     relay.confirm_control_path(id, A, ADDRESS_A, 1, 1501)?;
@@ -215,10 +216,10 @@ fn peer_limit_and_audit_survive_reconnect() -> Result<(), Box<dyn std::error::Er
     ));
     relay.close(id);
     assert_eq!(
-        relay.attach(ticket(&signer, 3), &key, &request(), 1501),
+        relay.attach_directional(ticket(&signer, 3), &key, &request(), OUTBOUND, 1501),
         Err(RelayError::PeerLedgerFull { capacity: 1 })
     );
-    relay.attach(ticket(&signer, 2), &key, &request(), 1501)?;
+    relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1501)?;
     let lock = records.lock().map_err(|_| "audit lock")?;
     assert!(
         lock.iter()
@@ -239,7 +240,7 @@ fn admission_reserves_capacity_and_reconnect_preserves_billed_bytes()
     let mut empty = ticket(&signer, 3).payload;
     empty.relay_quota_bytes = 0;
     assert_eq!(
-        relay.attach(
+        relay.attach_directional(
             SignedTicket::sign("issuer".into(), empty, &signer),
             &key,
             &request(),
@@ -250,27 +251,27 @@ fn admission_reserves_capacity_and_reconnect_preserves_billed_bytes()
             requested: 1
         })
     );
-    let (a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, _) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     assert_eq!(
-        relay.attach(ticket(&signer, 1), &key, &request(), 1500),
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500),
         Err(RelayError::TicketInUse)
     );
     assert_eq!(
-        relay.attach(ticket(&signer, 2), &key, &request(), 1500),
+        relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1500),
         Err(RelayError::LedgerCapacityExceeded { capacity: 1 })
     );
     assert_eq!(relay.len(), 1);
     assert_eq!(relay.charged_tickets(), 0);
     relay.close(a);
-    let (b, _) = relay.attach(ticket(&signer, 2), &key, &request(), 1500)?;
+    let (b, _) = relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1500)?;
     let packet = RelayHeader::seal_frame(&[17; 32], b.0, 1, &[192; 1200])?;
     relay.route_datagram(&packet, ADDRESS_A, 1501)?;
     relay.close(b);
     assert_eq!(
-        relay.attach(ticket(&signer, 1), &key, &request(), 1501),
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1501),
         Err(RelayError::LedgerCapacityExceeded { capacity: 1 })
     );
-    let (c, _) = relay.attach(ticket(&signer, 2), &key, &request(), 1501)?;
+    let (c, _) = relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1501)?;
     let packet = RelayHeader::seal_frame(&[17; 32], c.0, 1, &[192; 1200])?;
     relay.route_datagram(&packet, ADDRESS_A, 1501)?;
     let extra = RelayHeader::seal_frame(&[17; 32], c.0, 2, &[192])?;
@@ -284,7 +285,7 @@ fn admission_reserves_capacity_and_reconnect_preserves_billed_bytes()
     assert!(relay.is_empty());
     let mut fresh = ticket(&signer, 1).payload;
     fresh.expires_at = 1550;
-    relay.attach(
+    relay.attach_directional(
         SignedTicket::sign("issuer".into(), fresh, &signer),
         &key,
         &request(),
@@ -300,7 +301,7 @@ fn eviction_and_resync_return_unused_reservations() -> Result<(), Box<dyn std::e
     let key = signer.verifying_key();
     let mut relay = RelaySessionTable::new(target(), [1; 16], 1, 1, 8, 1)?;
     relay.apply_policy_envelope(policy(&signer, 1, 1, None), &key, 1500)?;
-    relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     assert_eq!(
         relay.apply_policy_envelope(
             policy(&signer, 2, 1, Some(PolicyTarget::Mapping([1; 16]))),
@@ -309,7 +310,7 @@ fn eviction_and_resync_return_unused_reservations() -> Result<(), Box<dyn std::e
         )?,
         1
     );
-    relay.attach(ticket(&signer, 2), &key, &request(), 1501)?;
+    relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1501)?;
     assert_eq!(
         relay.apply_policy_envelope(policy(&signer, 4, 1, None), &key, 1502),
         Err(RelayError::PolicyGap)
@@ -327,7 +328,7 @@ fn eviction_and_resync_return_unused_reservations() -> Result<(), Box<dyn std::e
         &signer,
     );
     relay.apply_policy_envelope(snapshot, &key, 1502)?;
-    relay.attach(ticket(&signer, 3), &key, &request(), 1502)?;
+    relay.attach_directional(ticket(&signer, 3), &key, &request(), OUTBOUND, 1502)?;
     assert_eq!(relay.len(), 1);
     Ok(())
 }
@@ -339,20 +340,20 @@ fn restart_signature_and_expiry_are_admission_boundaries() -> Result<(), Box<dyn
     let key = signer.verifying_key();
     let mut restarted = table(&signer, 2)?;
     assert_eq!(
-        restarted.attach(ticket(&signer, 1), &key, &request(), 1500),
+        restarted.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500),
         Err(RelayError::Unauthorized)
     );
     let mut relay = table(&signer, 1)?;
     let mut bad = ticket(&signer, 1);
     bad.payload.app_id = 8;
     assert!(matches!(
-        relay.attach(bad, &key, &request(), 1500),
+        relay.attach_directional(bad, &key, &request(), OUTBOUND, 1500),
         Err(RelayError::Proto(_))
     ));
     let mut p = ticket(&signer, 1).payload;
     p.flags = TicketFlags::ALLOW_PEER_RELAY;
     assert_eq!(
-        relay.attach(
+        relay.attach_directional(
             SignedTicket::sign("issuer".into(), p, &signer),
             &key,
             &request(),
@@ -360,18 +361,18 @@ fn restart_signature_and_expiry_are_admission_boundaries() -> Result<(), Box<dyn
         ),
         Err(RelayError::Unauthorized)
     );
-    let (a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, _) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     let data = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[192])?;
     assert!(matches!(
         relay.route_datagram(&data, ADDRESS_A, 1540),
         Err(RelayError::TicketExpired { .. })
     ));
     assert_eq!(
-        relay.attach(ticket(&signer, 1), &key, &request(), 1501),
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1501),
         Err(RelayError::ClockRollback)
     );
     assert_eq!(
-        relay.attach(ticket(&signer, 1), &key, &request(), 1560),
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1560),
         Err(RelayError::PolicyUnavailable)
     );
     Ok(())
@@ -383,8 +384,8 @@ fn mapping_freeze_spares_mirror_and_content_revoke_stops_both()
     let signer = SigningKey::from_bytes(&[7; 32]);
     let key = signer.verifying_key();
     let mut relay = table(&signer, 1)?;
-    relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
-    let (b, _) = relay.attach(ticket(&signer, 2), &key, &request(), 1500)?;
+    relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
+    let (b, _) = relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1500)?;
     assert_eq!(
         relay.apply_policy_envelope(
             policy(&signer, 2, 1, Some(PolicyTarget::Mapping([1; 16]))),
@@ -395,7 +396,7 @@ fn mapping_freeze_spares_mirror_and_content_revoke_stops_both()
     );
     assert!(
         relay
-            .attach(ticket(&signer, 1), &key, &request(), 1501)
+            .attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1501)
             .is_err()
     );
     let data = RelayHeader::seal_frame(&[17; 32], b.0, 1, &[192])?;
@@ -411,7 +412,7 @@ fn mapping_freeze_spares_mirror_and_content_revoke_stops_both()
     assert!(relay.is_empty());
     assert!(
         relay
-            .attach(ticket(&signer, 2), &key, &request(), 1504)
+            .attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1504)
             .is_err()
     );
     Ok(())
@@ -425,7 +426,7 @@ fn expired_policy_cannot_resurrect_a_longer_lived_session() -> Result<(), Box<dy
     let mut relay = table(&signer, 1)?;
     let mut payload = ticket(&signer, 1).payload;
     payload.expires_at = 1700;
-    let (a, _) = relay.attach(
+    let (a, _) = relay.attach_directional(
         SignedTicket::sign("issuer".into(), payload, &signer),
         &key,
         &request(),
@@ -477,7 +478,7 @@ fn in_place_routes_both_hops_and_shares_replay_and_exact_quota()
     let signer = SigningKey::from_bytes(&[7; 32]);
     let key = signer.verifying_key();
     let mut relay = table(&signer, 1)?;
-    let (a, b) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, b) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     assert!(relay.contains_session(a));
     assert!(relay.contains_session(b));
     assert!(!relay.contains_session(RelaySessionId(0)));
@@ -516,7 +517,7 @@ fn in_place_routes_both_hops_and_shares_replay_and_exact_quota()
     );
     assert_eq!(
         buf.as_slice(),
-        RelayHeader::seal_frame(&[34; 32], b.0, 5, &[192; 1200])?.as_ref()
+        RelayHeader::seal_frame(&[68; 32], b.0, 5, &[192; 1200])?.as_ref()
     );
     relay.confirm_control_path(a, A, rebound, 1, 1501)?;
     assert_eq!(
@@ -531,7 +532,7 @@ fn in_place_routes_both_hops_and_shares_replay_and_exact_quota()
     );
     assert_eq!(
         buf.as_slice(),
-        RelayHeader::seal_frame(&[17; 32], a.0, 5, &[64; 1200])?.as_ref()
+        RelayHeader::seal_frame(&[51; 32], a.0, 5, &[64; 1200])?.as_ref()
     );
     rejected_in_place(
         &mut relay,
@@ -612,6 +613,8 @@ fn directional_attach_rejects_key_reuse_and_reflected_frames()
     );
 
     let response = RelayHeader::seal_frame(&req.hop_key_b, b.0, 1, &[192; 1200])?;
+    let (inbound, body) = RelayHeader::decode_frame(&response)?;
+    assert!(!inbound.verify_hop_tag(&out_b, body));
     let (dst, frame) = relay.route_datagram(&response, ADDRESS_B, 1500)?;
     assert_eq!(dst, ADDRESS_A);
     let (header, inner) = RelayHeader::decode_frame(&frame)?;
@@ -691,7 +694,7 @@ fn candidate_does_not_reserve_or_bypass_pairing_and_revocation()
         },
     ] {
         assert_eq!(
-            relay.attach(ticket(&signer, 1), &key, &req, 1500),
+            relay.attach_directional(ticket(&signer, 1), &key, &req, OUTBOUND, 1500),
             Err(RelayError::Unauthorized)
         );
     }
@@ -705,7 +708,7 @@ fn candidate_does_not_reserve_or_bypass_pairing_and_revocation()
         Err(RelayError::Revoked { .. })
     ));
     assert!(matches!(
-        relay.attach(candidate, &key, &request(), 1501),
+        relay.attach_directional(candidate, &key, &request(), OUTBOUND, 1501),
         Err(RelayError::Revoked { .. })
     ));
     assert!(relay.is_empty());
@@ -729,7 +732,7 @@ fn rejected_candidate_sets_the_clock_floor_for_validation_and_attach()
         );
     }
     assert_eq!(
-        relay.attach(candidate, &key, &request(), 1539),
+        relay.attach_directional(candidate, &key, &request(), OUTBOUND, 1539),
         Err(RelayError::TicketExpired {
             expires_at: 1540,
             now: 1540,
@@ -756,7 +759,7 @@ fn admission_retires_and_audits_expired_policy_before_rejecting_a_ticket()
         let mut payload = ticket(&signer, 1).payload;
         payload.expires_at = 1560;
         let grant = SignedTicket::sign("issuer".into(), payload, &signer);
-        let (id, _) = relay.attach(grant, &key, &request(), 1500)?;
+        let (id, _) = relay.attach_directional(grant, &key, &request(), OUTBOUND, 1500)?;
         let frame = RelayHeader::seal_frame(&[17; 32], id.0, 1, &[192; 8])?;
         relay.route_datagram(&frame, ADDRESS_A, 1501)?;
         let candidate = ticket(&signer, 2);
@@ -770,12 +773,17 @@ fn admission_retires_and_audits_expired_policy_before_rejecting_a_ticket()
         assert_eq!(relay.charged_tickets(), 0);
         relay.shutdown();
         let events = records.lock().map_err(|_| "audit lock")?;
-        let [attached, closed] = events.as_slice() else {
-            return Err("expected exactly one attachment and one policy eviction".into());
+        let [attached, closed, rejected] = events.as_slice() else {
+            return Err("expected attachment, policy eviction and rejection".into());
         };
         assert_eq!(attached.outcome, RelayAuditOutcome::Attached);
         assert_eq!(closed.outcome, RelayAuditOutcome::RejectedRevoked);
         assert_eq!(closed.bytes_forwarded, 8);
+        assert_eq!(closed.reason, Some("policy_denied"));
+        assert_eq!(rejected.outcome, RelayAuditOutcome::RejectedAuth);
+        assert_eq!(rejected.reason, Some("policy_unavailable"));
+        assert_eq!(rejected.ticket_id, TicketId([2; 16]));
+        assert_eq!((rejected.bytes_forwarded, rejected.duration_ms), (0, 0));
     }
     Ok(())
 }
@@ -809,7 +817,7 @@ fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
         payload.expires_at = expires_at;
         SignedTicket::sign("issuer".into(), payload, &signer)
     };
-    let (a, b) = relay.attach(other_ticket(2, 1510), &key, &other, 1500)?;
+    let (a, b) = relay.attach_directional(other_ticket(2, 1510), &key, &other, OUTBOUND, 1500)?;
     let frame = RelayHeader::seal_frame(&other.hop_key_a, a.0, 1, &[64; 12])?;
     relay.route_datagram(&frame, other.addr_a, 1501)?;
     let fresh = other_ticket(3, 1540);
@@ -826,7 +834,7 @@ fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
     assert!(!relay.contains_session(b));
     assert_eq!(relay.charged_tickets(), 1);
     relay.validate_candidate(&fresh, &key, 1510)?;
-    relay.attach(fresh, &key, &other, 1510)?;
+    relay.attach_directional(fresh, &key, &other, OUTBOUND, 1510)?;
     relay.close(b);
     assert_eq!(relay.prune(1510)?, 0);
     {
@@ -835,7 +843,8 @@ fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
         let start = events.next().ok_or("missing attach")?;
         assert_eq!(start.outcome, RelayAuditOutcome::Attached);
         let end = events.next().ok_or("missing expiry")?;
-        assert_eq!(end.outcome, RelayAuditOutcome::RejectedReplay);
+        assert_eq!(end.outcome, RelayAuditOutcome::Expired);
+        assert_eq!(end.reason, Some("ticket_expired"));
         assert_eq!(end.bytes_forwarded, 12);
         assert_eq!(end.duration_ms, 10_000);
         assert!(events.next().is_none());
@@ -844,7 +853,7 @@ fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
     // A reconnect needs no new ledger slot, but cannot recover spent quota.
     let reconnect = ticket(&signer, 1);
     relay.validate_candidate(&reconnect, &key, 1510)?;
-    let (next, _) = relay.attach(reconnect, &key, &request(), 1510)?;
+    let (next, _) = relay.attach_directional(reconnect, &key, &request(), OUTBOUND, 1510)?;
     let frame = RelayHeader::seal_frame(&[17; 32], next.0, 1, &[64; 1200])?;
     relay.route_datagram(&frame, ADDRESS_A, 1510)?;
     assert_eq!(
@@ -869,8 +878,8 @@ fn shutdown_audits_once_and_reconnect_cannot_spend_the_same_bytes_twice()
     let mut relay = table(&signer, 1)?;
     let records = Arc::new(Mutex::new(Vec::new()));
     relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
-    let (a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
-    let (_, b) = relay.attach(ticket(&signer, 2), &key, &request(), 1500)?;
+    let (a, _) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
+    let (_, b) = relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1500)?;
     let frame = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[64; 1200])?;
     relay.route_datagram_in_place(&mut frame.to_vec(), ADDRESS_A, 1502)?;
     relay.shutdown();
@@ -892,7 +901,7 @@ fn shutdown_audits_once_and_reconnect_cannot_spend_the_same_bytes_twice()
     }
     let (new_a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1502)?;
     assert_ne!(new_a, a);
-    relay.attach(ticket(&signer, 3), &key, &request(), 1502)?;
+    relay.attach_directional(ticket(&signer, 3), &key, &request(), OUTBOUND, 1502)?;
     rejected_in_place(
         &mut relay,
         &frame,
@@ -923,13 +932,13 @@ fn full_table_retries_keep_live_tickets_until_the_exact_deadline()
     let key = signer.verifying_key();
     let mut relay = RelaySessionTable::new(target(), [1; 16], 1, 1, 1, 1)?;
     relay.apply_policy_envelope(policy(&signer, 1, 1, None), &key, 1500)?;
-    let (a, b) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, b) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     let mut payload = ticket(&signer, 2).payload;
     payload.expires_at = 1550;
     let candidate = SignedTicket::sign("issuer".into(), payload, &signer);
     for now in [1538, 1539, 1539] {
         assert_eq!(
-            relay.attach(ticket(&signer, 3), &key, &request(), now),
+            relay.attach_directional(ticket(&signer, 3), &key, &request(), OUTBOUND, now),
             Err(RelayError::SessionTableFull { capacity: 1 })
         );
         assert!(relay.contains_session(b));
@@ -938,7 +947,7 @@ fn full_table_retries_keep_live_tickets_until_the_exact_deadline()
         relay.validate_candidate(&ticket(&signer, 1), &key, 1539),
         Err(RelayError::TicketInUse)
     );
-    let (next, _) = relay.attach(candidate, &key, &request(), 1540)?;
+    let (next, _) = relay.attach_directional(candidate, &key, &request(), OUTBOUND, 1540)?;
     assert!(!relay.contains_session(a));
     assert!(!relay.contains_session(b));
     assert!(relay.contains_session(next));
@@ -975,7 +984,7 @@ fn final_complete_pair_never_wraps_or_aliases_a_retired_session()
     let key = signer.verifying_key();
     let mut relay = table(&signer, 1)?;
     relay.next_id = u32::MAX.saturating_sub(3);
-    let (a, b) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, b) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     assert_eq!(a.0, u32::MAX.saturating_sub(2));
     assert_eq!(b.0, u32::MAX.saturating_sub(1));
     assert!(relay.contains_session(b));
@@ -983,7 +992,7 @@ fn final_complete_pair_never_wraps_or_aliases_a_retired_session()
     relay.close(b);
     assert!(!relay.contains_session(a));
     assert_eq!(
-        relay.attach(ticket(&signer, 2), &key, &request(), 1500),
+        relay.attach_directional(ticket(&signer, 2), &key, &request(), OUTBOUND, 1500),
         Err(RelayError::SessionTableFull { capacity: 8 })
     );
     assert!(relay.is_empty());
@@ -997,7 +1006,7 @@ fn only_authenticated_expired_policy_advances_the_resync_floors()
     let signer = SigningKey::from_bytes(&[7; 32]);
     let key = signer.verifying_key();
     let mut relay = table(&signer, 1)?;
-    let (a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (a, _) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     let snapshot = |sequence, min_policy_epoch, issued_at, expires_at| {
         PolicyEnvelope::sign(
             PolicyRevision {
@@ -1053,7 +1062,7 @@ fn every_governance_scope_evicts_active_sessions() -> Result<(), Box<dyn std::er
         None,
     ] {
         let mut relay = table(&signer, 1)?;
-        relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
         let epoch = if scope.is_none() { 6 } else { 1 };
         assert_eq!(
             relay.apply_policy_envelope(policy(&signer, 2, epoch, scope), &key, 1501)?,
@@ -1061,7 +1070,7 @@ fn every_governance_scope_evicts_active_sessions() -> Result<(), Box<dyn std::er
         );
         assert!(
             relay
-                .attach(ticket(&signer, 1), &key, &request(), 1501)
+                .attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1501)
                 .is_err()
         );
     }
