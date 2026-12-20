@@ -525,6 +525,120 @@ async fn imported_index_is_not_a_trust_anchor() -> TestResult {
 }
 
 #[tokio::test]
+async fn external_leases_report_range_limit_until_released() -> TestResult {
+    let net = Network::new().await?;
+    let mut task = net.files.task("blocked", &net.a.watch, net.binding)?;
+    let mut leases = (0..256)
+        .map(|_| task.begin_range(0, 1))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut swarm = Swarm::new(&mut task, options(0))?;
+    let mut origin = |request| net.files.origin(request, Duration::ZERO);
+    assert!(matches!(
+        timeout(LIMIT, swarm.next(&mut origin)).await?,
+        Err(SwarmError::Task(XferError::RangeLimit))
+    ));
+    drop(leases.pop());
+    let (_, index) = compute_outboard(&net.files.read("origin")?)?;
+    let progress = timeout(LIMIT, swarm.next(&mut origin))
+        .await??
+        .ok_or("missing origin request")?
+        .commit(&index)?;
+    assert!(matches!(progress, Progress::Committed(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn saturated_downloads_leave_the_last_gap_for_origin() -> TestResult {
+    let net = Network::new().await?;
+    let audit = Audit::default();
+    let link = Exchange::new(&net.a.session, &audit)?;
+    let mut task = net.files.task("blocked", &net.a.watch, net.binding)?;
+    let (_, index) = compute_outboard(&net.files.read("origin")?)?;
+    let first = task.begin_range(0, 4)?;
+    let block = net.files.origin(*first.request(), Duration::ZERO).await?;
+    task.commit_origin(&first, block.revision, &block.data, &index)?;
+    // Poll real range reads up to their first I/O wait and hold their permits.
+    let mut pending = Vec::new();
+    for _ in 0..32 {
+        let mut read = Box::pin(fetch_range(&net.a.session, task.begin_range(4, 1)?));
+        assert!(
+            read.as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        pending.push(read);
+    }
+    assert!(matches!(
+        fetch_range(&net.a.session, task.begin_range(4, 1)?).await,
+        Err(StreamError::Busy)
+    ));
+    let mut swarm = Swarm::new(&mut task, options(0))?;
+    swarm.offer(&link, all())?;
+    let mut origin = |request| net.files.origin(request, Duration::ZERO);
+    let progress = timeout(LIMIT, swarm.next(&mut origin))
+        .await??
+        .ok_or("missing origin fallback")?
+        .commit(&index)?;
+    assert!(matches!(progress, Progress::Committed(c) if c.start_group == 4 && c.group_count == 4));
+    assert_eq!(swarm.contribution().peer_failures, 0);
+    drop(pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn isolated_sessions_do_not_consume_active_peer_slots() -> TestResult {
+    let healthy = Network::new().await?;
+    let mut peers = Vec::new();
+    for byte in 40..56 {
+        peers.push(Network::with_responder([byte; 32]).await?);
+    }
+    let audit = Audit::default();
+    let links = peers
+        .iter()
+        .map(|net| Exchange::new(&net.a.session, &audit))
+        .collect::<Result<Vec<_>, _>>()?;
+    let good = Exchange::new(&healthy.a.session, &audit)?;
+    let mut task = healthy
+        .files
+        .task("receiver", &healthy.a.watch, healthy.binding)?;
+    let mut swarm = Swarm::new(&mut task, options(0))?;
+    let data = healthy.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    for (link, net) in links.iter().zip(&peers) {
+        swarm.offer(link, all())?;
+        let (pending, sent) = timeout(LIMIT, async {
+            tokio::join!(swarm.next_peer(), send_corrupt(net, &data))
+        })
+        .await?;
+        sent?;
+        let progress = pending?.ok_or("missing corrupt response")?.commit(&index)?;
+        assert!(matches!(progress, Progress::Retry { error, .. } if error.should_penalize_peer()));
+        swarm.disconnect(link.remote());
+    }
+    swarm.offer(&good, all())?;
+    for link in &links {
+        assert!(matches!(swarm.follow(link), Err(SwarmError::Offer)));
+    }
+    Ok(())
+}
+
+async fn send_corrupt(net: &Network, data: &[u8]) -> TestResult {
+    let (_, index) = compute_outboard(data)?;
+    let mut stream = net.b.session.accept_bi().await?;
+    let wire = stream
+        .read_to_end(fluxlink_xfer::RANGE_REQUEST_WIRE_LEN)
+        .await?;
+    let request = fluxlink_xfer::RangeRequest::decode(&wire)?;
+    let mut reply = fluxlink_xfer::encode_validated_range(data, &index, &request)?
+        .try_into_mut()
+        .map_err(|_| "shared reply")?;
+    *reply.last_mut().ok_or("empty verified range")? ^= 1;
+    stream.write_all(&reply).await?;
+    stream.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn bad_bao_leaf_isolates_only_the_sender_and_reassigns_work() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;

@@ -648,10 +648,14 @@ impl<'a> DownloadTask<'a> {
             return Err(XferError::Published);
         }
         drop(self.lifetime);
-        stage_metadata(&self.staged, &self.staging_path)?;
-        drop(self.staged);
-        fs::remove_file(self.staging_path)?;
-        Ok(())
+        #[cfg(unix)]
+        return remove_stage(self.staged, &self.staging_path);
+        #[cfg(not(unix))]
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot verify staging file identity for removal",
+        )
+        .into())
     }
 
     fn stop(&mut self, reason: Stop) {
@@ -909,6 +913,56 @@ fn check_stage(
         stop_epoch(status, Stop::LocalDataChanged);
         return Err(XferError::LocalDataChanged);
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn remove_stage(staged: File, path: &Path) -> Result<(), XferError> {
+    stage_metadata(&staged, path)?;
+    drop(staged);
+    fs::remove_file(path)?;
+    Ok(())
+}
+
+// Serialize the namespace change and terminal transition with stop_epoch.
+// Verification and policy callbacks must run outside the status write lock.
+fn publish_verified(
+    status: &watch::Sender<Status>,
+    stage: &Path,
+    destination: &Path,
+) -> Result<(), XferError> {
+    let mut result = Ok(());
+    status.send_if_modified(|state| {
+        result = state
+            .check()
+            .and_then(|()| fs::rename(stage, destination).map_err(Into::into));
+        if result.is_err() {
+            return false;
+        }
+        state.stop = Some(Stop::Published);
+        true
+    });
+    result
+}
+
+#[test]
+fn partial_policy_revocation_wins_at_the_rename_boundary() -> Result<(), Box<dyn std::error::Error>>
+{
+    // Interleave a previously started seed policy check after the publisher's
+    // final check. An attempted rename of the empty path would return Io.
+    let status = watch::Sender::new(Status {
+        finalizing: true,
+        stop: None,
+    });
+    finish_policy_check(&status, Ok(()))?;
+    assert_eq!(
+        finish_policy_check(&status, Err(XferError::MappingRevoked)),
+        Err(XferError::MappingRevoked)
+    );
+    assert_eq!(
+        publish_verified(&status, Path::new(""), Path::new("")),
+        Err(XferError::MappingRevoked)
+    );
     Ok(())
 }
 

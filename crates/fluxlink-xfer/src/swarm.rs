@@ -248,8 +248,11 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     /// `NoSource`, not completion. Call `next` to resume origin assistance.
     pub async fn next_peer(&mut self) -> Result<Option<Pending<'_, 's, 'guard>>, SwarmError> {
         self.flights.retain(|flight| flight.peer.is_some());
-        self.drive(|swarm| {
-            if swarm.flights.is_empty() && !swarm.peers.values().any(Source::listening) {
+        self.drive(|swarm, waiting_for_slot| {
+            if !waiting_for_slot
+                && swarm.flights.is_empty()
+                && !swarm.peers.values().any(Source::listening)
+            {
                 return Err(SwarmError::NoSource);
             }
             Ok(())
@@ -355,7 +358,10 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                     request: *lease.request(),
                     start,
                     response: Box::pin(async move {
-                        let response = Response::Peer(link, fetch_range(link.session, lease).await);
+                        let response = Response::Peer(
+                            link,
+                            fetch_reserved(link.session, lease, Some(slot)).await,
+                        );
                         (start.elapsed(), response)
                     }),
                 });
