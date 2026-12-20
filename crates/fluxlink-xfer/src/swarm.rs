@@ -19,7 +19,7 @@ use fluxlink_proto::ticket::PeerId;
 use tokio::time::sleep;
 
 use crate::availability::Availability;
-use crate::stream::{PeerResponse, StreamError, fetch_range};
+use crate::stream::{PeerResponse, StreamError, download_slot, fetch_reserved};
 use crate::{
     CHUNK_GROUP_SIZE_BYTES, CommittedRange, DownloadTask, MAX_RANGE_GROUPS, RangeLease,
     RangeRequest, XferError,
@@ -186,12 +186,12 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         }
         let peer = link.remote();
         if let Some(source) = self.peers.get_mut(&peer) {
-            if source.isolated || !std::ptr::eq(link, source.link) {
+            if !std::ptr::eq(link, source.link) {
                 return Err(SwarmError::Offer);
             }
             source.refresh(window)?;
         } else {
-            if self.peers.len() >= MAX_PEERS {
+            if self.peers.len() >= MAX_PEERS || !self.task.admits_peer(peer) {
                 return Err(SwarmError::Offer);
             }
             let mut source = Source::new(link);
@@ -210,6 +210,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         if link.binding != self.task.snapshot().binding
             || link.session.ticket().is_err()
             || self.peers.contains_key(&peer)
+            || !self.task.admits_peer(peer)
             || self.peers.len() >= MAX_PEERS
         {
             return Err(SwarmError::Offer);
@@ -224,9 +225,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     /// scheduler; prior integrity isolation survives disconnect and reconnection.
     pub fn disconnect(&mut self, peer: PeerId) {
         self.flights.retain(|flight| flight.peer != Some(peer));
-        if self.peers.get(&peer).is_some_and(|source| !source.isolated) {
-            self.peers.remove(&peer);
-        }
+        self.peers.remove(&peer);
     }
 
     /// Poll every active source concurrently. A shorter peer timeout does not
@@ -240,7 +239,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         F: FnMut(RangeRequest) -> Fut,
         Fut: Future<Output = io::Result<OriginBlock>> + Send + 's,
     {
-        self.drive(|swarm| swarm.fill_origin(origin)).await
+        self.drive(|swarm, _| swarm.fill_origin(origin)).await
     }
 
     /// Transfer only from authorized peers. Cancel any outstanding origin read,
@@ -260,7 +259,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
 
     async fn drive(
         &mut self,
-        mut supplement: impl FnMut(&mut Self) -> Result<(), SwarmError>,
+        mut supplement: impl FnMut(&mut Self, bool) -> Result<(), SwarmError>,
     ) -> Result<Option<Pending<'_, 's, 'guard>>, SwarmError> {
         // Consume a queued advertisement before claiming any origin interval.
         // One window per peer bounds the work even under continuous updates.
@@ -277,8 +276,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         .await;
         loop {
             self.recheck()?;
-            self.fill_peers()?;
-            supplement(self)?;
+            let waiting_for_slot = self.fill_peers()?;
+            supplement(self, waiting_for_slot)?;
             let ready = poll_fn(|cx| {
                 let mut done = None;
                 self.flights.retain_mut(|flight| {
@@ -322,7 +321,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             .inspect_err(|_| self.flights.clear())
     }
 
-    fn fill_peers(&mut self) -> Result<(), SwarmError> {
+    // Return true when a usable hint is waiting for process-wide capacity.
+    fn fill_peers(&mut self) -> Result<bool, SwarmError> {
         let edges_only = self.task.near_confirmed_limit();
         for direct in [true, false] {
             for source in self.peers.values() {
@@ -337,9 +337,15 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                 ) else {
                     continue;
                 };
+                // Never reserve the last gap (or start a hedge timer) for a
+                // transfer that cannot run. The origin can claim it immediately.
+                let Some(slot) = download_slot() else {
+                    return Ok(true);
+                };
                 let lease = match claim(self.task, &span) {
                     Ok(lease) => lease,
-                    Err(XferError::RangeLimit | XferError::RangeOverlap) => continue,
+                    Err(XferError::RangeLimit) if !self.flights.is_empty() => break,
+                    Err(XferError::RangeOverlap) => continue,
                     Err(error) => return Err(error.into()),
                 };
                 let link = source.link;
@@ -355,7 +361,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                 });
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     fn fill_origin<F, Fut>(&mut self, origin: &mut F) -> Result<(), SwarmError>
@@ -370,7 +376,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         {
             let lease = match claim(self.task, &span) {
                 Ok(lease) => lease,
-                Err(XferError::RangeLimit | XferError::RangeOverlap) => return Ok(()),
+                Err(XferError::RangeLimit) if !self.flights.is_empty() => return Ok(()),
+                Err(XferError::RangeOverlap) => return Ok(()),
                 Err(error) => return Err(error.into()),
             };
             let request = *lease.request();
@@ -446,7 +453,13 @@ impl Pending<'_, '_, '_> {
                             StreamError::Busy | StreamError::Xfer(XferError::StaleRange)
                         );
                         if !local_retry {
-                            source.failed(&error);
+                            if error.should_penalize_peer() {
+                                owner.task.isolate_peer(link.remote());
+                                owner.disconnect(link.remote());
+                                link.bad_proof();
+                            } else {
+                                source.failed();
+                            }
                             owner.contribution.peer_failures =
                                 owner.contribution.peer_failures.saturating_add(1);
                         }

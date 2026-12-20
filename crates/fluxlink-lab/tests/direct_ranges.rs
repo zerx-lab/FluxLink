@@ -230,6 +230,18 @@ impl Direct {
         )?)
     }
 
+    fn discard(&self, task: DownloadTask<'_>) -> TestResult {
+        #[cfg(unix)]
+        task.discard()?;
+        #[cfg(not(unix))]
+        {
+            assert!(matches!(task.discard(), Err(XferError::Io { .. })));
+            fs::remove_file(self.scratch.0.join("stage"))?;
+        }
+        assert!(!self.scratch.0.join("stage").try_exists()?);
+        Ok(())
+    }
+
     async fn fetch(&self, lease: RangeLease) -> TestResult<PeerResponse> {
         let request = *lease.request();
         let (response, served) = timeout(LIMIT, async {
@@ -307,7 +319,7 @@ async fn same_root_other_mapping_and_cancelled_lease_send_no_request() -> TestRe
         timeout(LIMIT, fetch_range(&link.downloader, wrong)).await?,
         Err(StreamError::Xfer(XferError::BindingMismatch))
     ));
-    other.discard()?;
+    link.discard(other)?;
 
     let mut task = link.task(link.binding)?;
     let cancelled = task.begin_range(1, 1)?;
@@ -322,11 +334,11 @@ async fn same_root_other_mapping_and_cancelled_lease_send_no_request() -> TestRe
         timeout(LIMIT, fetch_range(&link.downloader, revoked)).await?,
         Err(StreamError::Xfer(XferError::StaleRange))
     ));
-    task.discard()?;
+    link.discard(task)?;
 
     let mut task = link.task(link.binding)?;
     let abandoned = task.begin_range(1, 1)?;
-    task.discard()?;
+    link.discard(task)?;
     assert!(matches!(
         timeout(LIMIT, fetch_range(&link.downloader, abandoned)).await?,
         Err(StreamError::Xfer(XferError::StaleRange))

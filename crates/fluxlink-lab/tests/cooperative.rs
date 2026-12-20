@@ -541,20 +541,7 @@ async fn bad_bao_leaf_isolates_only_the_sender_and_reassigns_work() -> TestResul
     )?;
     swarm.offer(&link, all())?;
     let mut origin = |request| net.files.origin(request, Duration::ZERO);
-    let corrupt = async {
-        let mut stream = net.b.session.accept_bi().await?;
-        let wire = stream
-            .read_to_end(fluxlink_xfer::RANGE_REQUEST_WIRE_LEN)
-            .await?;
-        let request = fluxlink_xfer::RangeRequest::decode(&wire)?;
-        let mut reply = fluxlink_xfer::encode_validated_range(&data, &index, &request)?
-            .try_into_mut()
-            .map_err(|_| "shared reply")?;
-        *reply.last_mut().ok_or("empty verified range")? ^= 1;
-        stream.write_all(&reply).await?;
-        stream.finish()?;
-        TestResult::Ok(())
-    };
+    let corrupt = send_corrupt(&net, &data);
     let (pending, sent) = timeout(LIMIT, async {
         tokio::join!(swarm.next(&mut origin), corrupt)
     })
@@ -567,6 +554,10 @@ async fn bad_bao_leaf_isolates_only_the_sender_and_reassigns_work() -> TestResul
         audit.bad_proofs.lock().map_err(|_| "proofs")?.as_slice(),
         &[link.remote()]
     );
+    drop(swarm);
+    let mut swarm = Swarm::new(&mut a, Options::default())?;
+    assert!(matches!(swarm.offer(&link, all()), Err(SwarmError::Offer)));
+    assert!(matches!(swarm.follow(&link), Err(SwarmError::Offer)));
     let recovered = swarm
         .next(&mut origin)
         .await?

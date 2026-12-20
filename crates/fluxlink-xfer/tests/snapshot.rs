@@ -83,6 +83,18 @@ impl Drop for Scratch {
     }
 }
 
+fn discard_stage(task: DownloadTask<'_>, stage: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(unix)]
+    task.discard()?;
+    #[cfg(not(unix))]
+    {
+        assert!(matches!(task.discard(), Err(XferError::Io { .. })));
+        fs::remove_file(stage)?;
+    }
+    assert!(!stage.try_exists()?);
+    Ok(())
+}
+
 fn write_at(path: &Path, offset: usize, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).open(path)?;
     file.seek(SeekFrom::Start(offset as u64))?;
@@ -268,7 +280,7 @@ fn source_version_change_invalidates_the_epoch_without_writing_replacement_bytes
     );
     assert_eq!(fs::read(&stage)?.last(), Some(&0));
     assert_eq!(old.publish(), Err(XferError::OriginChanged));
-    old.discard()?;
+    discard_stage(old, &stage)?;
 
     let stage = scratch.file("second-stage");
     let mut new = DownloadTask::create(
@@ -444,10 +456,10 @@ fn replaced_staging_entry_never_overwrites_an_existing_destination()
     assert_eq!(task.publish(), Err(XferError::FinalRootMismatch));
     assert_eq!(fs::read(&destination)?, b"previous");
     #[cfg(unix)]
-    {
-        assert_eq!(task.discard(), Err(XferError::FinalRootMismatch));
-        assert_eq!(fs::read(&stage)?, b"different");
-    }
+    assert_eq!(task.discard(), Err(XferError::FinalRootMismatch));
+    #[cfg(not(unix))]
+    assert!(matches!(task.discard(), Err(XferError::Io { .. })));
+    assert_eq!(fs::read(&stage)?, b"different");
     Ok(())
 }
 
@@ -527,7 +539,7 @@ fn final_check_rejects_late_growth_and_invalidates_the_snapshot_on_io_failure()
             assert_eq!(task.publish(), Err(XferError::FinalRootMismatch));
         }
         assert!(!destination.try_exists()?);
-        task.discard()?;
+        discard_stage(task, &stage)?;
     }
     Ok(())
 }
@@ -563,7 +575,7 @@ fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verifica
             .and_then(AppErrorCode::from_u32),
         Some(AppErrorCode::MappingRevoked)
     );
-    idle.discard()?;
+    discard_stage(idle, &stage)?;
     let mut writer = DownloadTask::create(
         snapshot,
         RootTrust::AuthenticatedRoot,
@@ -583,7 +595,7 @@ fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verifica
         writer.begin_range(0, 1),
         Err(XferError::MappingRevoked)
     ));
-    writer.discard()?;
+    discard_stage(writer, &stage)?;
 
     let check = OriginCheck {
         expected: data,
@@ -600,7 +612,7 @@ fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verifica
     publisher.commit_origin(&lease, snapshot.origin_revision, data, &outboard)?;
     assert_eq!(publisher.publish(), Err(XferError::MappingRevoked));
     assert!(!destination.exists());
-    publisher.discard()?;
+    discard_stage(publisher, &stage)?;
 
     let another = DownloadSnapshot {
         binding: ContentBinding {

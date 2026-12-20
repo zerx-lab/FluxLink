@@ -295,14 +295,26 @@ impl PeerResponse {
 /// cancels the request and releases the lease. Do not count bytes before commit.
 pub async fn fetch_range(
     session: &NativeSession,
+    lease: RangeLease,
+) -> Result<PeerResponse, StreamError> {
+    fetch_reserved(session, lease, None).await
+}
+
+pub(crate) fn download_slot() -> Option<SemaphorePermit<'static>> {
+    DOWNLOADS.try_acquire().ok()
+}
+
+pub(crate) async fn fetch_reserved(
+    session: &NativeSession,
     mut lease: RangeLease,
+    reserved: Option<SemaphorePermit<'static>>,
 ) -> Result<PeerResponse, StreamError> {
     if lease.is_cancelled() {
         return Err(XferError::StaleRange.into());
     }
     authorize(session, lease.binding())?;
     let limit = lease.request().max_response_bytes()?;
-    let slot = DOWNLOADS.try_acquire().map_err(|_| StreamError::Busy)?;
+    let slot = reserved.or_else(download_slot).ok_or(StreamError::Busy)?;
     let request = lease.request().encode();
     let exchange = async {
         let mut stream = session.open_bi().await?;

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -12,7 +12,7 @@ use bao_tree::io::sync::Outboard;
 use bytes::Bytes;
 use fluxlink_path::native::SessionCheck;
 use fluxlink_proto::control::ContentId;
-use fluxlink_proto::ticket::{ContentBinding, SignedTicket};
+use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket};
 use tokio::sync::watch;
 
 use crate::guard::{enforce_decision, enforce_download_policy};
@@ -25,6 +25,7 @@ use crate::{CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, RangeRequest, XferError
 
 const MAX_ACTIVE_RANGES: usize = 256;
 const MAX_CONFIRMED_SPANS: usize = 4096;
+const MAX_ISOLATED_PEERS: usize = 256;
 const SPAN_HEADROOM: usize = 64;
 
 /// An immutable task version selected by the host before any source is scheduled.
@@ -145,6 +146,7 @@ pub struct DownloadTask<'a> {
     // Each task instance has its own allocation, also used to reject foreign leases.
     active: Arc<AtomicUsize>,
     lifetime: TaskLifetime,
+    isolated: BTreeSet<PeerId>,
     // No file I/O or callback runs under the progress lock. Only the task mutates it.
     confirmed: watch::Sender<BTreeMap<u64, u64>>,
 }
@@ -338,9 +340,8 @@ impl<'a> DownloadTask<'a> {
             }
         } else if let Err(error) = staged.set_len(len) {
             // Only clean up the exclusive entry we created, never a replacement.
-            stage_metadata(&staged, &staging_path)?;
-            drop(staged);
-            fs::remove_file(&staging_path)?;
+            #[cfg(unix)]
+            remove_stage(staged, &staging_path)?;
             return Err(error.into());
         }
 
@@ -353,8 +354,20 @@ impl<'a> DownloadTask<'a> {
             destination_path,
             active: Arc::new(AtomicUsize::new(0)),
             lifetime: TaskLifetime(Arc::new(watch::Sender::new(Status::default()))),
+            isolated: BTreeSet::new(),
             confirmed: watch::Sender::new(BTreeMap::new()),
         })
+    }
+
+    // Fail closed for new admissions at capacity rather than evicting bad identities.
+    pub(crate) fn admits_peer(&self, peer: PeerId) -> bool {
+        self.isolated.len() < MAX_ISOLATED_PEERS && !self.isolated.contains(&peer)
+    }
+
+    pub(crate) fn isolate_peer(&mut self, peer: PeerId) {
+        if self.isolated.len() < MAX_ISOLATED_PEERS {
+            self.isolated.insert(peer);
+        }
     }
 
     /// Exact host-selected identity of this download generation.
@@ -607,8 +620,8 @@ impl<'a> DownloadTask<'a> {
             }
             return Err(error);
         }
-        fs::rename(&self.staging_path, &self.destination_path)?;
-        self.stop(Stop::Published);
+        publish_verified(&self.lifetime.0, &self.staging_path, &self.destination_path)?;
+        self.confirmed.send_modify(BTreeMap::clear);
         Ok(())
     }
 
@@ -628,6 +641,8 @@ impl<'a> DownloadTask<'a> {
     }
 
     /// Discards the private staged bytes for an abandoned, invalidated or revoked task.
+    /// On non-Unix platforms the host must clean up the private directory: file
+    /// length and modification time cannot establish the identity of an entry.
     pub fn discard(self) -> Result<(), XferError> {
         if matches!(self.lifetime.0.borrow().stop, Some(Stop::Published)) {
             return Err(XferError::Published);

@@ -5,7 +5,7 @@ use crate::availability::{AvailabilityError, receive};
 
 use super::{
     Availability, BTreeMap, CHUNK_GROUP_SIZE_BYTES, DownloadTask, Duration, Exchange, Flight,
-    Instant, Options, Range, RangeRequest, StreamError, SwarmError,
+    Instant, Options, Range, RangeRequest, SwarmError,
 };
 
 const HINT_LIFETIME: Duration = Duration::from_secs(10);
@@ -16,7 +16,6 @@ type NextHint<'s> =
 
 pub(super) struct Source<'s> {
     pub(super) link: &'s Exchange<'s>,
-    pub(super) isolated: bool,
     groups: Vec<Range<u64>>,
     sequence: Option<u64>,
     listener: Option<NextHint<'s>>,
@@ -28,7 +27,6 @@ impl<'s> Source<'s> {
     pub(super) fn new(link: &'s Exchange<'s>) -> Self {
         Self {
             link,
-            isolated: false,
             groups: Vec::new(),
             sequence: None,
             listener: None,
@@ -91,22 +89,16 @@ impl<'s> Source<'s> {
     }
 
     pub(super) fn ready(&self, flights: &[Flight<'_>]) -> bool {
-        !self.isolated
-            && !self.groups.is_empty()
+        !self.groups.is_empty()
             && self.updated.elapsed() < HINT_LIFETIME
             && !flights
                 .iter()
                 .any(|flight| flight.peer == Some(self.link.remote()))
     }
 
-    pub(super) fn failed(&mut self, error: &StreamError) {
+    pub(super) fn failed(&mut self) {
         // Do not retry a stale hint on every tick. A new advertisement is required.
         self.groups.clear();
-        if error.should_penalize_peer() {
-            self.isolated = true;
-            self.listener = None;
-            self.link.bad_proof();
-        }
     }
 
     pub(super) fn measured(&mut self, bytes: u64, elapsed: Duration) {

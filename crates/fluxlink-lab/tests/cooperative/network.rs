@@ -166,6 +166,10 @@ pub(crate) struct Network {
 
 impl Network {
     pub(crate) async fn new() -> TestResult<Self> {
+        Self::with_responder(B).await
+    }
+
+    pub(crate) async fn with_responder(seed: [u8; 32]) -> TestResult<Self> {
         let mut script = b"#!/bin/sh\n#".to_vec();
         script.resize(
             usize::try_from(CHUNK_GROUP_SIZE_BYTES.saturating_mul(7).saturating_add(97))?,
@@ -211,7 +215,7 @@ impl Network {
             Ok(Arc::new(guard))
         };
         let identity_a = Identity::from_seed(A)?;
-        let identity_b = Identity::from_seed(B)?;
+        let identity_b = Identity::from_seed(seed)?;
         let member = |peer: PeerId| Participant {
             app_id: 1,
             peer,

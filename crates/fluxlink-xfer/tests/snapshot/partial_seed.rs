@@ -177,7 +177,7 @@ fn candidate_roots_and_mismatched_indexes_cannot_seed() -> Result<(), Box<dyn st
         ));
     }
     let seed = task.partial_seed(index)?;
-    task.discard()?;
+    super::discard_stage(task, &scratch.file("stage"))?;
     assert_eq!(seed.available(), Err(XferError::StaleRange));
     Ok(())
 }
