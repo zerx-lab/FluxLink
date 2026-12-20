@@ -218,6 +218,16 @@ impl Directory {
         {
             return Err(GovernanceError::Duplicate);
         }
+        // Reserve a tombstone for every active mapping; retirement must never
+        // require evicting an old ID. Leave half the policy budget for other bans.
+        if self
+            .mappings
+            .len()
+            .saturating_add(self.retired_mappings.len())
+            >= MAX_REVOKED_TARGETS / 2
+        {
+            return Err(GovernanceError::Capacity);
+        }
         let stored = self
             .contents
             .entry(binding.content_id)
@@ -273,6 +283,12 @@ impl Directory {
     }
 
     fn targets(&self, rules: &mut Rules) {
+        rules.revoked.extend(
+            self.retired_mappings
+                .iter()
+                .copied()
+                .map(PolicyTarget::Mapping),
+        );
         for (&id, finding) in &self.contents {
             if rules.max_file_bytes.is_some_and(|max| id.total_bytes > max)
                 || rules
@@ -385,7 +401,8 @@ impl Directory {
         // A temporary clock step-back is not a policy denial; only revocation retires.
         for grant in self.live.values_mut() {
             if matches!(
-                self.policy.check_ticket(&grant.ticket, now),
+                self.policy
+                    .check_revocations(&grant.ticket.payload, &grant.ticket.key_id, now),
                 Err(PolicyError::Revoked { .. })
             ) {
                 grant.retired = true;

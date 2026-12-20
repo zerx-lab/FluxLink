@@ -49,47 +49,60 @@ impl Classification {
     /// A filename is deliberately not an input. `ContentStatus::Active` and independent
     /// origin verification are still required before this finding can be enrolled.
     pub fn inspect(data: &[u8], mime: Option<&str>) -> Result<Self, GovernanceError> {
-        let classes: &[FileClass] = if data.starts_with(b"MZ") || data.starts_with(b"\x7fELF") {
-            // Self-extracting archives and embedded payloads share these signatures.
-            &[
-                FileClass::Executable,
-                FileClass::Installer,
-                FileClass::Archive,
-            ]
+        // Risk classes include possible embedded payloads, not MIME aliases.
+        let executable: &[FileClass] = &[
+            FileClass::Executable,
+            FileClass::Installer,
+            FileClass::Archive,
+        ];
+        let (classes, types): (&[FileClass], &[&str]) = if data.starts_with(b"MZ") {
+            (
+                executable,
+                &[
+                    "application/vnd.microsoft.portable-executable",
+                    "application/x-msdownload",
+                    "application/x-executable",
+                ],
+            )
+        } else if data.starts_with(b"\x7fELF") {
+            (
+                executable,
+                &["application/x-elf", "application/x-executable"],
+            )
         } else if data.starts_with(b"#!") {
             // Interpreter scripts can unpack archives, for example makeself installers.
-            &[FileClass::Script, FileClass::Archive, FileClass::Installer]
+            (
+                &[FileClass::Script, FileClass::Archive, FileClass::Installer],
+                &["text/x-shellscript", "application/x-sh", "text/x-python"],
+            )
         } else if data.starts_with(b"%PDF-") {
             // PDF allows embedded files and scripts.
-            &[FileClass::Document, FileClass::Archive, FileClass::Script]
-        } else if data.starts_with(b"\x89PNG\r\n\x1a\n") {
-            if !png_complete(data) {
-                return Err(GovernanceError::Unclassified);
-            }
-            &[FileClass::Image]
-        } else if data.starts_with(b"\xff\xd8\xff") {
-            if !jpeg_complete(data) {
-                return Err(GovernanceError::Unclassified);
-            }
-            &[FileClass::Image]
-        } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
-            if !gif_complete(data) {
-                return Err(GovernanceError::Unclassified);
-            }
-            &[FileClass::Image]
-        } else if data.starts_with(b"fLaC") {
-            if !flac_metadata_complete(data) {
-                return Err(GovernanceError::Unclassified);
-            }
+            (
+                &[FileClass::Document, FileClass::Archive, FileClass::Script],
+                &["application/pdf"],
+            )
+        } else if data.starts_with(b"\x89PNG\r\n\x1a\n") && png_complete(data) {
+            (&[FileClass::Image], &["image/png"])
+        } else if data.starts_with(b"\xff\xd8\xff") && jpeg_complete(data) {
+            (&[FileClass::Image], &["image/jpeg"])
+        } else if (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) && gif_complete(data)
+        {
+            (&[FileClass::Image], &["image/gif"])
+        } else if data.starts_with(b"fLaC") && flac_metadata_complete(data) {
             // FLAC frames have no end marker, so appended payloads cannot be ruled out.
-            &[FileClass::Audio, FileClass::Archive]
+            (
+                &[FileClass::Audio, FileClass::Archive],
+                &["audio/flac", "audio/x-flac"],
+            )
         } else {
             return Err(GovernanceError::Unclassified);
         };
         if let Some(mime) = mime {
             let kind = mime.split_once(';').map_or(mime, |(kind, _)| kind).trim();
             if !kind.eq_ignore_ascii_case("application/octet-stream")
-                && !classes.iter().any(|&class| consistent(class, kind))
+                && !types
+                    .iter()
+                    .any(|expected| kind.eq_ignore_ascii_case(expected))
             {
                 return Err(GovernanceError::ConflictingEvidence);
             }
@@ -304,6 +317,15 @@ fn gif_complete(data: &[u8]) -> bool {
             _ => return false,
         }
     }
+}
+
+fn skip_palette(rest: &[u8], packed: u8) -> Option<&[u8]> {
+    let size = if packed & 0x80 == 0 {
+        0
+    } else {
+        6usize << (packed & 7)
+    };
+    rest.get(size..)
 }
 
 fn gif_sub_blocks(mut rest: &[u8]) -> Option<&[u8]> {

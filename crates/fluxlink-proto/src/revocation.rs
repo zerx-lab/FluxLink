@@ -273,3 +273,60 @@ fn update<T: Eq + std::hash::Hash>(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::RevocationEntry;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn delta_overflow_across_indexes_requires_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+        let key = SigningKey::from_bytes(&[17; 32]);
+        let signed = |sequence, base_sequence, entries| {
+            PolicyEnvelope::sign(
+                PolicyRevision {
+                    sequence,
+                    base_sequence,
+                    min_policy_epoch: 1,
+                    issued_at: 10,
+                    expires_at: 40,
+                },
+                entries,
+                "policy".into(),
+                &key,
+            )
+        };
+        let ban = |target| RevocationEntry {
+            target,
+            action: PolicyAction::Revoke,
+            reason: String::new(),
+        };
+        let entries = (0..u32::try_from(MAX_REVOKED_TARGETS)?)
+            .map(|id| ban(PolicyTarget::AppId(id)))
+            .collect();
+        let mut state = PolicyState::new(1, 1);
+        let public = key.verifying_key();
+        state.apply_verified_envelope(signed(1, None, entries), &public, 10)?;
+        let delta = signed(
+            2,
+            Some(1),
+            vec![ban(PolicyTarget::SigningKeyId("issuer".into()))],
+        );
+        assert_eq!(
+            state.apply_verified_envelope(delta, &public, 10),
+            Err(PolicyError::PolicyGap)
+        );
+        assert_eq!(
+            state.ensure_current(10),
+            Err(PolicyError::PolicyUnavailable)
+        );
+        assert_eq!(
+            state.apply_verified_envelope(signed(3, Some(2), vec![]), &public, 10),
+            Err(PolicyError::PolicyGap)
+        );
+        state.apply_verified_envelope(signed(3, None, vec![]), &public, 10)?;
+        state.check_issuer(1, "issuer", 10)?;
+        Ok(())
+    }
+}

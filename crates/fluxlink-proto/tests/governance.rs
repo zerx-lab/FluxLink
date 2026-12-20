@@ -340,8 +340,18 @@ fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
         Err(GovernanceError::Unclassified)
     ));
 
-    // Minimal valid PNG: signature followed by an empty IEND chunk.
-    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00IEND\xae\x42\x60\x82";
+    // One grayscale pixel with a zlib stream and chunk CRCs.
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\
+        \0\0\0\nIDATx\x9cc`\0\0\0\x02\0\x01H\xaf\xa4q\0\0\0\0IEND\xae\x42\x60\x82";
+    for (sample, mime) in [
+        (png.as_slice(), "image/jpeg"),
+        (b"%PDF-1.7\n", "application/zip"),
+    ] {
+        assert!(matches!(
+            Classification::inspect(sample, Some(mime)),
+            Err(GovernanceError::ConflictingEvidence)
+        ));
+    }
     let clean = Classification::inspect(png, Some("image/png"))?;
     assert!(clean.includes(FileClass::Image));
     let mut png_polyglot = png.to_vec();
@@ -368,6 +378,55 @@ fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
     for class in [FileClass::Document, FileClass::Archive, FileClass::Script] {
         assert!(pdf.includes(class));
     }
+    Ok(())
+}
+
+#[test]
+fn inspection_requires_image_structure_and_skips_global_palette()
+-> Result<(), Box<dyn std::error::Error>> {
+    let gif =
+        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+    assert!(Classification::inspect(gif, Some("image/gif"))?.includes(FileClass::Image));
+    let invalid: &[&[u8]] = &[
+        b"GIF89a\x01\0\x01\0\x80\0\0;",
+        b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xae\x42\x60\x82",
+        b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\0\0\0\0IEND\xae\x42\x60\x82",
+        b"\xff\xd8\xff\xd9",
+        b"\xff\xd8\xff\xda\0\x08\x01\x01\0\0\x3f\0\x3f\xff\xd9",
+        b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0\xff\xd9",
+    ];
+    for sample in invalid {
+        assert!(matches!(
+            Classification::inspect(sample, None),
+            Err(GovernanceError::Unclassified)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn flac_requires_streaminfo_and_frame_sync() -> Result<(), Box<dyn std::error::Error>> {
+    for (block, sync, valid) in [
+        (0x81, 0xf8, false),
+        (0x80, 0xfa, false),
+        (0x80, 0xf8, true),
+        (0x80, 0xf9, true),
+    ] {
+        let mut sample = b"fLaC".to_vec();
+        sample.extend_from_slice(&[block, 0, 0, 34]);
+        sample.extend_from_slice(&[0; 34]);
+        sample.extend_from_slice(&[0xff, sync, 0x19, 0x08, 0, 0, 0, 0, 0, 0, 0]);
+        let result = Classification::inspect(&sample, Some("audio/flac"));
+        if valid {
+            assert!(result?.includes(FileClass::Audio));
+        } else {
+            assert!(matches!(result, Err(GovernanceError::Unclassified)));
+        }
+    }
+    assert!(matches!(
+        Classification::inspect(b"fLaC\x80\0\0\0X", None),
+        Err(GovernanceError::Unclassified)
+    ));
     Ok(())
 }
 
@@ -509,6 +568,68 @@ fn clock_step_back_does_not_retire_a_healthy_grant() -> Result<(), Box<dyn std::
 }
 
 #[test]
+fn rollback_does_not_hide_a_temporary_ban() -> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    let ticket = host.directory.issue(
+        grant(host.original, 1, Route::Direct),
+        "issuer".into(),
+        &host.key,
+        NOW + 10,
+    )?;
+    let ticket = SignedTicket::decode(&ticket.encode())?;
+    let mut ban = Rules::default();
+    ban.revoked
+        .insert(PolicyTarget::Mapping(host.original.mapping_id));
+    host.publish(2, ban)?;
+    let receiver = host.publish(3, Rules::default())?;
+    receiver.check_binding(host.original, NOW + 11)?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, NOW + 11),
+        Err(PolicyError::Revoked { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn retirement_delta_and_snapshot_block_binding_without_ticket()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let mut receiver = host.publish(1, Rules::default())?;
+    receiver.check_binding(host.original, NOW)?;
+    host.directory.retire_mapping(host.original.mapping_id)?;
+    let revision = PolicyRevision {
+        sequence: 2,
+        base_sequence: Some(1),
+        min_policy_epoch: 1,
+        issued_at: NOW,
+        expires_at: EXPIRY,
+    };
+    let wire = host.directory.publish_delta(
+        Rules::default(),
+        revision,
+        "policy".into(),
+        &host.key,
+        NOW,
+    )?;
+    receiver.apply_verified_envelope(
+        PolicyEnvelope::decode(&wire)?,
+        &host.key.verifying_key(),
+        NOW,
+    )?;
+    for state in [receiver, host.publish(3, Rules::default())?] {
+        assert!(matches!(
+            state.check_binding(host.original, NOW),
+            Err(PolicyError::Revoked {
+                code: AppErrorCode::MappingRevoked,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
 fn retiring_a_mapping_withdraws_it_and_revokes_its_live_grants()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
@@ -518,6 +639,17 @@ fn retiring_a_mapping_withdraws_it_and_revokes_its_live_grants()
     host.publish(2, Rules::default())?
         .check_ticket(&ticket, NOW)?;
     host.directory.retire_mapping(binding.mapping_id)?;
+    for (data, url) in [
+        (EXE, "https://a.example/app.exe"),
+        (b"%PDF-1.7", "https://b.example/doc"),
+    ] {
+        let finding = Classification::inspect(data, None)?;
+        assert!(matches!(
+            host.directory
+                .enroll(&review(1, finding, &http(url, finding.content_id()))),
+            Err(GovernanceError::Duplicate)
+        ));
+    }
     assert!(matches!(
         host.directory.retire_mapping(binding.mapping_id),
         Err(GovernanceError::Ineligible)
