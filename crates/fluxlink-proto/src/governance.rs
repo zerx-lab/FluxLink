@@ -12,7 +12,7 @@ use crate::ProtoError;
 use crate::control::{
     ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
 };
-use crate::revocation::{PolicyError, PolicyState};
+use crate::revocation::{MAX_REVOKED_TARGETS, PolicyError, PolicyState};
 use crate::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -36,7 +36,7 @@ pub enum GovernanceError {
     SnapshotRequired,
     #[error("a mapping or an active ticket already has this ID")]
     Duplicate,
-    #[error("the active grant ledger is full")]
+    #[error("the grant or mapping ledger is full")]
     Capacity,
     #[error(transparent)]
     Policy(#[from] PolicyError),
@@ -165,6 +165,7 @@ struct LiveGrant {
 pub struct Directory {
     contents: BTreeMap<ContentId, Classification>,
     mappings: BTreeMap<[u8; 16], Mapping>,
+    retired_mappings: BTreeSet<[u8; 16]>,
     policy: PolicyState,
     published: BTreeSet<PolicyTarget>,
     dirty: bool,
@@ -198,6 +199,7 @@ impl Directory {
         Self {
             contents: BTreeMap::new(),
             mappings: BTreeMap::new(),
+            retired_mappings: BTreeSet::new(),
             policy: PolicyState::new(min_sequence, min_epoch),
             published: BTreeSet::new(),
             dirty: true,
@@ -211,7 +213,9 @@ impl Directory {
     /// second mirror cannot reclassify existing content or reuse an old mapping ID.
     pub fn enroll(&mut self, review: &Review<'_>) -> Result<ContentBinding, GovernanceError> {
         let (binding, source) = review.validate()?;
-        if self.mappings.contains_key(&binding.mapping_id) {
+        if self.mappings.contains_key(&binding.mapping_id)
+            || self.retired_mappings.contains(&binding.mapping_id)
+        {
             return Err(GovernanceError::Duplicate);
         }
         let stored = self
@@ -251,6 +255,7 @@ impl Directory {
             .mappings
             .remove(&mapping_id)
             .ok_or(GovernanceError::Ineligible)?;
+        self.retired_mappings.insert(mapping_id);
         let orphaned = !self.mappings.values().any(|other| other.id == mapping.id);
         if orphaned {
             self.contents.remove(&mapping.id);
@@ -306,11 +311,12 @@ impl Directory {
                 .collect();
         }
         let mut entries = Vec::new();
-        for target in targets.difference(&self.published) {
-            entries.push(entry(target, PolicyAction::Revoke));
-        }
+        // Free replaced targets first so a full ledger can rotate bans atomically.
         for target in self.published.difference(targets) {
             entries.push(entry(target, PolicyAction::Clear));
+        }
+        for target in targets.difference(&self.published) {
+            entries.push(entry(target, PolicyAction::Revoke));
         }
         entries
     }

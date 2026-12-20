@@ -114,46 +114,16 @@ const fn bit(class: FileClass) -> u16 {
     1_u16 << (class as u8)
 }
 
-fn consistent(class: FileClass, kind: &str) -> bool {
-    let types: &[&str] = match class {
-        FileClass::Executable => &[
-            "application/vnd.microsoft.portable-executable",
-            "application/x-msdownload",
-            "application/x-executable",
-            "application/x-elf",
-        ],
-        FileClass::Installer => &[
-            "application/vnd.microsoft.portable-executable",
-            "application/x-msdownload",
-            "application/x-msi",
-            "application/x-installer",
-        ],
-        FileClass::Script => &["text/x-shellscript", "application/x-sh", "text/x-python"],
-        FileClass::Archive => &[
-            "application/zip",
-            "application/x-zip-compressed",
-            "application/x-tar",
-            "application/gzip",
-            "application/x-gzip",
-            "application/x-7z-compressed",
-            "application/vnd.rar",
-            "application/x-rar-compressed",
-        ],
-        FileClass::Document => &["application/pdf"],
-        FileClass::Image => &["image/png", "image/jpeg", "image/gif"],
-        FileClass::Audio => &["audio/flac", "audio/x-flac"],
-        _ => &[],
-    };
-    types
-        .iter()
-        .any(|expected| kind.eq_ignore_ascii_case(expected))
-}
-
 /// A PNG container must end exactly at its `IEND` chunk.
 fn png_complete(data: &[u8]) -> bool {
-    let Some(mut rest) = data.get(8..) else {
+    if data.get(8..16) != Some(b"\0\0\0\rIHDR".as_slice()) {
+        return false;
+    }
+    // Signature plus the mandatory 13-byte IHDR and its framing.
+    let Some(mut rest) = data.get(33..) else {
         return false;
     };
+    let mut has_data = false;
     loop {
         let Some(header) = rest.get(..8) else {
             return false;
@@ -178,8 +148,11 @@ fn png_complete(data: &[u8]) -> bool {
             Some(rest) => rest,
             None => return false,
         };
-        if kind == b"IEND".as_slice() {
-            return len == 0 && rest.is_empty();
+        match kind {
+            b"IHDR" => return false,
+            b"IDAT" => has_data |= len != 0,
+            b"IEND" => return has_data && len == 0 && rest.is_empty(),
+            _ => {}
         }
     }
 }
@@ -189,6 +162,8 @@ fn jpeg_complete(data: &[u8]) -> bool {
     let Some(mut rest) = data.get(2..) else {
         return false;
     };
+    let mut has_frame = false;
+    let mut has_scan = false;
     loop {
         let Some(&byte) = rest.first() else {
             return false;
@@ -213,9 +188,9 @@ fn jpeg_complete(data: &[u8]) -> bool {
             None => return false,
         };
         match code {
-            0xD9 => return rest.is_empty(),
-            0x01 | 0xD0..=0xD7 | 0xD8 => continue,
-            0x00 => return false,
+            0xD9 => return has_scan && rest.is_empty(),
+            0x01 | 0xD0..=0xD7 => continue,
+            0x00 | 0xD8 => return false,
             _ => {}
         }
         let len = match rest
@@ -232,9 +207,19 @@ fn jpeg_complete(data: &[u8]) -> bool {
             Some(rest) => rest,
             None => return false,
         };
+        if matches!(code, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF) {
+            if len < 11 {
+                return false;
+            }
+            has_frame = true;
+        }
         if code != 0xDA {
             continue;
         }
+        if !has_frame || len < 8 {
+            return false;
+        }
+        let scan_start = rest.len();
         loop {
             let Some(pos) = rest.iter().position(|&byte| byte == 0xFF) else {
                 return false;
@@ -257,6 +242,10 @@ fn jpeg_complete(data: &[u8]) -> bool {
                     };
                 }
                 Some(_) => {
+                    if at.len() == scan_start {
+                        return false;
+                    }
+                    has_scan = true;
                     rest = at;
                     break;
                 }
@@ -268,7 +257,10 @@ fn jpeg_complete(data: &[u8]) -> bool {
 
 /// A GIF container must end exactly at its `0x3B` trailer block.
 fn gif_complete(data: &[u8]) -> bool {
-    let Some(mut rest) = data.get(13..) else {
+    let Some(&packed) = data.get(10) else {
+        return false;
+    };
+    let Some(mut rest) = data.get(13..).and_then(|rest| skip_palette(rest, packed)) else {
         return false;
     };
     loop {
@@ -297,14 +289,10 @@ fn gif_complete(data: &[u8]) -> bool {
                     Some(rest) => rest,
                     None => return false,
                 };
-                if packed & 0x80 != 0 {
-                    let size = 3usize << ((packed & 0x07) + 1);
-                    rest = match rest.get(size..) {
-                        Some(rest) => rest,
-                        None => return false,
-                    };
-                }
-                rest = match rest.get(1..) {
+                let Some(after_palette) = skip_palette(rest, packed) else {
+                    return false;
+                };
+                rest = match after_palette.get(1..) {
                     Some(rest) => rest,
                     None => return false,
                 };
@@ -333,6 +321,7 @@ fn flac_metadata_complete(data: &[u8]) -> bool {
     let Some(mut rest) = data.get(4..) else {
         return false;
     };
+    let mut first = true;
     loop {
         let Some((&header, after)) = rest.split_first() else {
             return false;
@@ -343,12 +332,22 @@ fn flac_metadata_complete(data: &[u8]) -> bool {
         let block_len = len_bytes
             .iter()
             .fold(0usize, |acc, &byte| (acc << 8) | usize::from(byte));
+        let block_type = header & 0x7f;
+        if first {
+            if block_type != 0 || block_len != 34 {
+                return false;
+            }
+            first = false;
+        } else if block_type == 0 || block_type == 127 {
+            return false;
+        }
         rest = match after.get(3..).and_then(|tail| tail.get(block_len..)) {
             Some(rest) => rest,
             None => return false,
         };
         if header & 0x80 != 0 {
-            return !rest.is_empty();
+            // Minimum header, subframe and CRC-16, with a valid frame sync.
+            return rest.len() >= 10 && matches!(rest, [0xff, 0xf8 | 0xf9, ..]);
         }
     }
 }

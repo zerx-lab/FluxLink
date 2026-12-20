@@ -10,6 +10,8 @@ use crate::ticket::{ContentBinding, PeerId, RelayTarget, SignedTicket, TicketPay
 use crate::{AppErrorCode, ProtoError};
 
 const MAX_POLICY_LEASE_SECS: u32 = 60;
+/// Combined target budget across snapshots and all subsequent deltas.
+pub(crate) const MAX_REVOKED_TARGETS: usize = 16_384;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PolicyError {
@@ -132,6 +134,15 @@ impl PolicyState {
                 }
                 target => update(&mut self.revoked, target, entry.action, entry.reason),
             }
+            if self.revoked.len().saturating_add(self.revoked_keys.len()) > MAX_REVOKED_TARGETS {
+                // Never evict individual bans or authorize against a partial update.
+                self.revoked.clear();
+                self.revoked_keys.clear();
+                self.current = None;
+                self.sequence = r.sequence.saturating_sub(1);
+                self.min_epoch = r.min_policy_epoch;
+                return Err(PolicyError::PolicyGap);
+            }
         }
         self.sequence = r.sequence;
         self.min_epoch = r.min_policy_epoch;
@@ -213,6 +224,16 @@ impl PolicyState {
                 now,
             });
         }
+        self.check_revocations(lease, key_id, now)
+    }
+
+    /// Publication must retire affected grants even before their issue time.
+    pub(crate) fn check_revocations(
+        &self,
+        lease: &TicketPayload,
+        key_id: &str,
+        now: i64,
+    ) -> Result<(), PolicyError> {
         if let Some(binding) = lease.binding {
             self.check_binding(binding, now)?;
         }

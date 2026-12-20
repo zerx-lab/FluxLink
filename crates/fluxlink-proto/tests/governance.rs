@@ -320,12 +320,20 @@ fn nested_payload_requires_review_and_remains_subject_to_class_bans()
 #[test]
 fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
 -> Result<(), Box<dyn std::error::Error>> {
-    // Minimal valid JPEG: SOI, SOS, scan data, EOI.
-    let jpeg = b"\xff\xd8\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\xff\xd9";
-    let clean = Classification::inspect(jpeg, Some("image/jpeg"))?;
+    // One gray pixel: unit quantization and one-symbol DC/AC Huffman tables.
+    let mut jpeg = b"\xff\xd8\xff\xdb\0\x43\0".to_vec();
+    jpeg.extend_from_slice(&[1; 64]);
+    jpeg.extend_from_slice(b"\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0");
+    for table in [0, 0x10] {
+        jpeg.extend_from_slice(b"\xff\xc4\0\x14");
+        jpeg.extend_from_slice(&[table, 1]);
+        jpeg.extend_from_slice(&[0; 16]);
+    }
+    jpeg.extend_from_slice(b"\xff\xda\0\x08\x01\x01\0\0\x3f\0\x3f\xff\xd9");
+    let clean = Classification::inspect(&jpeg, Some("image/jpeg"))?;
     assert!(clean.includes(FileClass::Image));
     assert!(!clean.includes(FileClass::Archive));
-    let mut polyglot = jpeg.to_vec();
+    let mut polyglot = jpeg;
     polyglot.extend_from_slice(b"PK\x03\x04payload");
     assert!(matches!(
         Classification::inspect(&polyglot, Some("image/jpeg")),
