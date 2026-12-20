@@ -44,6 +44,8 @@ pub(super) async fn activate(addr: SocketAddr) -> Result<([u8; 16], i64)> {
         peer(SERVER),
     )
     .await?;
+    let issued_at =
+        i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?.saturating_sub(1);
     let status = controller
         .activate(&Activation {
             rv_id: RV.into(),
@@ -121,6 +123,9 @@ impl SessionAuthorizer for Trust {
         {
             AuthDecision::Allow
         } else {
+            AuthDecision::Deny {
+                reason: "wrong grant or peer".into(),
+            }
         }
     }
 }
@@ -146,6 +151,10 @@ impl PolicyGuard for Trust {
 }
 
 pub(super) fn guards(ticket: &SignedTicket) -> SessionGuards {
+    let host = Arc::new(Trust {
+        key: key(SIGNER).verifying_key(),
+        signature: ticket.signature,
+    });
     let authorizer = Arc::clone(&host);
     SessionGuards {
         network: Arc::new(DefaultNetworkPolicy),
