@@ -499,21 +499,6 @@ impl NativeEndpoint {
         let connection = handshake(incoming.accept()?).await?;
         let deadline = self.auth_deadline()?;
         let exchange = async {
-            let version = ProtocolVersion::from_quic(&connection, PROTOCOL_VERSION)?;
-            let remote = authenticated_peer(&connection)?;
-            if expected.is_some_and(|(pin, _)| remote != pin) {
-                return Err(NativeError::Quarantine);
-            }
-            let (mut send, ticket) = ticket_only(&connection, async {
-                let (send, mut recv) = connection.accept_bi().await?;
-                require_stream_zero(&recv)?;
-                let ticket = SignedTicket::decode(&recv.read_to_end(TICKET_LIMIT).await?)?;
-                Ok((send, ticket))
-            })
-            .await?;
-            if expected.is_some_and(|(_, authorized)| authorized != &ticket) {
-                return Err(NativeError::Quarantine);
-            }
             let peers = PeerPair {
                 initiator: remote,
                 responder: self.identity.peer_id(),

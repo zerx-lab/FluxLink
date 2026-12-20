@@ -304,7 +304,7 @@ async fn ticketless_handshake_is_closed_at_the_short_deadline() -> TestResult {
             closed,
             noq::ConnectionError::ApplicationClosed(close)
                 if close.error_code
-                    == noq::VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32())
+                    == noq::VarInt::from_u32(fluxlink_path::rendezvous::OBSERVER_TIMEOUT)
         ));
         drop(connection);
         drop(endpoint);
@@ -336,7 +336,9 @@ async fn observer_timeout_releases_ticket_and_connection_capacity() -> TestResul
         let grant = ticket(ISSUER)?;
         let pending = lab.register(&a, &grant);
         let (result, ()) = tokio::join!(pending, lab.observer.admitted.notified());
-        assert!(matches!(result, Err(RendezvousError::Native(_))));
+        let err = result.err().ok_or("unpaired registration succeeded")?;
+        assert!(!err.is_policy_denied());
+        assert!(matches!(err, RendezvousError::Timeout));
         lab.pair(&a, &b, &grant).await
     })
     .await

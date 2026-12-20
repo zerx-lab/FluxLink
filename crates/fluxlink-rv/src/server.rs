@@ -6,9 +6,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::VerifyingKey;
 use fluxlink_path::mux::multiplex;
-use fluxlink_path::native::SessionGuards;
+use fluxlink_path::native::{NativeError, SessionGuards};
 use fluxlink_path::relay_control::{ATTACH, HopKeys, MAX_ATTACH};
-use fluxlink_path::rendezvous::REGISTER;
+use fluxlink_path::rendezvous::{OBSERVER_TIMEOUT, REGISTER};
 use fluxlink_path::rpk::{Identity, authenticated_peer};
 use fluxlink_path::{ConnectionPath, build_endpoint_config, build_transport_config};
 use fluxlink_proto::AppErrorCode;
@@ -260,15 +260,28 @@ async fn handle(
     } else {
         participate(&connection, peer, addr, admission, &registry, &guards).await
     };
-    if result.is_err() {
-        connection.close(
-            VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32()),
-            b"refused",
-        );
+    if let Err(error) = &result {
+        connection.close(VarInt::from_u32(close_code(error)), b"refused");
     } else {
         connection.close(VarInt::from_u32(0), b"detached");
     }
     result
+}
+
+fn registration_error(error: &NativeError) -> ServiceError {
+    match error {
+        NativeError::AuthorizationTimeout => ServiceError::Timeout,
+        NativeError::ListenerBusy => ServiceError::Unavailable,
+        _ => ServiceError::Rejected,
+    }
+}
+
+fn close_code(error: &ServiceError) -> u32 {
+    match error {
+        ServiceError::Timeout => OBSERVER_TIMEOUT,
+        ServiceError::Unavailable => AppErrorCode::Unavailable.as_u32(),
+        _ => AppErrorCode::PolicyDenied.as_u32(),
+    }
 }
 
 async fn participate(
@@ -296,10 +309,13 @@ async fn participate(
     .await
     .map_err(|_| ServiceError::Timeout)??;
     if message.first() == Some(&REGISTER) {
+        // An inactive registry has no trusted policy yet. This is a denial,
+        // not a full observer table; only register() can report slot pressure.
         let observer = registry
             .lock()
             .map_err(|_| ServiceError::Unavailable)?
-            .rendezvous()?;
+            .rendezvous()
+            .map_err(|_| ServiceError::Rejected)?;
         // The observer bounds registrations separately. Do not let parked clients
         // consume the handshake slots needed for live controller updates.
         drop(admission);
@@ -309,7 +325,7 @@ async fn participate(
         return observer
             .register(guards, peer, addr, send, message, until)
             .await
-            .map_err(|_| ServiceError::Rejected);
+            .map_err(|error| registration_error(&error));
     }
     let body = message
         .strip_prefix(&[ATTACH])

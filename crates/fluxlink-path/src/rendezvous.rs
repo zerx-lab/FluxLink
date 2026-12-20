@@ -32,6 +32,8 @@ use crate::{
 // is exactly one IPv6 address (IPv4 mapped if needed) and a big-endian port, then FIN.
 /// Stream-zero operation for a direct-only registration, never a relay attach.
 pub const REGISTER: u8 = 2;
+/// QUIC application close for an expired observer operation, not a policy rejection.
+pub const OBSERVER_TIMEOUT: u32 = 0x464C_0100;
 const MAX_REQUEST: usize = 16 * 1024 + 1;
 const ADDRESS_LEN: usize = 18;
 // Bounds an unauthenticated or ticketless handshake before any rendezvous slot exists.
@@ -54,7 +56,10 @@ pub enum RendezvousError {
 impl RendezvousError {
     /// True when the observer closed the control connection for policy denial.
     pub fn is_policy_denied(&self) -> bool {
-        let denied = noq::VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32());
+        self.close_code() == Some(VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32()))
+    }
+
+    fn close_code(&self) -> Option<VarInt> {
         match self {
             Self::Native(
                 NativeError::Connection(noq::ConnectionError::ApplicationClosed(close))
@@ -64,8 +69,8 @@ impl RendezvousError {
                 | NativeError::Write(noq::WriteError::ConnectionLost(
                     noq::ConnectionError::ApplicationClosed(close),
                 )),
-            ) => close.error_code == denied,
-            _ => false,
+            ) => Some(close.error_code),
+            _ => None,
         }
     }
 }
@@ -396,11 +401,13 @@ async fn handle(
         table.register(guards, peer, addr, send, wire, until).await
     }
     .await;
-    if result.is_err() {
-        connection.close(
-            VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32()),
-            b"refused",
-        );
+    if let Err(error) = &result {
+        let code = match error {
+            NativeError::AuthorizationTimeout => OBSERVER_TIMEOUT,
+            NativeError::ListenerBusy => AppErrorCode::Unavailable.as_u32(),
+            _ => AppErrorCode::PolicyDenied.as_u32(),
+        };
+        connection.close(VarInt::from_u32(code), b"refused");
     }
     result
 }
@@ -634,6 +641,13 @@ fn arrive<'a>(
         {
             return Err(NativeError::ListenerBusy);
         }
+    }
+    // Only new waiters and same-peer moves consume a slot at this IP.
+    let ip = addr.ip();
+    if previous.is_none_or(|first| first.peer == peer && first.ip != ip && &first.ticket == ticket)
+        && entries.values().filter(|w| w.ip == ip).count() >= per_ip
+    {
+        return Err(NativeError::ListenerBusy);
     }
     match entries.entry(id) {
         Entry::Vacant(entry) => {

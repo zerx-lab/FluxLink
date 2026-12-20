@@ -1,7 +1,7 @@
 //! Bidirectional NAT opening on the same UDP socket that will carry the session.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::poll_fn;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -16,7 +16,7 @@ use fluxlink_sock::MappedAddr;
 use noq::udp::Transmit;
 use noq::{Endpoint, Incoming, UdpSender};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
@@ -37,12 +37,23 @@ type Sender = Pin<Box<dyn UdpSender>>;
 
 struct RaceRoute {
     id: u64,
-    sender: mpsc::Sender<Incoming>,
+    remote: PeerId,
+    signature: [u8; 64],
+    sender: mpsc::Sender<Admission>,
 }
 
+#[derive(Default)]
+struct Queues {
+    races: HashMap<SocketAddr, Vec<RaceRoute>>,
+    accepts: VecDeque<Incoming>,
+    closed: bool,
+}
+
+#[derive(Default)]
 struct Routes {
-    races: StdMutex<HashMap<SocketAddr, Vec<RaceRoute>>>,
-    accepts: mpsc::Sender<Incoming>,
+    queues: StdMutex<Queues>,
+    available: Notify,
+    registered: Notify,
     next_race: AtomicU64,
 }
 
@@ -53,7 +64,6 @@ pub(super) struct State {
     sender: Mutex<Sender>,
     used: StdMutex<HashMap<TicketId, (i64, u16)>>,
     routes: Arc<Routes>,
-    accept: Mutex<mpsc::Receiver<Incoming>>,
     dispatcher: JoinHandle<()>,
 }
 
@@ -64,23 +74,17 @@ impl Drop for State {
 }
 
 impl State {
-    pub(super) fn new(sender: Sender, endpoint: &Endpoint) -> Self {
-        let (accept_tx, accept_rx) = mpsc::channel(MAX_INPUT);
-        let routes = Arc::new(Routes {
-            races: StdMutex::default(),
-            accepts: accept_tx,
-            next_race: AtomicU64::new(0),
-        });
+    pub(super) fn new(sender: Sender, endpoint: &Endpoint, auth_timeout: Duration) -> Self {
+        let routes = Arc::new(Routes::default());
         let dispatcher_routes = Arc::clone(&routes);
         let dispatcher_endpoint = Endpoint::clone(endpoint);
         let dispatcher = tokio::spawn(async move {
-            dispatch_loop(dispatcher_endpoint, dispatcher_routes).await;
+            dispatch_loop(dispatcher_endpoint, dispatcher_routes, auth_timeout).await;
         });
         Self {
             sender: Mutex::new(sender),
             used: StdMutex::default(),
             routes,
-            accept: Mutex::new(accept_rx),
             dispatcher,
         }
     }
@@ -92,14 +96,17 @@ impl State {
     fn register(&self, addresses: &[SocketAddr]) -> (Registration, mpsc::Receiver<Incoming>) {
         let id = self.routes.next_race.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(MAX_PARALLEL);
-        if let Ok(mut races) = self.routes.races.lock() {
+        if let Ok(mut queues) = self.routes.queues.lock() {
             for address in addresses {
-                races.entry(*address).or_default().push(RaceRoute {
+                queues.races.entry(*address).or_default().push(RaceRoute {
                     id,
+                    remote,
+                    signature: ticket.signature,
                     sender: mpsc::Sender::clone(&tx),
                 });
             }
         }
+        self.routes.registered.notify_one();
         (
             Registration {
                 routes: Arc::clone(&self.routes),
@@ -143,7 +150,8 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        if let Ok(mut races) = self.routes.races.lock() {
+        if let Ok(mut queues) = self.routes.queues.lock() {
+            let races = &mut queues.races;
             for address in &self.addresses {
                 let empty = if let Some(list) = races.get_mut(address) {
                     list.retain(|route| route.id != self.id);
@@ -159,62 +167,56 @@ impl Drop for Registration {
     }
 }
 
-async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>) {
-    while let Some(incoming) = endpoint.accept().await {
-        route_incoming(&routes, incoming);
-    }
-}
-
-fn route_incoming(routes: &Routes, incoming: Incoming) {
-    let address = canonical(incoming.remote_address());
-    let validated = incoming.remote_address_validated();
-    let mut pending = Some(incoming);
-    let mut registered = false;
-    let mut delivered = false;
-    if let Ok(mut races) = routes.races.lock()
-        && let Some(list) = races.get_mut(&address)
-    {
-        list.retain(|route| !route.sender.is_closed());
-        registered = !list.is_empty();
-        if registered && validated {
-            for route in list.iter() {
-                let Some(incoming) = pending.take() else {
-                    break;
-                };
-                match route.sender.try_send(incoming) {
-                    Ok(()) => delivered = true,
-                    Err(TrySendError::Full(returned) | TrySendError::Closed(returned)) => {
-                        pending = Some(returned);
-                    }
+async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Duration) {
+    let mut pending = Vec::new();
+    loop {
+        let incoming = tokio::select! {
+            result = next_attempt(&mut pending), if !pending.is_empty() => {
+                if let Ok((address, admission)) = result {
+                    deliver(&routes, address, admission);
                 }
-                if delivered {
-                    break;
-                }
+                continue;
             }
-        }
-    }
-    if delivered {
-        return;
-    }
-    let Some(incoming) = pending else {
-        return;
-    };
-    if registered {
-        // Address validation keeps spoofed Initials from filling a race's pending set
-        // with handshakes that cannot finish before the race deadline. A full race queue
-        // drops the attempt so it retries instead of leaking into the accept queue.
-        if validated {
+            () = routes.registered.notified() => {
+                // A dial can reach the socket before its responder starts punching.
+                let Some(request) = queued_race(&routes) else {continue};
+                routes.registered.notify_one();
+                request
+            }
+            request = endpoint.accept() => {
+                let Some(request) = request else {break};
+                if let Ok(mut queues) = routes.queues.lock()
+                    && !queues.races.contains_key(&canonical(request.remote_address()))
+                {
+                    if queues.accepts.len() < MAX_INPUT {
+                        queues.accepts.push_back(request);
+                        routes.available.notify_waiters();
+                    } else {
+                        request.ignore();
+                    }
+                    continue;
+                }
+                request
+            }
+        };
+        if !incoming.remote_address_validated() {
+            let _retry = incoming.retry();
+        } else if pending.len() >= MAX_INPUT {
             incoming.ignore();
         } else {
-            let _retry = incoming.retry();
+            let address = canonical(incoming.remote_address());
+            pending.push(Box::pin(async move {
+                let admission = Admission::read(incoming, auth_timeout).await?;
+                Ok::<_, NativeError>((address, admission))
+            }));
         }
-        return;
     }
     if let Err(error) = routes.accepts.try_send(incoming) {
         match error {
             TrySendError::Full(incoming) | TrySendError::Closed(incoming) => incoming.ignore(),
         }
     }
+    super::close_denied(&admission.connection, &NativeError::Quarantine);
 }
 
 fn canonical(mut addr: SocketAddr) -> SocketAddr {
@@ -363,7 +365,6 @@ impl NativeEndpoint {
         }
         let local_addr = canonical(self.local_addr()?);
         let ranked = rank(local_addr, candidates)?;
-        let accepted: Vec<SocketAddr> = ranked.iter().map(|entry| entry.addr).collect();
         let mut selected: Vec<SocketAddr> = ranked
             .iter()
             .take(MAX_PARALLEL)
@@ -384,7 +385,7 @@ impl NativeEndpoint {
         let (registration, incoming) = state.register(&accepted);
         let listening = async {
             self.open_mappings(state, &auth, &mut selected).await?;
-            self.listen_candidates(state, &auth, remote, expected, &mut selected, incoming)
+            self.listen_candidates(state, &auth, expected, &mut selected, incoming)
                 .await
         };
         let result = bounded(
@@ -479,10 +480,9 @@ impl NativeEndpoint {
         &self,
         state: &State,
         auth: &SessionAuthorization,
-        remote: PeerId,
         expected: &SignedTicket,
         openers: &mut Vec<SocketAddr>,
-        mut incoming: mpsc::Receiver<Incoming>,
+        mut incoming: mpsc::Receiver<Admission>,
     ) -> Result<NativeSession, NativeError> {
         let mut pending = Vec::with_capacity(openers.len().min(MAX_PARALLEL));
         let mut opener_gap = Duration::from_millis(200);
@@ -501,7 +501,11 @@ impl NativeEndpoint {
                 }
                 incoming = incoming.recv(), if pending.len() < MAX_PARALLEL => {
                     let incoming = incoming.ok_or(PathError::StaleConnection)?;
-                    pending.push(Box::pin(self.admit(incoming, Some((remote, expected)))));
+                    if &incoming.ticket == expected {
+                        pending.push(Box::pin(self.admit(incoming)));
+                    } else {
+                        super::close_denied(&incoming.connection, &NativeError::Quarantine);
+                    }
                 }
                 () = tokio::time::sleep_until(opener_due) => {
                     self.open_mappings(state, auth, openers).await?;

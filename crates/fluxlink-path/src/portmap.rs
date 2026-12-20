@@ -76,5 +76,6 @@ mod tests {
             nat_opts.lifetime_seconds,
             Some(crab_nat::RECOMMENDED_MAPPING_LIFETIME_SECONDS)
         );
+        Ok(())
     }
 }
