@@ -136,7 +136,14 @@ pub fn run_cross_crate_contract_smoke() -> Result<(), Box<dyn std::error::Error>
         addr_b: b_addr,
         hop_key_b: key_b,
     };
-    let (sid_a, sid_b) = sessions.attach(ticket, &cp_verifying_key, &req, 1500)?;
+    let outbound_b = [0xDD; 32];
+    let (sid_a, sid_b) = sessions.attach_directional(
+        ticket,
+        &cp_verifying_key,
+        &req,
+        [[0xCC; 32], outbound_b],
+        1500,
+    )?;
 
     let mut mapped_table = MappedAddrTable::new(8);
     let mapped = mapped_table.get_or_insert(RealRoute::Relay {

@@ -334,16 +334,33 @@ impl RelaySessionTable {
         Ok(now)
     }
 
-    /// Use a single key in both directions on each authenticated hop.
-    /// Resolve `trusted_key` by the ticket's key ID in the local trust store.
-    pub fn attach(
-        &mut self,
-        ticket: SignedTicket,
-        trusted_key: &VerifyingKey,
-        req: &SessionAttachRequest,
-        now: i64,
-    ) -> Result<(RelaySessionId, RelaySessionId), RelayError> {
-        self.attach_inner(ticket, trusted_key, req, None, now)
+    fn audit_rejection(&self, ticket: &SignedTicket, err: &RelayError) {
+        let Some(sink) = self.audit.as_deref() else {
+            return;
+        };
+        let reason = match err {
+            RelayError::Proto(_) => "invalid_ticket",
+            RelayError::PolicyUnavailable | RelayError::PolicyGap => "policy_unavailable",
+            RelayError::Revoked { .. } => "policy_denied",
+            RelayError::TicketExpired { .. } => "ticket_expired",
+            RelayError::TicketInUse => "ticket_in_use",
+            RelayError::ConflictingLease => "conflicting_lease",
+            RelayError::QuotaExhausted { .. } => "quota_exhausted",
+            RelayError::PeerLedgerFull { .. } => "peer_limit",
+            RelayError::LedgerCapacityExceeded { .. } => "ledger_full",
+            RelayError::SessionTableFull { .. } => "session_limit",
+            RelayError::ClockRollback => "clock_rollback",
+            _ => "unauthorized",
+        };
+        sink.record(&RelayAuditRecord {
+            audit_trace_id: ticket.payload.audit_trace_id,
+            ticket_id: ticket.payload.ticket_id,
+            app_id: ticket.payload.app_id,
+            duration_ms: 0,
+            bytes_forwarded: 0,
+            outcome: RelayAuditOutcome::RejectedAuth,
+            reason: Some(reason),
+        });
     }
 
     /// Resolve `trusted_key` by the ticket's key ID in the local trust store.
@@ -357,7 +374,24 @@ impl RelaySessionTable {
         outbound: [[u8; 32]; 2],
         now: i64,
     ) -> Result<(RelaySessionId, RelaySessionId), RelayError> {
-        self.attach_inner(ticket, trusted_key, req, Some(&outbound), now)
+        let (a, b) = self
+            .reserve_pair(&ticket, trusted_key, req, &outbound, now)
+            .inspect_err(|err| self.audit_rejection(&ticket, err))?;
+        let [out_a, out_b] = outbound;
+        let session = Session {
+            started: self.last_time,
+            forwarded: 0,
+            ticket,
+            a: Hop::new(a, req.peer_a, req.addr_a, req.hop_key_a, out_a),
+            b: Hop::new(b, req.peer_b, req.addr_b, req.hop_key_b, out_b),
+        };
+        session.audit(
+            self.audit.as_deref(),
+            self.last_time,
+            RelayAuditOutcome::Attached,
+        );
+        self.sessions.insert(a, session);
+        Ok((a, b))
     }
 
     fn reserve_pair(

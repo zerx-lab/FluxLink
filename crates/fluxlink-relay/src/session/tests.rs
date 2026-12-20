@@ -244,6 +244,7 @@ fn admission_reserves_capacity_and_reconnect_preserves_billed_bytes()
             SignedTicket::sign("issuer".into(), empty, &signer),
             &key,
             &request(),
+            OUTBOUND,
             1500
         ),
         Err(RelayError::QuotaExhausted {
@@ -289,6 +290,7 @@ fn admission_reserves_capacity_and_reconnect_preserves_billed_bytes()
         SignedTicket::sign("issuer".into(), fresh, &signer),
         &key,
         &request(),
+        OUTBOUND,
         1540,
     )?;
     assert_eq!(relay.charged_tickets(), 0);
@@ -357,6 +359,7 @@ fn restart_signature_and_expiry_are_admission_boundaries() -> Result<(), Box<dyn
             SignedTicket::sign("issuer".into(), p, &signer),
             &key,
             &request(),
+            OUTBOUND,
             1500
         ),
         Err(RelayError::Unauthorized)
@@ -430,6 +433,7 @@ fn expired_policy_cannot_resurrect_a_longer_lived_session() -> Result<(), Box<dy
         SignedTicket::sign("issuer".into(), payload, &signer),
         &key,
         &request(),
+        OUTBOUND,
         1500,
     )?;
     let data = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[192])?;
@@ -764,7 +768,9 @@ fn admission_retires_and_audits_expired_policy_before_rejecting_a_ticket()
         relay.route_datagram(&frame, ADDRESS_A, 1501)?;
         let candidate = ticket(&signer, 2);
         let result = if paired {
-            relay.attach(candidate, &key, &request(), 1560).map(|_| ())
+            relay
+                .attach_directional(candidate, &key, &request(), OUTBOUND, 1560)
+                .map(|_| ())
         } else {
             relay.validate_candidate(&candidate, &key, 1560)
         };
@@ -789,6 +795,60 @@ fn admission_retires_and_audits_expired_policy_before_rejecting_a_ticket()
 }
 
 #[test]
+fn invalid_signature_logs_only_a_stable_rejection_code() -> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let wrong_key = SigningKey::from_bytes(&[9; 32]).verifying_key();
+    let mut relay = table(&signer, 1)?;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+    assert!(matches!(
+        relay.attach_directional(ticket(&signer, 1), &wrong_key, &request(), OUTBOUND, 1500),
+        Err(RelayError::Proto(_))
+    ));
+    let events = records.lock().map_err(|_| "audit lock")?;
+    let [rejected] = events.as_slice() else {
+        return Err("expected one rejected attach".into());
+    };
+    assert_eq!(rejected.outcome, RelayAuditOutcome::RejectedAuth);
+    assert_eq!(rejected.reason, Some("invalid_ticket"));
+    assert_eq!(rejected.ticket_id, TicketId([1; 16]));
+    assert_eq!(rejected.audit_trace_id, AuditTraceId([8; 16]));
+    Ok(())
+}
+
+#[test]
+fn forwarding_at_expiry_audits_once() -> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let mut relay = table(&signer, 1)?;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+    let (a, _) = relay.attach_directional(
+        ticket(&signer, 1),
+        &signer.verifying_key(),
+        &request(),
+        OUTBOUND,
+        1500,
+    )?;
+    let frame = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[64])?;
+    assert_eq!(
+        relay.route_datagram(&frame, ADDRESS_A, 1540),
+        Err(RelayError::TicketExpired {
+            expires_at: 1540,
+            now: 1540
+        })
+    );
+    relay.prune(1540)?;
+    let events = records.lock().map_err(|_| "audit lock")?;
+    let [_, end] = events.as_slice() else {
+        return Err("expected exactly one expiry".into());
+    };
+    assert_eq!(end.outcome, RelayAuditOutcome::Expired);
+    assert_eq!(end.reason, Some("ticket_expired"));
+    assert_eq!(end.bytes_forwarded, 0);
+    Ok(())
+}
+
+#[test]
 fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
 -> Result<(), Box<dyn std::error::Error>> {
     let signer = SigningKey::from_bytes(&[7; 32]);
@@ -800,7 +860,8 @@ fn candidate_expiry_reclaims_only_the_affected_peers_and_audits_once()
     relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
 
     // A and B remain at their limit even while disconnected.
-    let (first, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1500)?;
+    let (first, _) =
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
     let frame = RelayHeader::seal_frame(&[17; 32], first.0, 1, &[64; 1200])?;
     relay.route_datagram(&frame, ADDRESS_A, 1500)?;
     relay.close(first);
@@ -899,7 +960,8 @@ fn shutdown_audits_once_and_reconnect_cannot_spend_the_same_bytes_twice()
             }));
         }
     }
-    let (new_a, _) = relay.attach(ticket(&signer, 1), &key, &request(), 1502)?;
+    let (new_a, _) =
+        relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1502)?;
     assert_ne!(new_a, a);
     relay.attach_directional(ticket(&signer, 3), &key, &request(), OUTBOUND, 1502)?;
     rejected_in_place(

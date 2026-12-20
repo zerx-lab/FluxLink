@@ -40,6 +40,54 @@ struct Active {
     controls: HashMap<RelaySessionId, watch::Sender<()>>,
 }
 
+#[derive(Default)]
+struct Pending {
+    tickets: HashMap<TicketId, Waiting>,
+    counts: HashMap<PeerId, usize>,
+}
+
+impl Pending {
+    fn park(&mut self, waiting: Waiting) -> Result<(), ServiceError> {
+        if self.tickets.len() >= MAX_PENDING {
+            return Err(ServiceError::Unavailable);
+        }
+        let count = self.counts.entry(waiting.party.peer).or_default();
+        if *count >= MAX_PENDING_PER_PEER {
+            return Err(ServiceError::Unavailable);
+        }
+        *count = count.saturating_add(1);
+        self.tickets
+            .insert(waiting.ticket.payload.ticket_id, waiting);
+        Ok(())
+    }
+
+    fn release(counts: &mut HashMap<PeerId, usize>, peer: PeerId) {
+        if let std::collections::hash_map::Entry::Occupied(mut entry) = counts.entry(peer) {
+            if *entry.get() == 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() = entry.get().saturating_sub(1);
+            }
+        }
+    }
+
+    fn remove(&mut self, ticket: &TicketId) -> Option<Waiting> {
+        let waiting = self.tickets.remove(ticket)?;
+        Self::release(&mut self.counts, waiting.party.peer);
+        Some(waiting)
+    }
+
+    fn retain(&mut self, keep: impl Fn(&Waiting) -> bool) {
+        self.tickets.retain(|_, w| {
+            if keep(w) {
+                return true;
+            }
+            Self::release(&mut self.counts, w.party.peer);
+            false
+        });
+    }
+}
+
 pub(crate) struct Registry {
     config: RvConfig,
     active: Option<Active>,
