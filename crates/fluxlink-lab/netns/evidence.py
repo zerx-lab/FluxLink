@@ -6,10 +6,12 @@ import os
 import re
 import secrets
 import select
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -112,6 +114,90 @@ def hairpin():
     rejected = counters('edge1', 'input') - before
     evidence.update(hairpin_sources=received, router_drops=rejected)
     checks['hairpin'] = ((len(received), rejected) == ((4, 0) if scenario == 'hairpin-on' else (0, 4)))
+
+
+def conntrack_stats():
+    output = subprocess.check_output(command('edge1', 'conntrack', '-S'), text=True)
+    totals = {}
+    for key, value in re.findall(r'(\w+)=(\d+)', output):
+        if key != 'cpu':
+            totals[key] = totals.get(key, 0) + int(value)
+    return totals
+
+
+@contextlib.contextmanager
+def capture(tool, *args):
+    # Neither observer may block on a full stdout pipe during the transfer.
+    log = resources.enter_context(tempfile.TemporaryFile(mode='w+'))
+    with subprocess.Popen(command('edge1', tool, *args), stdout=log, stderr=subprocess.PIPE,
+                          text=True, env={**os.environ, 'LC_ALL': 'C'}) as child:
+        try:
+            if tool == 'tcpdump':
+                startup = []
+                for line in child.stderr:
+                    startup.append(line)
+                    if 'listening on' in line:
+                        break
+                else:
+                    raise RuntimeError('tcpdump did not start on edge1: ' + ''.join(startup))
+            yield log
+        finally:
+            child.send_signal(signal.SIGINT)
+            errors = child.stderr.read()
+            child.wait()
+        if child.returncode or (tool == 'tcpdump' and not re.search(r'^0 packets dropped by kernel', errors, re.M)):
+            raise RuntimeError(f'{tool} capture failed: {errors}')
+        log.seek(0)
+
+
+def packet_headers(log):
+    # Keep tcpdump's timestamp and tuple. Number QUIC v1 Initial DCIDs
+    # within this sample only: never serialize packet bytes or actual CIDs.
+    cids = {}
+    for packet in re.split(r'\n(?=\d+\.)', log.read().strip()):
+        if not packet:
+            continue
+        summary, *hex_lines = packet.splitlines()
+        data = bytes.fromhex(''.join(line.partition(':')[2] for line in hex_lines))
+        # The lab generates IPv4 without options. -x excludes the SLL2 header.
+        udp = data[28:]
+        if len(udp) >= 6 and udp[0] & 0xf0 == 0xc0 and udp[1:5] == b'\0\0\0\1':
+            size = udp[5]
+            if 0 < size <= 20 and len(udp) >= 6 + size:
+                group = cids.setdefault(udp[6:6+size], len(cids) + 1)
+                summary += f' initial_dcid_group={group}'
+        yield summary
+
+
+def trace_hairpin():
+    # Passive observation only: no synchronization between the peers. The
+    # shared router sees both original tuples and the translated LAN egress.
+    # Snaplen = SLL2 + IPv4 + UDP + QUIC long-header prefix + maximum DCID.
+    snaplen = 20 + 20 + 8 + 6 + 20
+    before = conntrack_stats()
+    with capture('conntrack', '-E', '-p', 'udp', '-o', 'timestamp,id') as events, \
+         capture('tcpdump', '-i', 'any', '-y', 'LINUX_SLL2', '-p', '-nn', '-tt', '-q', '-x',
+                 '-s', str(snaplen), '--immediate-mode', 'udp and net 10.1.0.0/16 and not host ' + RV) as log:
+        result = run_peers()
+        table = subprocess.check_output(command('edge1', 'conntrack', '-L', '-p', 'udp', '-o', 'id'),
+                                        text=True, stderr=subprocess.DEVNULL)
+    after = conntrack_stats()
+    candidates = {side: result[side].get('candidate') for side in SIDES}
+    packets = list(packet_headers(log))
+    unexpected = set()
+    for line in packets:
+        match = re.search(r'\b(lan[12])\s+(In|Out)\s+IP\s+([\d.]+)\.(\d+) > ', line)
+        if not match:
+            raise ValueError(f'unexpected hairpin capture: {line}')
+        lan, direction, ip, port = match.groups()
+        source = f'{ip}:{port}'
+        if direction == 'Out' and source != candidates['a' if lan == 'lan1' else 'b']:
+            unexpected.add(source)
+    evidence['production_hairpin'] = dict(
+        candidates=candidates, unexpected_sources=sorted(unexpected), packets=packets,
+        events=events.read().splitlines(), table=table.splitlines(),
+        stats_delta={key: count - before[key] for key, count in after.items()})
+    return result
 
 
 def isolated_samples():
@@ -436,4 +522,4 @@ if __name__ == '__main__':
     evidence = {}
     with contextlib.ExitStack() as resources:
         isolated_samples()
-        print(json.dumps(run_peers()))
+        print(json.dumps(trace_hairpin() if scenario == 'hairpin-on' else run_peers()))

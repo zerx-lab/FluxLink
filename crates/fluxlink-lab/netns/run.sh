@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # From a checkout: bash crates/fluxlink-lab/netns/run.sh [--allow-skip] [scenario-id]
-# Requires Rust, Python >=3.12, iproute2, nftables, conntrack, ethtool, jq,
+# Requires Rust, Python >=3.12, iproute2, nftables, conntrack, ethtool, jq, tcpdump (hairpin-on),
 # util-linux, sudo and a kernel with veth/netem. Exit: 1 failure, 2 usage, 3 skipped.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -24,6 +24,9 @@ if (( $# )); then
     done <<<"$matrix"
     [[ -n $selection ]] || { echo "unknown scenario: $1" >&2; exit 2; }
     matrix=$selection
+fi
+if [[ $# == 0 || $1 == hairpin-on ]]; then
+    command -v tcpdump >/dev/null || { echo "missing tcpdump" >&2; exit 1; }
 fi
 results=${RESULTS:-results.jsonl}
 exec 3>>"$results"
