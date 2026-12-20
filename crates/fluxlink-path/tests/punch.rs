@@ -23,6 +23,8 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const A: u8 = 1;
 const B: u8 = 2;
 const LIMIT: Duration = Duration::from_secs(4);
+/// Later than the 500 ms stale-Initial window and earlier than the first PTO (~1 s).
+const RETRANSMIT_AFTER: Duration = Duration::from_millis(600);
 
 #[derive(Default)]
 struct Policy {
@@ -300,6 +302,124 @@ async fn shared_socket_routes_second_ticket_before_first() -> TestResult {
     .await??;
     assert_eq!(left.ticket()?, earlier.ticket()?);
     assert_eq!(right.ticket()?, later.ticket()?);
+    Ok(())
+}
+
+async fn remapped_initial(late_registration: bool) -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let a_addr = a.local_addr()?;
+    let b_addr = b.local_addr()?;
+    let proxy = capture().await?;
+    let remapped = capture().await?;
+    let candidates = [candidate(proxy.local_addr()?, 1)];
+    let signed = ticket(33, 1)?;
+    let expected = SignedTicket::decode(&signed.encode())?;
+
+    // Only the first client Initial leaves the proxy from an unadvertised port.
+    // Recovery must use the original dial and the registered source, not a redial.
+    let sent = tokio::sync::Notify::new();
+    let forward = async {
+        let mut first = true;
+        let mut buf = [0; 2048];
+        loop {
+            let (len, from) = proxy.recv_from(&mut buf).await?;
+            let packet = buf.get(..len).ok_or("truncated datagram")?;
+            if from == a_addr && first {
+                assert!(len >= 1200);
+                remapped.send_to(packet, b_addr).await?;
+                first = false;
+                sent.notify_one();
+            } else if from == a_addr {
+                proxy.send_to(packet, b_addr).await?;
+            } else {
+                assert_eq!(from, b_addr);
+                proxy.send_to(packet, a_addr).await?;
+            }
+        }
+    };
+    let responder = async {
+        if late_registration {
+            sent.notified().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        b.punch(peer(A), expected, &candidates).await
+    };
+    let punch =
+        async { tokio::try_join!(biased; responder, a.punch(peer(B), signed, &candidates)) };
+    let mut unexpected = [0; 1];
+    let (server, client) = tokio::select! {
+        result = forward => return result,
+        _ = remapped.recv_from(&mut unexpected) => return Err("reply to unregistered port".into()),
+        result = Box::pin(timeout(LIMIT, punch)) => result??,
+    };
+    assert_eq!(client.ticket()?, server.ticket()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn punch_recovers_after_first_initial_source_port_changes() -> TestResult {
+    remapped_initial(false).await
+}
+
+#[tokio::test]
+async fn late_race_releases_unmatched_initial_queued_before_registration() -> TestResult {
+    remapped_initial(true).await
+}
+
+#[tokio::test]
+async fn queued_initial_is_claimed_by_late_accept() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let a_addr = a.local_addr()?;
+    let b_addr = b.local_addr()?;
+    let proxy = capture().await?;
+    let address = proxy.local_addr()?;
+    let signed = ticket(34, 1)?;
+    // Start accept only after the client retransmits (first PTO ~1 s). Until the
+    // server responds, deliver only the original Initial: no retry can mask its loss.
+    // A second datagram can still belong to the first flight (a large ClientHello
+    // spans two packets), so only a client datagram past RETRANSMIT_AFTER counts.
+    let retransmitted = tokio::sync::Notify::new();
+    let forward = async {
+        let mut buf = [0; 2048];
+        let (len, from) = proxy.recv_from(&mut buf).await?;
+        assert_eq!(from, a_addr);
+        assert!(len >= 1200);
+        proxy
+            .send_to(buf.get(..len).ok_or("truncated Initial")?, b_addr)
+            .await?;
+        let first_flight = tokio::time::Instant::now();
+        let mut replied = false;
+        loop {
+            let (len, from) = proxy.recv_from(&mut buf).await?;
+            let packet = buf.get(..len).ok_or("truncated datagram")?;
+            if from == b_addr {
+                replied = true;
+                proxy.send_to(packet, a_addr).await?;
+            } else {
+                assert_eq!(from, a_addr);
+                if replied {
+                    proxy.send_to(packet, b_addr).await?;
+                } else if first_flight.elapsed() >= RETRANSMIT_AFTER {
+                    retransmitted.notify_one();
+                }
+            }
+        }
+    };
+    let connect = async {
+        tokio::try_join!(a.connect(address, peer(B), signed), async {
+            retransmitted.notified().await;
+            b.accept().await
+        })
+    };
+    let (client, server) = tokio::select! {
+        result = forward => return result,
+        result = Box::pin(timeout(LIMIT, connect)) => result??,
+    };
+    assert_eq!(client.ticket()?, server.ticket()?);
     Ok(())
 }
 

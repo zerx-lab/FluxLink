@@ -30,6 +30,10 @@ const MAX_INPUT: usize = 64;
 const MAX_PARALLEL: usize = 8;
 const MAX_TICKETS: usize = 1024;
 const RACE_LIMIT: Duration = Duration::from_secs(8);
+// During a race, give accept() and late registration half the initial QUIC PTO (~1 s).
+// noq buffers retransmissions by Initial DCID even if the source port changes.
+// Release unclaimed DCIDs before that first retransmission can arrive.
+const ACCEPT_GRACE: Duration = Duration::from_millis(500);
 // Private RFC 9443 range. A one-way marker: no identity, token, address or request
 // for a response. Receipt is never evidence of reachability or authentication.
 const OPEN_MAPPING: &[u8] = &[0x0e];
@@ -43,10 +47,15 @@ struct RaceRoute {
     sender: mpsc::Sender<Admission>,
 }
 
+struct Queued {
+    request: Incoming,
+    expires: Instant,
+}
+
 #[derive(Default)]
 struct Queues {
     races: HashMap<SocketAddr, Vec<RaceRoute>>,
-    accepts: VecDeque<Incoming>,
+    accepts: VecDeque<Queued>,
     closed: bool,
 }
 
@@ -103,11 +112,13 @@ impl State {
                 if *closed {
                     return None;
                 }
-                if let Some(index) = accepts
-                    .iter()
-                    .position(|request| !races.contains_key(&canonical(request.remote_address())))
-                {
-                    return accepts.remove(index);
+                let now = Instant::now();
+                if let Some(index) = accepts.iter().position(|entry| {
+                    races.is_empty()
+                        || (entry.expires > now
+                            && !races.contains_key(&canonical(entry.request.remote_address())))
+                }) {
+                    return accepts.remove(index).map(|entry| entry.request);
                 }
             }
             available.await;
@@ -123,6 +134,16 @@ impl State {
         let id = self.routes.next_race.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(MAX_PARALLEL);
         if let Ok(mut queues) = self.routes.queues.lock() {
+            // Before the first race, ordinary accepts have no deadline. Start a
+            // fresh grace period for any Initial that arrived before registration.
+            if queues.races.is_empty()
+                && !addresses.is_empty()
+                && let Some(expires) = Instant::now().checked_add(ACCEPT_GRACE)
+            {
+                for entry in &mut queues.accepts {
+                    entry.expires = expires;
+                }
+            }
             for address in addresses {
                 queues.races.entry(*address).or_default().push(RaceRoute {
                     id,
@@ -189,6 +210,12 @@ impl Drop for Registration {
                     races.remove(address);
                 }
             }
+            if !queues.accepts.is_empty() {
+                // A request reserved for this race may now be available to accept().
+                drop(queues);
+                self.routes.available.notify_waiters();
+                self.routes.registered.notify_one();
+            }
         }
     }
 }
@@ -196,7 +223,14 @@ impl Drop for Registration {
 async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Duration) {
     let mut pending = Vec::new();
     loop {
+        let expiry = expire_accepts(&routes);
         let incoming = tokio::select! {
+            () = async {
+                match expiry {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => continue,
             result = next_attempt(&mut pending), if !pending.is_empty() => {
                 if let Ok((address, admission)) = result {
                     deliver(&routes, address, admission);
@@ -214,10 +248,14 @@ async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Du
                 if let Ok(mut queues) = routes.queues.lock()
                     && !queues.races.contains_key(&canonical(request.remote_address()))
                 {
-                    if queues.accepts.len() < MAX_INPUT {
-                        queues.accepts.push_back(request);
+                    if queues.accepts.len() < MAX_INPUT
+                        && let Some(expires) = Instant::now().checked_add(ACCEPT_GRACE)
+                    {
+                        queues.accepts.push_back(Queued { request, expires });
+                        drop(queues);
                         routes.available.notify_waiters();
                     } else {
+                        drop(queues);
                         request.ignore();
                     }
                     continue;
@@ -245,12 +283,12 @@ async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Du
 
 fn queued_race(routes: &Routes) -> Option<Incoming> {
     let mut queues = routes.queues.lock().ok()?;
-    let index = queues.accepts.iter().position(|request| {
+    let index = queues.accepts.iter().position(|entry| {
         queues
             .races
-            .contains_key(&canonical(request.remote_address()))
+            .contains_key(&canonical(entry.request.remote_address()))
     })?;
-    queues.accepts.remove(index)
+    queues.accepts.remove(index).map(|entry| entry.request)
 }
 
 fn deliver(routes: &Routes, address: SocketAddr, mut admission: Admission) {
@@ -382,7 +420,8 @@ impl NativeEndpoint {
     /// those destinations. Repeated calls share the endpoint's ticket ledger. The
     /// host must not reset the budget by reusing the ticket on a fresh endpoint.
     /// A direct accept loop may run concurrently; inbound attempts from the selected
-    /// addresses belong to the race and other attempts stay queued for `accept()`.
+    /// addresses belong to the race and other attempts wait briefly for `accept()`
+    /// while a race is active. Without races the ordinary accept queue has no deadline.
     pub async fn punch(
         &self,
         remote: PeerId,
