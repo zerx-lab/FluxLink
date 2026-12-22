@@ -9,9 +9,12 @@ no-default-features = false
 feature-depth = 1
 
 [advisories]
-# 严禁已撤回、已弃维护或存在安全公告/unsound 漏洞的 crate
+# 严禁已撤回、已弃维护或存在安全公告/unsound 漏洞的 crate（含间接依赖）
 yanked = "deny"
-ignore = []
+unmaintained = "all"
+ignore = [
+    { id = "RUSTSEC-2024-0370", reason = "proc-macro-error 仅经 bao-tree → genawaiter 在编译期使用，不进入产物；上游替换后移除" },
+]
 
 [licenses]
 # 仅允许宽松开源许可；严禁 GPL / LGPL / AGPL / MPL / SSPL 或未声明许可的依赖
