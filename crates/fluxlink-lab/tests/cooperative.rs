@@ -64,6 +64,7 @@ fn options(slot: u16) -> Options {
     Options {
         slot,
         participants: 2,
+        downlink_target: None,
         groups_per_request: 4,
         hedge_after: Duration::from_secs(2),
     }
@@ -124,12 +125,16 @@ async fn both_incomplete_peers_accelerate_and_publish_without_relay() -> TestRes
     sb.follow(&link_b)?;
     announce(&net.a.session, &seed_a, 1)?;
     announce(&net.b.session, &seed_b, 1)?;
-    // Let the announced datagrams reach each session's receive queue before
-    // the normal next() loop decides whether to use the peer or the origin.
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // next_peer() waits for the announced window however late its datagram arrives,
+    // so the origin cannot claim the other half first.
     let downloads = async {
         tokio::try_join!(
             async {
+                let item = sa.next_peer().await?.ok_or("A skipped its peer")?;
+                assert!(matches!(
+                    item.commit(index.as_ref())?,
+                    Progress::Committed(_)
+                ));
                 while let Some(item) = sa.next(&mut origin).await? {
                     assert!(matches!(
                         item.commit(index.as_ref())?,
@@ -139,6 +144,11 @@ async fn both_incomplete_peers_accelerate_and_publish_without_relay() -> TestRes
                 TestResult::Ok(())
             },
             async {
+                let item = sb.next_peer().await?.ok_or("B skipped its peer")?;
+                assert!(matches!(
+                    item.commit(index_b.as_ref())?,
+                    Progress::Committed(_)
+                ));
                 while let Some(item) = sb.next(&mut other_origin).await? {
                     assert!(matches!(
                         item.commit(index_b.as_ref())?,
@@ -151,14 +161,8 @@ async fn both_incomplete_peers_accelerate_and_publish_without_relay() -> TestRes
     };
     let uploads = async {
         tokio::try_join!(
-            async {
-                let request = link_a.serve(Arc::clone(&seed_a)).await?;
-                TestResult::Ok(request)
-            },
-            async {
-                let request = link_b.serve(Arc::clone(&seed_b)).await?;
-                TestResult::Ok(request)
-            }
+            link_a.serve(Arc::clone(&seed_a)),
+            link_b.serve(Arc::clone(&seed_b))
         )
     };
     let (downloads, uploads) =

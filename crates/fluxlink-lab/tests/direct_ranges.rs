@@ -19,11 +19,14 @@ use fluxlink_proto::ticket::{
     TicketId, TicketPayload,
 };
 use fluxlink_sock::DefaultNetworkPolicy;
-use fluxlink_xfer::stream::{PeerResponse, StreamError, fetch_range, serve_range};
+use fluxlink_xfer::stream::{
+    PeerResponse, StreamError, fetch_range, serve_partial_range, serve_range,
+};
 use fluxlink_xfer::{
     CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, DownloadSnapshot, DownloadTask, FileSeed,
-    MAX_RANGE_GROUPS, RangeLease, RootTrust, XferError, compute_outboard,
+    MAX_RANGE_GROUPS, RangeLease, RootTrust, XferError, compute_outboard, import_outboard,
 };
+use tokio::sync::Notify;
 use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -72,6 +75,8 @@ impl SessionAuthorizer for Trust {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "invalid direct transfer grant".into(),
             }
         }
@@ -120,6 +125,7 @@ fn endpoint(identity: Identity, trust: &Arc<Trust>) -> TestResult<NativeEndpoint
             policy,
             authorizer,
             min_policy_epoch: 1,
+            events: None,
         },
         PeerConnConfig::default(),
     )?)
@@ -217,6 +223,14 @@ impl Direct {
     }
 
     fn task(&self, binding: ContentBinding) -> TestResult<DownloadTask<'_>> {
+        self.guarded_task(binding, self.trust.as_ref())
+    }
+
+    fn guarded_task<'a>(
+        &self,
+        binding: ContentBinding,
+        guard: &'a dyn DownloadPolicyGuard,
+    ) -> TestResult<DownloadTask<'a>> {
         Ok(DownloadTask::create(
             DownloadSnapshot {
                 epoch: 1,
@@ -224,7 +238,7 @@ impl Direct {
                 origin_revision: [8; 32],
             },
             RootTrust::AuthenticatedRoot,
-            self.trust.as_ref(),
+            guard,
             self.scratch.0.join("stage"),
             self.scratch.0.join("published"),
         )?)
@@ -435,6 +449,133 @@ async fn revocation_after_receipt_prevents_commit_and_publication() -> TestResul
     link.trust.revoked.store(false, Ordering::Release);
     assert_eq!(task.publish(), Err(XferError::ContentRevoked));
     link.assert_untouched()
+}
+
+// The task's guard sees a ticket only once a stream has been accepted.
+struct UploadGuard {
+    accepted: Notify,
+    denial: Option<AppErrorCode>,
+}
+
+impl PolicyGuard for UploadGuard {
+    fn check_ticket(&self, _: &SignedTicket) -> PolicyDecision {
+        self.accepted.notify_one();
+        self.denial
+            .map_or(PolicyDecision::Allow, |code| PolicyDecision::Deny {
+                code,
+                reason: "upload denied".into(),
+            })
+    }
+
+    fn check_content(&self, _: &ContentId) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+}
+
+impl DownloadPolicyGuard for UploadGuard {
+    fn check_mapping(&self, _: &ContentBinding) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
+}
+
+fn assert_reset(reply: &Result<Vec<u8>, NativeError>, expected: AppErrorCode) {
+    assert!(
+        matches!(reply, Err(NativeError::RemoteReset(code)) if *code == expected),
+        "expected {expected:?}, received {reply:?}"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_upload_is_unavailable_rather_than_denied() -> TestResult {
+    let link = Direct::new().await?;
+    let guard = UploadGuard {
+        accepted: Notify::new(),
+        denial: None,
+    };
+    let task = link.guarded_task(link.binding, &guard)?;
+    let (_, index) = compute_outboard(&link.data)?;
+    let seed = Arc::new(task.partial_seed(Arc::new(index))?);
+    let mut stream = link.downloader.open_bi().await?;
+    // Withhold the rest of the request so that only cancellation can end the exchange.
+    stream.write_all(&[0]).await?;
+    timeout(LIMIT, async {
+        tokio::select! {
+            result = serve_partial_range(&link.uploader, seed) => {
+                Err(format!("premature upload result: {result:?}"))
+            }
+            () = guard.accepted.notified() => Ok(()),
+        }
+    })
+    .await??;
+    let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
+    assert_reset(&reply, AppErrorCode::Unavailable);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_denials_and_revocations_keep_their_own_codes() -> TestResult {
+    for code in [
+        AppErrorCode::PolicyDenied,
+        AppErrorCode::ContentRevoked,
+        AppErrorCode::MappingRevoked,
+    ] {
+        let link = Direct::new().await?;
+        let guard = UploadGuard {
+            accepted: Notify::new(),
+            denial: Some(code),
+        };
+        let task = link.guarded_task(link.binding, &guard)?;
+        let (_, index) = compute_outboard(&link.data)?;
+        let seed = Arc::new(task.partial_seed(Arc::new(index))?);
+        let mut stream = link.downloader.open_bi().await?;
+        stream.write_all(&[0]).await?;
+        let served = timeout(LIMIT, serve_partial_range(&link.uploader, seed)).await?;
+        assert!(matches!(served, Err(StreamError::Xfer(_))), "{served:?}");
+        let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
+        assert_reset(&reply, code);
+    }
+
+    let link = Direct::new().await?;
+    let mut stream = link.downloader.open_bi().await?;
+    stream.write_all(&[0]).await?;
+    let other = ContentBinding {
+        mapping_id: [9; 16],
+        ..link.binding
+    };
+    let served = timeout(
+        LIMIT,
+        serve_range(&link.uploader, Arc::clone(&link.seed), other),
+    )
+    .await?;
+    assert!(matches!(
+        served,
+        Err(StreamError::Xfer(XferError::BindingMismatch))
+    ));
+    let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
+    assert_reset(&reply, AppErrorCode::PolicyDenied);
+    Ok(())
+}
+
+#[tokio::test]
+async fn damaged_upload_index_is_unavailable_rather_than_denied() -> TestResult {
+    let link = Direct::new().await?;
+    let mut task = link.task(link.binding)?;
+    let (_, index) = compute_outboard(&link.data)?;
+    let lease = task.begin_range(0, 3)?;
+    task.commit_origin(&lease, [8; 32], &link.data, &index)?;
+    let damaged = import_outboard(link.binding.content_id, vec![0; index.data.len()])?;
+    let seed = Arc::new(task.partial_seed(Arc::new(damaged))?);
+    let mut stream = link.downloader.open_bi().await?;
+    stream.write_all(&lease.request().encode()).await?;
+    stream.finish()?;
+    let served = timeout(LIMIT, serve_partial_range(&link.uploader, seed)).await?;
+    assert!(matches!(
+        served,
+        Err(StreamError::Xfer(XferError::UnverifiedRange))
+    ));
+    let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
+    assert_reset(&reply, AppErrorCode::Unavailable);
+    Ok(())
 }
 
 #[tokio::test]

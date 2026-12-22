@@ -48,7 +48,7 @@ pub(super) async fn activate(addr: SocketAddr) -> Result<([u8; 16], i64)> {
         i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?.saturating_sub(1);
     let status = controller
         .activate(&Activation {
-            rv_id: RV.into(),
+            target: RelayTarget::Rv { rv_id: RV.into() },
             min_sequence: 1,
             min_epoch: 1,
             ticket_key: KeyRegistration {
@@ -124,6 +124,8 @@ impl SessionAuthorizer for Trust {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "wrong grant or peer".into(),
             }
         }
@@ -161,5 +163,6 @@ pub(super) fn guards(ticket: &SignedTicket) -> SessionGuards {
         policy: host,
         authorizer,
         min_policy_epoch: 1,
+        events: None,
     }
 }

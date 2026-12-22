@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use fluxlink_lab::PHASE0_MATRIX;
 use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession};
-use fluxlink_path::relay_control::{RelayEndpoint, join};
+use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
 use fluxlink_path::rendezvous::{RendezvousError, rendezvous};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{ConnectionPath, PeerConnConfig};
@@ -168,7 +168,7 @@ impl Peer {
             address: self.rv,
             public_key: peer(SERVER),
             instance: self.instance,
-            rv_id: RV,
+            role: RelayRole::Rv { rv_id: RV },
         };
         report.attempts = report.attempts.saturating_add(1);
         let start = Instant::now();

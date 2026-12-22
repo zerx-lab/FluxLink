@@ -35,7 +35,7 @@ const REVISION: [u8; 32] = [37; 32];
 const ISSUER: &str = "lab-issuer";
 const GOVERNANCE: &str = "lab-governance";
 
-pub(crate) struct Files(PathBuf);
+pub(crate) struct Files(pub(crate) PathBuf);
 
 impl Files {
     fn new(data: &[u8]) -> io::Result<Self> {
@@ -140,6 +140,7 @@ fn guards(guard: &Arc<CommunityGuard>) -> SessionGuards {
         authorizer,
         network: Arc::new(DefaultNetworkPolicy),
         min_policy_epoch: 1,
+        events: None,
     }
 }
 

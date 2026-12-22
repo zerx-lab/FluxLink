@@ -1,12 +1,14 @@
 use std::fs::{self, File};
+use std::future::poll_fn;
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
-use fluxlink_path::relay_control::{RelayEndpoint, join};
+use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
 use fluxlink_path::rendezvous::rendezvous;
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
@@ -89,7 +91,7 @@ fn policy(
 
 fn activation() -> Test<Activation> {
     Ok(Activation {
-        rv_id: RV.into(),
+        target: RelayTarget::Rv { rv_id: RV.into() },
         min_sequence: 1,
         min_epoch: 1,
         ticket_key: key(ISSUER, SIGNER),
@@ -175,6 +177,7 @@ impl Grant {
             policy: host,
             authorizer,
             min_policy_epoch: 1,
+            events: None,
         }
     }
 
@@ -247,6 +250,8 @@ impl SessionAuthorizer for Host {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "issuer or peer".into(),
             }
         }
@@ -352,7 +357,7 @@ impl Service {
             address: self.addr,
             public_key: peer(SERVER),
             instance: grant.instance,
-            rv_id: RV,
+            role: RelayRole::Rv { rv_id: RV },
         };
         Ok(join(
             udp()?,
@@ -608,6 +613,51 @@ async fn reconnect_reuses_only_the_unspent_quota_of_the_original_ticket() -> Tes
         assert!(used.saturating_add(extra) <= grant.quota);
         assert!(closed.next().is_none());
     }
+    service.stop().await
+}
+
+#[tokio::test]
+async fn joins_abandoned_at_any_step_after_the_attach_release_their_session() -> Test {
+    let service = Service::start().await?;
+    let active = service.admin.activate(&activation()?).await?;
+    let mut grant = Grant::new(active, b"abandoned")?;
+    grant.quota = 16 * 1024 * 1024;
+    let attached = || {
+        service.records.lock().map_or(0, |records| {
+            records
+                .iter()
+                .filter(|(outcome, _)| *outcome == RelayAuditOutcome::Attached)
+                .count()
+        })
+    };
+    let mut abandoned = 0_u32;
+    // Each round lets the two joins run for one more poll after the relay paired them.
+    loop {
+        let before = attached();
+        let mut polls = 0;
+        let established = {
+            let mut joining = Box::pin(service.pair(&grant));
+            poll_fn(|cx| {
+                if attached() > before {
+                    if polls == abandoned {
+                        return Poll::Ready(None);
+                    }
+                    polls = polls.saturating_add(1);
+                }
+                joining.as_mut().poll(cx).map(Some)
+            })
+            .await
+        };
+        // One session fills this relay, so a leaked one would fail the next round.
+        if let Some(sessions) = established {
+            drop(sessions?);
+            service.wait_counts(0, 0).await?;
+            break;
+        }
+        service.wait_counts(0, 0).await?;
+        abandoned = abandoned.saturating_add(1);
+    }
+    assert!(abandoned > 1, "{abandoned}");
     service.stop().await
 }
 

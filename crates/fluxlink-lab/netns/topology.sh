@@ -4,8 +4,13 @@ ns() { ip netns exec "$prefix-$1" "${@:2}"; }
 nip() { ip -n "$prefix-$1" "${@:2}"; }
 
 namespace() {
+    # A trap runs as soon as ip returns. Defer the exit until cleanup owns the name.
+    local interrupted=
+    trap 'interrupted=1' INT TERM HUP
     ip netns add "$prefix-$1"
     owned+=("$prefix-$1")
+    trap 'exit 130' INT TERM HUP
+    if [[ -n $interrupted ]]; then exit 130; fi
     nip "$1" link set lo up
     if [[ $family != 4 ]]; then
         # Fresh point-to-point links have no other address owners. Avoid
