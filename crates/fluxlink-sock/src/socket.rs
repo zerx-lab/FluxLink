@@ -53,6 +53,11 @@ pub fn bind_udp_socket(
     Ok(sock.into())
 }
 
+/// Whether `socket` is an IPv6 socket that cannot reach IPv4 addresses.
+pub fn is_ipv6_only(socket: &UdpSocket) -> std::io::Result<bool> {
+    Ok(socket.local_addr()?.is_ipv6() && socket2::SockRef::from(socket).only_v6()?)
+}
+
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
