@@ -39,7 +39,6 @@ flowchart TB
     RELAY["fluxlink-relay: 共享中继内核（17B 认证 0x0C / 防重放账本 / RevocationStore / AuditSink）"]
     PROTO["fluxlink-proto: 线协议、审计增强票据(app_id/policy_epoch/audit_trace_id)、ResourceKey & 治理观测纯类型"]
     XFER --> PATH --> SOCK --> PROTO
-    PATH -. "可选 peer-relay feature" .-> RELAY
     RELAY --> PROTO
   end
 
@@ -68,11 +67,11 @@ flowchart TB
 |---|---|---|---|
 | `fluxlink-proto` | 线协议、审计票据与治理 Schema | RFC 9443 私有帧（`0x04..=0x0F`）、NAT 画像、候选集合、审计增强型通用票据（`app_id` / `policy_epoch` / `audit_trace_id` / 不透明 `app_claims` / `RelayTarget`）、`ResourceKey` / `PolicyEnvelope` / `ObservabilityEvent` / `TransferReceipt` 纯类型 | 纯类型，零 I/O，零 `unsafe` |
 | `fluxlink-sock` | 底层套接字抽象 | `MagicSock`（实现 `noq::AsyncUdpSocket`、虚拟 `MappedAddr` 映射表规避 `noq#738` 并支持多 OS socket、IPv4/IPv6 双主 socket、生日攻击池、RAII 串行多 TTL 预热、RFC 9443 零歧义分流）、受控 TCP 兜底句柄、宿主 `NetworkPolicy` 跨平台绑卡/过滤 | 零 `unsafe`（`socket2` `"all"` / `noq-udp` / `netdev` 安全接口）；**默认零公网 HTTP/WS 客户端** |
-| `fluxlink-relay` | 共享中继引擎库 | 17B 认证 `0x0C` 轻帧转发状态机（防伪造配额 DoS + NAT 重绑定热更新）、`ticket_id` 有界 TTL 防重放账本、速率限制器、`SessionAttach` 编排、`RevocationStore` 热撤销阻断与结构化中继 `AuditSink` | 无业务 DB 依赖，零 `unsafe`；被 `fluxlink-rv` 与 `fluxlink-path`（`peer-relay` feature）共用 |
-| `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；`peer-relay` 为可选 feature，代理中继由宿主注入 |
+| `fluxlink-relay` | 共享中继引擎库 | 17B 认证 `0x0C` 轻帧转发状态机（防伪造配额 DoS + NAT 重绑定热更新）、`ticket_id` 有界 TTL 防重放账本、速率限制器、`SessionAttach` 编排、`RevocationStore` 热撤销阻断与结构化中继 `AuditSink` | 无业务 DB 依赖，零 `unsafe`；由 `fluxlink-rv` 使用，官方中继与成员中继共用同一实现 |
+| `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；代理中继由宿主注入 |
 | `fluxlink-xfer` | 校验传输层（可选） | `bao-tree` 0.17+ BLAKE3 16 KiB 分组校验、区间租约自动回收、内容及映射分别撤销（`ERR_CONTENT_REVOKED` / `ERR_MAPPING_REVOKED`）、授权拒绝（`ERR_POLICY_DENIED`）、本地数据变化时中止（`ERR_LOCAL_DATA_CHANGED`） | 协议无关，可被多协议下载器、社区节点和模型分发宿主复用 |
 | `fluxlink-rv` | 会合与限额中继服务 | 共享中继核心，可信激活、签名策略同步、独立控制通道与结构化审计 | 不连接业务数据库，按实例隔离账本 |
-| `fluxlink-lab` | 仿真与基准 | Linux network namespace 全 NAT 矩阵仿真（含 Hairpin/NAT64/多端口块/UDP QoS/企业代理/1280B MTU）、弱网与缓冲膨胀仿真、与 EasyTier/iroh 对照基准测试 | 仅开发与 CI 使用 |
+| `fluxlink-lab` | 仿真与基准 | Linux network namespace 全 NAT 矩阵仿真（含 Hairpin/NAT64/多端口块/UDP QoS/1280B MTU）、弱网与缓冲膨胀仿真。企业代理仿真和与 EasyTier/iroh 的对照基准尚未实现 | 仅开发与 CI 使用 |
 | *(未来扩展)* `fluxlink-tun` / `fluxlink-mesh` | 组网扩展层（非 v1） | 跨平台 TUN 设备、IP 包走 `PeerConn` DATAGRAM 封装、Peer Relay 编排、路由与 IPAM | 独立可选 crate，不反向侵入核心传输层；浏览器互通亦不侵入核心层，仅在边缘节点桥接 |
 
 ### 宿主边界与许可红线（必须保持）
@@ -123,7 +122,7 @@ fluxlink-rv --serve "$CONTROLLER_PUBLIC_KEY_HEX" --udp-listen 127.0.0.1:8443 < "
 1. 可信控制员用 `fluxlink_rv::Controller::connect` 钉扎 RV 公钥，调用 `activate` 提交节点名、序号和策略代次下限、独立的签票与治理公钥、有效的签名全量快照。每次服务启动只接受一次成功激活。
 2. `--serve` 在同一 UDP 监听地址区分会合和转发。`0x02` 只接受有开孔预算的 `Direct` 票，校验激活密钥、双方身份和当前策略，不占中继账本。`0x01` 申请数据中继，签票方必须把 `activate` 返回的 `instance` 原样写入 `relay_instance`，同时绑定对应的 `rv_id`，不能自行生成代次。`register` 允许追加轮换的签票公钥。用签名策略撤销旧 key ID，不能覆盖已有 ID。
 3. 在最长 60 秒的策略租约到期前调用 `apply` 推送续期或增量。用 `status` 核对代次和序号。缺口或过期将停止转发，恢复需要新鲜全量快照。
-4. 部署方须持续读取标准错误并限制审计记录的访问和留存。审计队列满或写入失败会停止服务。按 Ctrl+C 或在 Unix 上发送 SIGTERM 可正常停服。停止后最多等待 2 秒排空输出；超时以失败状态退出，未写出的记录可能丢失。
+4. 部署方须持续读取标准错误并限制审计记录的访问和留存。会话审计队列满或写入失败会停止服务。未获准入的拒绝记录每秒最多写 16 条，超出部分以 `refusals_suppressed` 计数，不会停服。按 Ctrl+C 或在 Unix 上发送 SIGTERM 可正常停服。停止后最多等待 2 秒排空输出；超时以失败状态退出，未写出的记录可能丢失。
 
 当前服务只监听一个 UDP 地址。内嵌宿主也可独立运行 `RendezvousServer`，不启动中继。更复杂的 NAT 拓扑、活跃连接跨网热切换、代理或 WebSocket 适配、公网控制面和外部宿主接入仍须按[路线图](docs/06-roadmap-and-decisions.md)实现或验收。回环结果不能推断运营商网络性能。FluxDown 社区数据流例外 D7 仍待确认。
 

@@ -10,8 +10,8 @@ FluxLink 是面向中国大陆与全球复杂网络环境的 Rust P2P NAT 穿透
 
 ```text
 fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶ fluxlink-proto
-                              │ (可选 peer-relay)                  ▲
-                              └────────────▶ fluxlink-relay ───────┘
+                                                                   ▲
+                                             fluxlink-relay ───────┘
                                                    ▲
                                             fluxlink-rv (二进制)
 ```
@@ -21,7 +21,7 @@ fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶
 | `fluxlink-proto` | 纯类型、零 I/O、零 `unsafe` |
 | `fluxlink-sock` | 零 `unsafe`；默认构建零公网 HTTP/WS 客户端 |
 | `fluxlink-relay` | 零 `unsafe`；零业务 DB 依赖 |
-| `fluxlink-path` | 协议无关、不含控制面硬编码域名；`ws-relay` / `peer-relay` 为可选 feature |
+| `fluxlink-path` | 协议无关、不含控制面硬编码域名；代理中继由宿主注入|
 | `fluxlink-xfer` | 协议无关可选 crate；不反侵入 `path`/`sock` |
 | `fluxlink-rv` | 独立无状态二进制；复用 `fluxlink-relay`，无业务 DB |
 | `fluxlink-lab` | 仿真与基准，仅开发/CI 使用，不得被生产 crate 依赖 |
