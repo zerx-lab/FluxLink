@@ -1,12 +1,13 @@
 use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
-use crate::ProtoError;
 use crate::codec::{
     bounded_count, ensure_exhausted, put_len_prefixed, take, take_array, take_domain, take_i64,
     take_str, take_u8, take_u32, take_u64,
 };
+use crate::nat::CandidateKind;
 use crate::ticket::{AuditTraceId, PeerId, TicketId};
+use crate::{AppErrorCode, ProtoError};
 
 const POLICY_ENVELOPE_SIGN_DOMAIN: &[u8] = b"fluxlink-policy-envelope-v2";
 
@@ -198,6 +199,8 @@ pub enum PolicyTarget {
     /// Opaque directory mapping ID. Resource rules are expanded by the issuer.
     Mapping([u8; 16]),
     Ticket(TicketId),
+    /// Every ticket for a relay, by the service or by a member. Direct tickets stay valid.
+    Relaying,
 }
 
 /// Action enforced for a [`PolicyTarget`].
@@ -376,6 +379,7 @@ fn decode_policy_target(src: &mut &[u8]) -> Result<PolicyTarget, ProtoError> {
         4 => Ok(PolicyTarget::SigningKeyId(take_str(src)?.to_owned())),
         5 => Ok(PolicyTarget::Mapping(take_array::<16>(src)?)),
         6 => Ok(PolicyTarget::Ticket(TicketId(take_array::<16>(src)?))),
+        7 => Ok(PolicyTarget::Relaying),
         raw => Err(ProtoError::UnknownTag {
             field: "policy target",
             raw,
@@ -410,7 +414,37 @@ fn encode_policy_target(buf: &mut BytesMut, target: &PolicyTarget) {
             buf.put_u8(6);
             buf.put_slice(&id.0);
         }
+        PolicyTarget::Relaying => buf.put_u8(7),
     }
+}
+
+/// Data path that carries a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionPath {
+    /// Direct QUIC over native UDP.
+    Direct,
+    /// QUIC over the native UDP relay.
+    UdpRelay,
+    /// QUIC over the host's approved non-UDP relay.
+    HostedRelay,
+    /// Independent authenticated TCP transport.
+    TcpFallback,
+}
+
+/// Why a session ended, as seen by the reporting endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionCloseReason {
+    /// The local host released the session.
+    Released,
+    /// The local endpoint withdrew authorization, e.g. on expiry or revocation.
+    /// The peer receives the same code.
+    Denied(AppErrorCode),
+    /// The peer closed the session. An ordinary release carries no `FluxLink` code.
+    PeerClosed(Option<AppErrorCode>),
+    /// The relay ended the session, e.g. on expiry, spent quota or revocation.
+    RelayClosed(AppErrorCode),
+    /// The transport failed or timed out without an application close.
+    TransportLost,
 }
 
 /// Structured lifecycle event category emitted through `ObservabilitySink`.
@@ -418,6 +452,23 @@ fn encode_policy_target(buf: &mut BytesMut, target: &PolicyTarget) {
 pub enum ObservabilityEventKind {
     /// Active NAT profile was updated.
     NatProfileUpdated,
+    /// One destination was debited from the signed punch budget and is being tried.
+    PunchAttempted {
+        /// Origin of the candidate address.
+        candidate: CandidateKind,
+    },
+    /// Both peers accepted the ticket and the session can carry business data.
+    SessionEstablished {
+        /// Path that carries the session.
+        path: SessionPath,
+    },
+    /// An established session ended. Emitted once for each `SessionEstablished`.
+    SessionClosed {
+        /// Path that carried the session.
+        path: SessionPath,
+        /// Which side ended the session, and why.
+        reason: SessionCloseReason,
+    },
     /// Connectivity candidate pair raced or selected.
     PathSelected {
         /// Name of the winning traversal strategy or ladder rung.
@@ -432,13 +483,19 @@ pub enum ObservabilityEventKind {
     },
     /// Session or stream rejected by `PolicyGuard` or `SessionAuthorizer`.
     PolicyRejected {
-        /// Rejection reason code.
+        /// Rejection code as displayed by `AppErrorCode`, e.g. `ERR_CONTENT_REVOKED`.
         reason: String,
     },
     /// Chunk group verification failed and was attributed to `peer_id`.
     VerificationFailed {
         /// Peer that sent invalid chunk data.
         peer_id: PeerId,
+    },
+    /// The local file behind a shared range changed or failed its own check, so sharing it
+    /// stopped. The remote peer is not at fault.
+    LocalDataChanged {
+        /// Content whose local copy is no longer valid.
+        content_id: ContentId,
     },
     /// Transfer completed or terminated.
     TransferCompleted {
@@ -578,6 +635,7 @@ mod tests {
                     PolicyTarget::Ticket(TicketId([8; 16])),
                     PolicyAction::Revoke,
                 ),
+                entry(PolicyTarget::Relaying, PolicyAction::Revoke),
             ],
             String::from("gov-2026"),
             &signing_key,

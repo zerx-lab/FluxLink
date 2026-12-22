@@ -207,6 +207,8 @@ impl SignedReceipt {
             .map_err(|_| ProtoError::InvalidSignature)
     }
 
+    /// Compares byte counts only. Each side records its own locally confirmed terminal code,
+    /// so a one-sided abort leaves different codes without contradicting either report.
     pub fn reconcile(
         &self,
         issued: &TicketPayload,
@@ -222,13 +224,11 @@ impl SignedReceipt {
         }
         let exceeded = self.receipt.verified_bytes > other.receipt.sent_bytes
             || other.receipt.verified_bytes > self.receipt.sent_bytes;
-        Ok(
-            if !exceeded && self.receipt.terminal_code == other.receipt.terminal_code {
-                ReceiptEvidence::Corroborated
-            } else {
-                ReceiptEvidence::Disputed
-            },
-        )
+        Ok(if exceeded {
+            ReceiptEvidence::Disputed
+        } else {
+            ReceiptEvidence::Corroborated
+        })
     }
 
     /// Only locally verified received bytes count as delivery credit for the remote peer.
@@ -399,6 +399,64 @@ mod tests {
         );
         let wire = sender.encode();
         assert_eq!(SignedReceipt::decode(&wire)?.receipt, sender.receipt);
+        Ok(())
+    }
+
+    #[test]
+    fn one_sided_local_abort_is_not_a_byte_dispute() -> Result<(), Box<dyn std::error::Error>> {
+        let a = SigningKey::from_bytes(&[1; 32]);
+        let b = SigningKey::from_bytes(&[2; 32]);
+        let issued = TicketPayload {
+            version: PROTOCOL_VERSION,
+            ticket_id: TicketId([1; 16]),
+            audit_trace_id: AuditTraceId([2; 16]),
+            app_id: 1,
+            policy_epoch: 3,
+            flags: TicketFlags::empty(),
+            initiator_pk: PeerId(a.verifying_key().to_bytes()),
+            responder_pk: PeerId(b.verifying_key().to_bytes()),
+            relay_target: RelayTarget::Direct,
+            relay_instance: [0; 16],
+            binding: None,
+            relay_quota_bytes: 0,
+            punch_budget: 0,
+            issued_at: 10,
+            expires_at: 60,
+            app_scope: 2,
+            app_claims: vec![],
+        };
+        let report = |key: &SigningKey, remote_peer, verified_bytes, sent_bytes, code| {
+            SignedReceipt::sign(
+                TransferReceipt {
+                    ticket_id: issued.ticket_id,
+                    audit_trace_id: issued.audit_trace_id,
+                    app_id: 1,
+                    local_peer: PeerId(key.verifying_key().to_bytes()),
+                    remote_peer,
+                    content_id: None,
+                    verified_bytes,
+                    sent_bytes,
+                    duration_ms: 333,
+                    terminal_code: code,
+                },
+                key,
+            )
+        };
+        // Only the seeder confirms its own file change; the downloader just sees a reset.
+        let code = Some(String::from("ERR_LOCAL_DATA_CHANGED"));
+        let seeder = report(&a, issued.responder_pk, 0, 1024, code);
+        let downloader = report(&b, issued.initiator_pk, 512, 0, None);
+        for (local, remote) in [(&seeder, &downloader), (&downloader, &seeder)] {
+            assert_eq!(
+                local.reconcile(&issued, Some(remote))?,
+                ReceiptEvidence::Corroborated
+            );
+        }
+        let excessive = report(&b, issued.initiator_pk, 1025, 0, None);
+        assert_eq!(
+            seeder.reconcile(&issued, Some(&excessive))?,
+            ReceiptEvidence::Disputed
+        );
         Ok(())
     }
 }

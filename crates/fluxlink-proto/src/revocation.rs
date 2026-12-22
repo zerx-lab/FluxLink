@@ -9,7 +9,7 @@ use crate::control::{ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, Po
 use crate::ticket::{ContentBinding, PeerId, RelayTarget, SignedTicket, TicketPayload};
 use crate::{AppErrorCode, ProtoError};
 
-const MAX_POLICY_LEASE_SECS: u32 = 60;
+pub(crate) const MAX_POLICY_LEASE_SECS: u32 = 60;
 /// Combined target budget across snapshots and all subsequent deltas.
 pub(crate) const MAX_REVOKED_TARGETS: usize = 16_384;
 
@@ -250,6 +250,9 @@ impl PolicyState {
             PolicyTarget::Peer(lease.responder_pk),
         ] {
             self.permit(&target, AppErrorCode::PolicyDenied)?;
+        }
+        if lease.relay_target != RelayTarget::Direct {
+            self.permit(&PolicyTarget::Relaying, AppErrorCode::PolicyDenied)?;
         }
         if let RelayTarget::Peer { relay_pk, .. } = lease.relay_target {
             self.permit(&PolicyTarget::Peer(relay_pk), AppErrorCode::PolicyDenied)?;

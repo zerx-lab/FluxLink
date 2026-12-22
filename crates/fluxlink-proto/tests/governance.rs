@@ -14,6 +14,9 @@ use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
 };
 
+#[path = "governance/adversarial.rs"]
+mod adversarial;
+
 const NOW: i64 = 1_000;
 const EXPIRY: i64 = 1_030;
 const EXE: &[u8] = b"MZ0123456789abcdef";
@@ -317,10 +320,14 @@ fn nested_payload_requires_review_and_remains_subject_to_class_bans()
     Ok(())
 }
 
-#[test]
-fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
--> Result<(), Box<dyn std::error::Error>> {
-    // One gray pixel: unit quantization and one-symbol DC/AC Huffman tables.
+// One grayscale pixel with a zlib stream and chunk CRCs.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\
+    \0\0\0\nIDATx\x9cc`\0\0\0\x02\0\x01H\xaf\xa4q\0\0\0\0IEND\xae\x42\x60\x82";
+const GIF: &[u8] =
+    b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+
+// One gray pixel: unit quantization and one-symbol DC/AC Huffman tables.
+fn gray_jpeg() -> Vec<u8> {
     let mut jpeg = b"\xff\xd8\xff\xdb\0\x43\0".to_vec();
     jpeg.extend_from_slice(&[1; 64]);
     jpeg.extend_from_slice(b"\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0");
@@ -330,6 +337,92 @@ fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
         jpeg.extend_from_slice(&[0; 16]);
     }
     jpeg.extend_from_slice(b"\xff\xda\0\x08\x01\x01\0\0\x3f\0\x3f\xff\xd9");
+    jpeg
+}
+
+/// Splice `segment` into a valid image, `tail` bytes before its end.
+fn splice(image: &[u8], tail: usize, segment: &[u8]) -> Result<Vec<u8>, &'static str> {
+    let at = image.len().checked_sub(tail).ok_or("image too short")?;
+    let (head, tail) = image.split_at_checked(at).ok_or("image too short")?;
+    Ok([head, segment, tail].concat())
+}
+
+#[test]
+fn inspection_rejects_archives_hidden_in_image_metadata() -> Result<(), Box<dyn std::error::Error>>
+{
+    let jpeg = gray_jpeg();
+    let after_soi = jpeg.len().checked_sub(2).ok_or("short jpeg")?;
+    for (payload, accepted) in [
+        (b"plain comment text".as_slice(), true),
+        (b"PK\x03\x04 zip member", false),
+        (b"Rar!\x1a\x07\x01\0 volume", false),
+        (b"7z\xbc\xaf\x27\x1c\0\x04 header", false),
+    ] {
+        let len = u8::try_from(payload.len())?;
+        let segment_len = len.checked_add(2).ok_or("long payload")?;
+        let png = [&[0, 0, 0, len], b"prVt".as_slice(), payload, &[0; 4]].concat();
+        let gif = [&[0x21, 0xfe, len], payload, &[0]].concat();
+        let com = [&[0xff, 0xfe, 0, segment_len], payload].concat();
+        for sample in [
+            splice(PNG, 12, &png)?,
+            splice(GIF, 1, &gif)?,
+            splice(&jpeg, after_soi, &com)?,
+        ] {
+            let result = Classification::inspect(&sample, None);
+            if accepted {
+                assert!(result?.includes(FileClass::Image));
+            } else {
+                assert!(matches!(result, Err(GovernanceError::Unclassified)));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A valid PNG with a private chunk of `len` zero bytes right after its header.
+fn padded_png(len: usize) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let size = u32::try_from(len)?.to_be_bytes();
+    let chunk = [&size, b"prVt".as_slice(), &vec![0; len], &[0; 4]].concat();
+    let tail = PNG.len().checked_sub(33).ok_or("short png")?;
+    Ok(splice(PNG, tail, &chunk)?)
+}
+
+#[test]
+fn inspection_rejects_images_that_open_as_tar_or_iso() -> Result<(), Box<dyn std::error::Error>> {
+    // The image header doubles as the member name of a v7 header, which has no magic.
+    let mut tar = padded_png(1024)?;
+    assert!(Classification::inspect(&tar, None)?.includes(FileClass::Image));
+    let sum = tar
+        .iter()
+        .take(512)
+        .fold(8 * 32, |sum, &byte| sum + u32::from(byte));
+    tar.get_mut(148..156)
+        .ok_or("short tar")?
+        .copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    assert!(matches!(
+        Classification::inspect(&tar, None),
+        Err(GovernanceError::Unclassified)
+    ));
+
+    // The first 32 KiB of a disc image are unused and hold the image header.
+    for magic in [b"CD001", b"NSR02", b"NSR03"] {
+        let mut disc = padded_png(40 * 1024)?;
+        assert!(Classification::inspect(&disc, None)?.includes(FileClass::Image));
+        disc.get_mut(0x8001..0x8006)
+            .ok_or("short disc")?
+            .copy_from_slice(magic);
+        assert!(matches!(
+            Classification::inspect(&disc, None),
+            Err(GovernanceError::Unclassified)
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
+-> Result<(), Box<dyn std::error::Error>> {
+    let jpeg = gray_jpeg();
     let clean = Classification::inspect(&jpeg, Some("image/jpeg"))?;
     assert!(clean.includes(FileClass::Image));
     assert!(!clean.includes(FileClass::Archive));
@@ -340,21 +433,15 @@ fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
         Err(GovernanceError::Unclassified)
     ));
 
-    // One grayscale pixel with a zlib stream and chunk CRCs.
-    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\
-        \0\0\0\nIDATx\x9cc`\0\0\0\x02\0\x01H\xaf\xa4q\0\0\0\0IEND\xae\x42\x60\x82";
-    for (sample, mime) in [
-        (png.as_slice(), "image/jpeg"),
-        (b"%PDF-1.7\n", "application/zip"),
-    ] {
+    for (sample, mime) in [(PNG, "image/jpeg"), (b"%PDF-1.7\n", "application/zip")] {
         assert!(matches!(
             Classification::inspect(sample, Some(mime)),
             Err(GovernanceError::ConflictingEvidence)
         ));
     }
-    let clean = Classification::inspect(png, Some("image/png"))?;
+    let clean = Classification::inspect(PNG, Some("image/png"))?;
     assert!(clean.includes(FileClass::Image));
-    let mut png_polyglot = png.to_vec();
+    let mut png_polyglot = PNG.to_vec();
     png_polyglot.extend_from_slice(b"PK\x03\x04");
     assert!(matches!(
         Classification::inspect(&png_polyglot, None),
@@ -384,10 +471,11 @@ fn inspection_is_conservative_about_polyglots_and_self_extracting_payloads()
 #[test]
 fn inspection_requires_image_structure_and_skips_global_palette()
 -> Result<(), Box<dyn std::error::Error>> {
-    let gif =
-        b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
-    assert!(Classification::inspect(gif, Some("image/gif"))?.includes(FileClass::Image));
+    assert!(Classification::inspect(GIF, Some("image/gif"))?.includes(FileClass::Image));
     let invalid: &[&[u8]] = &[
+        b"GIF89a\x01\0\x01\0\0\0\0;",
+        b"GIF89a\x01\0\x01\0\0\0\0!\xfe\x07payload\0;",
+        b"GIF89a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\0;",
         b"GIF89a\x01\0\x01\0\x80\0\0;",
         b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xae\x42\x60\x82",
         b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\0\0\0\0:~\x9bU\0\0\0\0IEND\xae\x42\x60\x82",
@@ -592,6 +680,317 @@ fn rollback_does_not_hide_a_temporary_ban() -> Result<(), Box<dyn std::error::Er
 }
 
 #[test]
+fn backdated_snapshot_keeps_retired_grants_revoked_until_they_expire_everywhere()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let key = host.key.verifying_key();
+    host.publish(1, Rules::default())?;
+    let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
+    let expiry = ticket.payload.expires_at;
+    let mut ban = Rules::default();
+    ban.revoked
+        .insert(PolicyTarget::Mapping(host.original.mapping_id));
+    host.publish(2, ban)?;
+
+    // The issuer is already past the ticket's expiry, but dates the lifted ban
+    // earlier to tolerate receivers whose clocks run behind.
+    let snapshot = |issued_at: i64, sequence| PolicyRevision {
+        sequence,
+        base_sequence: None,
+        min_policy_epoch: 1,
+        issued_at,
+        expires_at: issued_at.saturating_add(40),
+    };
+    let wire = host.directory.publish(
+        Rules::default(),
+        snapshot(expiry.saturating_sub(10), 3),
+        "policy".into(),
+        &host.key,
+        expiry.saturating_add(1),
+    )?;
+    let slow = expiry.saturating_sub(5);
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(PolicyEnvelope::decode(&wire)?, &key, slow)?;
+    receiver.check_binding(host.original, slow)?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, slow),
+        Err(PolicyError::Revoked { .. })
+    ));
+
+    // No receiver can accept this snapshot before the ticket expires.
+    let wire = host.directory.publish(
+        Rules::default(),
+        snapshot(expiry, 4),
+        "policy".into(),
+        &host.key,
+        expiry.saturating_add(1),
+    )?;
+    let targets: Vec<_> = PolicyEnvelope::decode(&wire)?
+        .entries
+        .into_iter()
+        .map(|entry| entry.target)
+        .collect();
+    assert_eq!(targets, [PolicyTarget::Relaying]);
+    Ok(())
+}
+
+#[test]
+fn lifting_a_relay_ban_does_not_revive_grants_for_receivers_running_behind()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let key = host.key.verifying_key();
+    let relay = || Rules {
+        allow_relay: true,
+        ..Rules::default()
+    };
+    host.publish(1, relay())?;
+    let route = Route::Relay {
+        target: RelayTarget::Rv {
+            rv_id: "rv-1".into(),
+        },
+        instance: [7; 16],
+        quota_bytes: 1024,
+    };
+    let ticket = host.issue(grant(host.original, 1, route))?;
+    let expiry = ticket.payload.expires_at;
+    let revision = |issued_at: i64, sequence| PolicyRevision {
+        sequence,
+        base_sequence: None,
+        min_policy_epoch: 1,
+        issued_at,
+        expires_at: issued_at.saturating_add(40),
+    };
+    // The ban needs no entry for a ticket that expires when the ban takes effect.
+    host.directory.publish(
+        Rules::default(),
+        revision(expiry, 2),
+        "policy".into(),
+        &host.key,
+        expiry.saturating_add(1),
+    )?;
+    // The next revision is dated earlier, so it can still meet the ticket alive.
+    let wire = host.directory.publish(
+        relay(),
+        revision(expiry.saturating_sub(10), 3),
+        "policy".into(),
+        &host.key,
+        expiry.saturating_add(1),
+    )?;
+    let slow = expiry.saturating_sub(5);
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(PolicyEnvelope::decode(&wire)?, &key, slow)?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, slow),
+        Err(PolicyError::Revoked { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_full_ledger_does_not_forget_grants_a_backdated_snapshot_must_cover()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    let binding = host.original;
+    let mut expiry = NOW;
+    for id in 1..=16 {
+        expiry = host
+            .issue(grant(binding, id, Route::Direct))?
+            .payload
+            .expires_at;
+    }
+    for (sequence, now, full) in [
+        (2, expiry.saturating_add(1), true),
+        (3, expiry.saturating_add(60), false),
+    ] {
+        host.directory.publish(
+            Rules::default(),
+            PolicyRevision {
+                sequence,
+                base_sequence: None,
+                min_policy_epoch: 1,
+                issued_at: now.saturating_sub(5),
+                expires_at: now.saturating_add(30),
+            },
+            "policy".into(),
+            &host.key,
+            now,
+        )?;
+        let issued = host.directory.issue(
+            grant(binding, 17, Route::Direct),
+            "issuer".into(),
+            &host.key,
+            now,
+        );
+        assert_eq!(matches!(issued, Err(GovernanceError::Capacity)), full);
+        assert_eq!(issued.is_ok(), !full);
+    }
+    Ok(())
+}
+
+#[test]
+fn raising_the_epoch_floor_does_not_spend_the_target_budget_on_dead_tickets()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let relay = Rules {
+        allow_relay: true,
+        ..Rules::default()
+    };
+    host.publish(1, relay)?;
+    let ticket = host.issue(grant(
+        host.original,
+        1,
+        Route::Relay {
+            target: RelayTarget::Rv {
+                rv_id: "rv-1".into(),
+            },
+            instance: [9; 16],
+            quota_bytes: 1024,
+        },
+    ))?;
+    // The bans and the relaying-off target use the whole receiver budget. The floor
+    // revokes the ticket.
+    let wire = host.directory.publish(
+        Rules {
+            revoked: (0..16_383_u32)
+                .map(|id| PolicyTarget::AppId(id.saturating_add(2)))
+                .collect(),
+            ..Rules::default()
+        },
+        PolicyRevision {
+            sequence: 2,
+            base_sequence: None,
+            min_policy_epoch: 2,
+            issued_at: NOW,
+            expires_at: EXPIRY,
+        },
+        "policy".into(),
+        &host.key,
+        NOW,
+    )?;
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(
+        PolicyEnvelope::decode(&wire)?,
+        &host.key.verifying_key(),
+        NOW,
+    )?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, NOW),
+        Err(PolicyError::Revoked { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn turning_relaying_off_takes_one_target_for_any_number_of_grants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let relay = || Rules {
+        allow_relay: true,
+        ..Rules::default()
+    };
+    host.publish(1, relay())?;
+    let mut tickets = Vec::new();
+    for id in 1..=8 {
+        let route = Route::Relay {
+            target: RelayTarget::Rv {
+                rv_id: "rv-1".into(),
+            },
+            instance: [9; 16],
+            quota_bytes: 1024,
+        };
+        tickets.push(host.issue(grant(host.original, id, route))?);
+    }
+    // Other bans leave a single slot.
+    let banned = host.publish(2, app_bans(16_383))?;
+    for ticket in &tickets {
+        assert!(matches!(
+            banned.check_ticket(ticket, NOW),
+            Err(PolicyError::Revoked { .. })
+        ));
+    }
+    // Lifting the ban must keep the old grants revoked, or not happen at all.
+    let lift = |count| Rules {
+        allow_relay: true,
+        ..app_bans(count)
+    };
+    assert!(matches!(
+        host.publish(3, lift(16_377)),
+        Err(GovernanceError::Capacity)
+    ));
+    let lifted = host.publish(3, lift(16_376))?;
+    for ticket in &tickets {
+        assert!(matches!(
+            lifted.check_ticket(ticket, NOW),
+            Err(PolicyError::Revoked { .. })
+        ));
+    }
+    Ok(())
+}
+
+fn app_bans(count: u32) -> Rules {
+    Rules {
+        revoked: (0..count)
+            .map(|id| PolicyTarget::AppId(id.saturating_add(2)))
+            .collect(),
+        ..Rules::default()
+    }
+}
+
+#[test]
+fn retired_grants_do_not_spend_the_target_budget_while_their_mapping_is_banned()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
+    host.directory.retire_mapping(host.original.mapping_id)?;
+    // Relaying-off and the mapping tombstone take the last two slots, on the first ban
+    // and on its renewal.
+    for sequence in [2, 3] {
+        let receiver = host.publish(sequence, app_bans(16_382))?;
+        assert!(matches!(
+            receiver.check_ticket(&ticket, NOW),
+            Err(PolicyError::Revoked {
+                code: AppErrorCode::MappingRevoked,
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_oversized_ruleset_is_refused_without_dropping_the_current_policy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    assert!(matches!(
+        host.publish(2, app_bans(16_384)),
+        Err(GovernanceError::Capacity)
+    ));
+    // Issuance stops, but a delta still finds the revision it builds on.
+    assert!(matches!(
+        host.issue(grant(host.original, 1, Route::Direct)),
+        Err(GovernanceError::SnapshotRequired)
+    ));
+    host.directory.publish_delta(
+        app_bans(16_383),
+        PolicyRevision {
+            sequence: 2,
+            base_sequence: Some(1),
+            min_policy_epoch: 1,
+            issued_at: NOW,
+            expires_at: EXPIRY,
+        },
+        "policy".into(),
+        &host.key,
+        NOW,
+    )?;
+    host.issue(grant(host.original, 1, Route::Direct))?;
+    Ok(())
+}
+
+#[test]
 fn retirement_delta_and_snapshot_block_binding_without_ticket()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
@@ -705,6 +1104,31 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
         host.issue(grant(binding, 2, relay(0))),
         Err(GovernanceError::Ineligible)
     ));
+    // `grant` names peers 1 and 2 as the parties, and neither can be the relay.
+    for (id, relay, eligible) in [(5, 1, false), (6, 2, false), (7, 3, true)] {
+        let route = Route::Relay {
+            target: RelayTarget::Peer {
+                relay_pk: PeerId([relay; 32]),
+                static_endpoints: vec!["203.0.113.7:443".parse()?],
+            },
+            instance: [9; 16],
+            quota_bytes: 1024,
+        };
+        match host.issue(grant(binding, id, route)) {
+            Ok(ticket) => {
+                assert!(eligible, "relay {relay}");
+                assert!(
+                    ticket.payload.flags.contains(
+                        TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_PEER_RELAY)
+                    )
+                );
+            }
+            Err(error) => {
+                assert!(!eligible, "relay {relay}: {error}");
+                assert!(matches!(error, GovernanceError::Ineligible));
+            }
+        }
+    }
     let direct = host.issue(grant(binding, 3, Route::Direct))?;
     assert_eq!(direct.payload.relay_target, RelayTarget::Direct);
     assert!(!direct.payload.flags.contains(TicketFlags::ALLOW_RELAY_DATA));

@@ -97,6 +97,18 @@ impl Classification {
         } else {
             return Err(GovernanceError::Unclassified);
         };
+        // Structurally valid metadata can still carry a payload that other programs open.
+        let foreign = match classes {
+            [FileClass::Image] => embeds_container(data),
+            [FileClass::Document, ..] => false,
+            // Archives are already among the classes, but documents are not.
+            [FileClass::Audio, ..] => embeds_pdf(data),
+            // Code can name the format anywhere, so only check where readers must look.
+            _ => embeds_pdf(data.get(..PDF_HEADER_WINDOW).unwrap_or(data)),
+        };
+        if foreign {
+            return Err(GovernanceError::Unclassified);
+        }
         if let Some(mime) = mime {
             let kind = mime.split_once(';').map_or(mime, |(kind, _)| kind).trim();
             if !kind.eq_ignore_ascii_case("application/octet-stream")
@@ -125,6 +137,155 @@ impl Classification {
 
 const fn bit(class: FileClass) -> u16 {
     1_u16 << (class as u8)
+}
+
+/// Readers conventionally accept a PDF header anywhere in the first 1024 bytes.
+const PDF_HEADER_WINDOW: usize = 1024;
+
+/// PDF readers skip foreign bytes before the header, and some search the whole file.
+fn embeds_pdf(data: &[u8]) -> bool {
+    data.windows(5).any(|window| window == b"%PDF-")
+}
+
+/// ZIP, RAR, 7z, CAB and PDF readers scan past a foreign prefix, so a file stored inside
+/// an image segment opens as if it were standalone. TAR and ISO images leave room for
+/// the image header in a member name or in the unused first 16 sectors. A macOS disc
+/// image is located by its 512-byte trailer, whose reserved tail can hold an image end.
+fn embeds_container(data: &[u8]) -> bool {
+    data.windows(8).any(|window| {
+        matches!(
+            window,
+            [b'P', b'K', 3, 4, ..]
+                | [b'R', b'a', b'r', b'!', 0x1a, 7, ..]
+                | [b'7', b'z', 0xbc, 0xaf, 0x27, 0x1c, ..]
+                | b"MSCF\0\0\0\0"
+                | [b'%', b'P', b'D', b'F', b'-', ..]
+        )
+    }) || data
+        .windows(30)
+        .any(|header| is_cabinet(header, data.len()))
+        || data
+            .last_chunk::<512>()
+            .is_some_and(|trailer| trailer.starts_with(b"koly"))
+        || data
+            .as_chunks::<512>()
+            .0
+            .iter()
+            .any(|block| is_tar_header(block))
+        || data.as_chunks::<2048>().0.iter().skip(16).any(|sector| {
+            matches!(
+                sector.get(1..6),
+                Some(b"CD001" | b"NSR02" | b"NSR03") // ISO 9660, UDF
+            )
+        })
+}
+
+/// Some extractors ignore the reserved bytes after the CAB signature and only warn about the
+/// version, but all need a file table inside the cabinet, a folder and a file.
+fn is_cabinet(header: &[u8], total: usize) -> bool {
+    let number = |at: usize| {
+        let field = header.get(at..)?.first_chunk::<4>()?;
+        Some(u32::from_le_bytes(*field))
+    };
+    header.starts_with(b"MSCF")
+        && match (number(8), number(16), number(26)) {
+            (Some(size), Some(files), Some(counts)) => {
+                files < size
+                    && usize::try_from(files).is_ok_and(|at| at < total)
+                    && counts & 0xffff != 0
+                    && counts >> 16 != 0
+            }
+            _ => false,
+        }
+}
+
+/// The checksum is the only mark shared by all TAR variants: v7 headers have no magic.
+/// Extractors skip damaged blocks, so any block may start the archive.
+fn is_tar_header(block: &[u8]) -> bool {
+    let Some((head, rest)) = block.split_at_checked(148) else {
+        return false;
+    };
+    let Some((field, tail)) = rest.split_first_chunk::<8>() else {
+        return false;
+    };
+    // The checksum field itself counts as eight spaces.
+    let (sum, high) = head
+        .iter()
+        .chain(tail)
+        .fold((8 * 32_u64, 0_u64), |(sum, high), &byte| {
+            (
+                sum.saturating_add(u64::from(byte)),
+                high.saturating_add(u64::from(byte >> 7)),
+            )
+        });
+    // Some old writers summed signed bytes, and extractors accept both.
+    let signed = sum.cast_signed() - high.saturating_mul(256).cast_signed();
+
+    // Base-256: a marker byte of 0x80, or 0xff for a negative number.
+    let binary = i64::from_be_bytes(*field);
+    let positive = binary ^ i64::MIN;
+    if binary < 0 && (binary == signed || positive == signed || positive == sum.cast_signed()) {
+        return true;
+    }
+    // Parsers disagree about what may surround the digits. An unsigned sum is too large
+    // to match by accident, so accept any of it.
+    let mut runs = field.split(|byte| !matches!(byte, b'0'..=b'7'));
+    if runs.any(|digits| octal(digits) == Some(sum)) {
+        return true;
+    }
+    // A signed sum is often a single digit, which compressed data matches by accident.
+    // Require a well-formed field, and a member size without which nothing is extracted.
+    let matches = octal(field)
+        .is_some_and(|stored| stored == sum || stored == signed.unsigned_abs())
+        || (signed == 0 && reads_as_zero(field));
+    matches && head.get(124..136).is_some_and(is_member_size)
+}
+
+fn is_blank(byte: u8) -> bool {
+    matches!(byte, 0 | b'\t'..=b'\r' | 0x1c..=0x1f | b' ')
+}
+
+/// Extractors take an empty number for zero, and a NUL ends it whatever follows.
+fn reads_as_zero(field: &[u8]) -> bool {
+    field
+        .iter()
+        .find(|&&byte| byte == 0 || !is_blank(byte))
+        .is_none_or(|&byte| byte == 0)
+}
+
+/// Unlike the checksum, a size may be empty or end in junk for some extractors.
+fn is_member_size(field: &[u8]) -> bool {
+    let Some(start) = field.iter().position(|&byte| !is_blank(byte)) else {
+        return true;
+    };
+    matches!(
+        field.get(start..),
+        Some([b'0'..=b'7', ..] | [b'+' | b'-', b'0'..=b'7', ..] | [0x80, 0, 0, 0, ..])
+    )
+}
+
+/// Read a TAR number the way the most lenient extractors do: optional blanks, sign and
+/// `0o` prefix, then octal digits with `_` separators up to a blank or the field's end.
+/// The sign is dropped.
+fn octal(field: &[u8]) -> Option<u64> {
+    let start = field.iter().position(|&byte| !is_blank(byte))?;
+    let mut digits = field.get(start..)?;
+    if let [b'+' | b'-', rest @ ..] = digits {
+        digits = rest;
+    }
+    if let [b'0', b'o' | b'O', rest @ ..] = digits {
+        digits = rest;
+    }
+    let mut value = None;
+    for byte in digits {
+        match byte {
+            b'0'..=b'7' => value = Some((value.unwrap_or(0) << 3) | u64::from(byte & 7)),
+            b'_' => {}
+            _ if is_blank(*byte) => break,
+            _ => return None,
+        }
+    }
+    value
 }
 
 /// A PNG container must end exactly at its `IEND` chunk.
@@ -268,7 +429,7 @@ fn jpeg_complete(data: &[u8]) -> bool {
     }
 }
 
-/// A GIF container must end exactly at its `0x3B` trailer block.
+/// A GIF container must hold image data and end exactly at its `0x3B` trailer block.
 fn gif_complete(data: &[u8]) -> bool {
     let Some(&packed) = data.get(10) else {
         return false;
@@ -276,13 +437,14 @@ fn gif_complete(data: &[u8]) -> bool {
     let Some(mut rest) = data.get(13..).and_then(|rest| skip_palette(rest, packed)) else {
         return false;
     };
+    let mut has_image = false;
     loop {
         let Some((&block, after)) = rest.split_first() else {
             return false;
         };
         rest = after;
         match block {
-            0x3B => return rest.is_empty(),
+            0x3B => return has_image && rest.is_empty(),
             0x21 => {
                 rest = match rest.get(1..) {
                     Some(rest) => rest,
@@ -309,6 +471,7 @@ fn gif_complete(data: &[u8]) -> bool {
                     Some(rest) => rest,
                     None => return false,
                 };
+                has_image |= rest.first().is_some_and(|&len| len != 0);
                 rest = match gif_sub_blocks(rest) {
                     Some(rest) => rest,
                     None => return false,

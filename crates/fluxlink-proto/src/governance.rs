@@ -12,7 +12,7 @@ use crate::ProtoError;
 use crate::control::{
     ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
 };
-use crate::revocation::{MAX_REVOKED_TARGETS, PolicyError, PolicyState};
+use crate::revocation::{MAX_POLICY_LEASE_SECS, MAX_REVOKED_TARGETS, PolicyError, PolicyState};
 use crate::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -36,7 +36,7 @@ pub enum GovernanceError {
     SnapshotRequired,
     #[error("a mapping or an active ticket already has this ID")]
     Duplicate,
-    #[error("the grant or mapping ledger is full")]
+    #[error("the grant ledger, the mapping ledger or the policy target budget is full")]
     Capacity,
     #[error(transparent)]
     Policy(#[from] PolicyError),
@@ -117,9 +117,14 @@ impl Grant {
                 }
                 let flags = match &target {
                     RelayTarget::Rv { rv_id } if !rv_id.is_empty() => TicketFlags::ALLOW_RELAY_DATA,
+                    // A party cannot also be the independent relay between both.
                     RelayTarget::Peer {
-                        static_endpoints, ..
-                    } if !static_endpoints.is_empty() => {
+                        relay_pk,
+                        static_endpoints,
+                    } if !static_endpoints.is_empty()
+                        && *relay_pk != self.initiator.peer
+                        && *relay_pk != self.responder.peer =>
+                    {
                         TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_PEER_RELAY)
                     }
                     _ => return Err(GovernanceError::Ineligible),
@@ -191,10 +196,49 @@ fn copy_target(target: &PolicyTarget) -> PolicyTarget {
         PolicyTarget::SigningKeyId(key_id) => PolicyTarget::SigningKeyId(key_id.to_owned()),
         PolicyTarget::Mapping(id) => PolicyTarget::Mapping(*id),
         PolicyTarget::Ticket(id) => PolicyTarget::Ticket(*id),
+        PolicyTarget::Relaying => PolicyTarget::Relaying,
     }
 }
 
+/// Whether a broader target already denies this ticket, so it needs no entry of its own.
+fn covered(revoked: &BTreeSet<PolicyTarget>, ticket: &TicketPayload) -> bool {
+    let (relaying, relay) = match &ticket.relay_target {
+        RelayTarget::Direct => (None, None),
+        RelayTarget::Rv { .. } => (Some(PolicyTarget::Relaying), None),
+        RelayTarget::Peer { relay_pk, .. } => (
+            Some(PolicyTarget::Relaying),
+            Some(PolicyTarget::Peer(*relay_pk)),
+        ),
+    };
+    let binding = ticket.binding.map(|binding| {
+        [
+            PolicyTarget::Mapping(binding.mapping_id),
+            PolicyTarget::Content(binding.content_id),
+        ]
+    });
+    [
+        PolicyTarget::GlobalKillSwitch,
+        PolicyTarget::AppId(ticket.app_id),
+        PolicyTarget::Peer(ticket.initiator_pk),
+        PolicyTarget::Peer(ticket.responder_pk),
+    ]
+    .iter()
+    .chain(binding.iter().flatten())
+    .chain(&relaying)
+    .chain(&relay)
+    .any(|target| revoked.contains(target))
+}
+
 impl Directory {
+    /// `live_grant_limit` bounds the grants kept for revocation. Each one stays for its
+    /// lifetime plus [`MAX_POLICY_LEASE_SECS`], so allow for the peak issue rate times
+    /// that sum. A full ledger refuses new grants.
+    ///
+    /// One policy holds at most 16,384 targets. A ban, including turning relaying off, needs
+    /// one target for any number of grants. Rules that do not allow relaying, the default,
+    /// always spend that one. Lifting a ban needs one target per live grant that it
+    /// revoked, so a ban can always be published, while lifting it may have to wait for
+    /// those grants to expire. See [`Self::publish`].
     pub fn new(min_sequence: u64, min_epoch: u64, live_grant_limit: usize) -> Self {
         Self {
             contents: BTreeMap::new(),
@@ -282,7 +326,19 @@ impl Directory {
         Ok(())
     }
 
-    fn targets(&self, rules: &mut Rules) {
+    /// A receiver may apply any revision from its `issued_at`, which can precede the
+    /// issuer's clock by up to one policy lease. Forget a grant only once no such
+    /// revision could reach a receiver that still sees the ticket as active.
+    fn prune(&mut self, now: i64) {
+        let horizon = now.saturating_sub(i64::from(MAX_POLICY_LEASE_SECS));
+        self.live
+            .retain(|_, grant| grant.ticket.payload.expires_at > horizon);
+    }
+
+    fn targets(&self, rules: &mut Rules, revision: &PolicyRevision) {
+        if !rules.allow_relay {
+            rules.revoked.insert(PolicyTarget::Relaying);
+        }
         rules.revoked.extend(
             self.retired_mappings
                 .iter()
@@ -304,13 +360,29 @@ impl Directory {
                 rules.revoked.insert(PolicyTarget::Mapping(id));
             }
         }
-        for (&id, grant) in &self.live {
-            if grant.retired
-                || (!rules.allow_relay && grant.ticket.payload.relay_target != RelayTarget::Direct)
-            {
-                rules.revoked.insert(PolicyTarget::Ticket(id));
-            }
-        }
+        let keys: HashSet<&str> = rules
+            .revoked
+            .iter()
+            .filter_map(|target| match target {
+                PolicyTarget::SigningKeyId(id) => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let tickets: Vec<_> = self
+            .live
+            .iter()
+            .filter(|(_, grant)| {
+                let ticket = &grant.ticket.payload;
+                // Expiry or the epoch floor, which never decreases, already denies these.
+                ticket.expires_at > revision.issued_at
+                    && ticket.policy_epoch >= revision.min_policy_epoch
+                    && grant.retired
+                    && !keys.contains(grant.ticket.key_id.as_str())
+                    && !covered(&rules.revoked, ticket)
+            })
+            .map(|(&id, _)| PolicyTarget::Ticket(id))
+            .collect();
+        rules.revoked.extend(tickets);
     }
 
     fn entries(&self, targets: &BTreeSet<PolicyTarget>, full: bool) -> Vec<RevocationEntry> {
@@ -340,6 +412,11 @@ impl Directory {
     /// Apply locally before returning the exact signed bytes to distribute to all
     /// endpoints and relays. A failed publication never leaves issuance on old rules.
     /// The host must supply its complete, durable rules and a trusted timestamp.
+    ///
+    /// [`GovernanceError::Capacity`] means the rules and the affected live grants need
+    /// more targets than one policy holds. Endpoints keep the previous policy until its
+    /// lease ends. To recover at once, raise `min_policy_epoch`: that revokes every older
+    /// ticket without spending targets, including tickets the rules would allow.
     pub fn publish(
         &mut self,
         rules: Rules,
@@ -388,9 +465,11 @@ impl Directory {
         if !window_valid || !base_valid {
             return Err(GovernanceError::SnapshotRequired);
         }
-        self.live
-            .retain(|_, grant| grant.ticket.payload.expires_at > now);
-        self.targets(&mut rules);
+        self.prune(now);
+        self.targets(&mut rules, &revision);
+        if rules.revoked.len() > MAX_REVOKED_TARGETS {
+            return Err(GovernanceError::Capacity);
+        }
         let entries = self.entries(&rules.revoked, full);
         let signed = PolicyEnvelope::sign(revision, entries, key_id, key);
         let wire = signed.encode();
@@ -452,8 +531,7 @@ impl Directory {
         }
         self.policy.check_lease(&payload, &key_id, now)?;
         if self.live.len() >= self.capacity {
-            self.live
-                .retain(|_, grant| grant.ticket.payload.expires_at > now);
+            self.prune(now);
             if self.live.len() >= self.capacity {
                 return Err(GovernanceError::Capacity);
             }
