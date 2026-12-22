@@ -1,8 +1,11 @@
 //! Control integers use network order. IDs carry a one-byte UTF-8 byte count. Policy
 //! envelopes are terminal fields: their canonical decoder consumes everything up to FIN.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
 use ed25519_dalek::VerifyingKey;
 use fluxlink_proto::control::{PolicyEnvelope, PolicyTarget};
+use fluxlink_proto::ticket::{PeerId, RelayTarget};
 
 use super::ServiceError::InvalidCommand;
 use super::{
@@ -10,10 +13,11 @@ use super::{
 };
 
 // 0x01 belongs to peer attach, never to the management dispatcher.
-const ACTIVATE: u8 = 0x10;
+const ACTIVATE_RV: u8 = 0x10;
 const APPLY: u8 = 0x11;
 const REGISTER: u8 = 0x12;
 pub(super) const STATUS: u8 = 0x13;
+const ACTIVATE_PEER: u8 = 0x14;
 
 pub(super) fn id_len(id: &str) -> Result<u8, ServiceError> {
     let len = u8::try_from(id.len()).map_err(|_| InvalidCommand)?;
@@ -21,6 +25,84 @@ pub(super) fn id_len(id: &str) -> Result<u8, ServiceError> {
         return Err(InvalidCommand);
     }
     Ok(len)
+}
+
+/// Form only: the issuer proves reachability and public scope before signing a ticket.
+/// The wire carries neither scope nor flow label, and an IPv4 address has one encoding.
+fn check_endpoint(endpoint: &SocketAddr) -> Result<(), ServiceError> {
+    let ip = endpoint.ip();
+    if endpoint.port() == 0
+        || ip != ip.to_canonical()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || matches!(ip, IpAddr::V4(v4) if v4.is_broadcast())
+        || matches!(endpoint, SocketAddr::V6(v6) if v6.scope_id() != 0 || v6.flowinfo() != 0)
+    {
+        return Err(InvalidCommand);
+    }
+    Ok(())
+}
+
+fn count(endpoints: &[SocketAddr]) -> Result<u8, ServiceError> {
+    u8::try_from(endpoints.len())
+        .ok()
+        .filter(|n| *n != 0)
+        .ok_or(InvalidCommand)
+}
+
+/// Check an activation target and return its encoded length.
+pub(crate) fn target_len(target: &RelayTarget) -> Result<usize, ServiceError> {
+    match target {
+        RelayTarget::Rv { rv_id } => Ok(usize::from(id_len(rv_id)?).saturating_add(1)),
+        RelayTarget::Peer {
+            static_endpoints, ..
+        } => {
+            count(static_endpoints)?;
+            static_endpoints.iter().try_fold(32 + 1, |size, endpoint| {
+                check_endpoint(endpoint)?;
+                let len = if endpoint.is_ipv4() {
+                    1 + 4 + 2
+                } else {
+                    1 + 16 + 2
+                };
+                Ok(usize::saturating_add(size, len))
+            })
+        }
+        RelayTarget::Direct => Err(InvalidCommand),
+    }
+}
+
+/// The caller has checked the target with [`target_len`]. Endpoints use the ticket's own
+/// encoding: address family, address and port.
+pub(super) fn put_target(out: &mut Vec<u8>, target: &RelayTarget) -> Result<(), ServiceError> {
+    match target {
+        RelayTarget::Rv { rv_id } => {
+            out.push(id_len(rv_id)?);
+            out.extend_from_slice(rv_id.as_bytes());
+        }
+        RelayTarget::Peer {
+            relay_pk,
+            static_endpoints,
+        } => {
+            out.extend_from_slice(relay_pk.as_bytes());
+            out.push(count(static_endpoints)?);
+            for endpoint in static_endpoints {
+                match endpoint {
+                    SocketAddr::V4(v4) => {
+                        out.push(4);
+                        out.extend_from_slice(&v4.ip().octets());
+                    }
+                    SocketAddr::V6(v6) => {
+                        out.push(6);
+                        out.extend_from_slice(&v6.ip().octets());
+                    }
+                }
+                out.extend_from_slice(&endpoint.port().to_be_bytes());
+            }
+        }
+        RelayTarget::Direct => return Err(InvalidCommand),
+    }
+    Ok(())
 }
 
 fn check_key(key: &VerifyingKey) -> Result<(), ServiceError> {
@@ -56,20 +138,23 @@ fn put_key(out: &mut Vec<u8>, key: &KeyRegistration, len: u8) {
 }
 
 pub(super) fn activation_header(activation: &Activation) -> Result<Vec<u8>, ServiceError> {
-    const FIXED: usize = 1 + 3 + 2 * 8 + 2 * 32;
-    let name = id_len(&activation.rv_id)?;
+    const FIXED: usize = 1 + 2 + 2 * 8 + 2 * 32;
+    let target = target_len(&activation.target)?;
     let ticket = id_len(&activation.ticket_key.id)?;
     let policy = id_len(&activation.policy_key.id)?;
     check_key(&activation.ticket_key.key)?;
     check_key(&activation.policy_key.key)?;
     let size = FIXED
-        .saturating_add(name.into())
+        .saturating_add(target)
         .saturating_add(ticket.into())
         .saturating_add(policy.into());
     let mut out = Vec::with_capacity(size);
-    out.push(ACTIVATE);
-    out.push(name);
-    out.extend_from_slice(activation.rv_id.as_bytes());
+    out.push(if matches!(activation.target, RelayTarget::Rv { .. }) {
+        ACTIVATE_RV
+    } else {
+        ACTIVATE_PEER
+    });
+    put_target(&mut out, &activation.target)?;
     out.extend_from_slice(&activation.min_sequence.to_be_bytes());
     out.extend_from_slice(&activation.min_epoch.to_be_bytes());
     put_key(&mut out, &activation.ticket_key, ticket);
@@ -126,6 +211,41 @@ fn take_id(input: &mut &[u8]) -> Result<String, ServiceError> {
         .to_owned())
 }
 
+fn take_member(input: &mut &[u8]) -> Result<RelayTarget, ServiceError> {
+    let relay_pk = PeerId(take(input)?);
+    let [count] = take::<1>(input)?;
+    if count == 0 {
+        return Err(InvalidCommand);
+    }
+    let static_endpoints = (0..count)
+        .map(|_| {
+            let ip = match take::<1>(input)? {
+                [4] => Ipv4Addr::from(take::<4>(input)?).into(),
+                [6] => Ipv6Addr::from(take::<16>(input)?).into(),
+                _ => return Err(InvalidCommand),
+            };
+            let endpoint = SocketAddr::new(ip, u16::from_be_bytes(take(input)?));
+            check_endpoint(&endpoint)?;
+            Ok(endpoint)
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(RelayTarget::Peer {
+        relay_pk,
+        static_endpoints,
+    })
+}
+
+fn take_activation(target: RelayTarget, mut rest: &[u8]) -> Result<Command, ServiceError> {
+    Ok(Command::Activate(Box::new(Activation {
+        target,
+        min_sequence: u64::from_be_bytes(take(&mut rest)?),
+        min_epoch: u64::from_be_bytes(take(&mut rest)?),
+        ticket_key: take_key(&mut rest)?,
+        policy_key: take_key(&mut rest)?,
+        snapshot: decode_policy(rest)?,
+    })))
+}
+
 fn take_key(input: &mut &[u8]) -> Result<KeyRegistration, ServiceError> {
     let id = take_id(input)?;
     let key = VerifyingKey::from_bytes(&take(input)?).map_err(|_| InvalidCommand)?;
@@ -148,14 +268,14 @@ impl Command {
         }
         let (&tag, mut rest) = input.split_first().ok_or(InvalidCommand)?;
         match tag {
-            ACTIVATE => Ok(Self::Activate(Box::new(Activation {
-                rv_id: take_id(&mut rest)?,
-                min_sequence: u64::from_be_bytes(take(&mut rest)?),
-                min_epoch: u64::from_be_bytes(take(&mut rest)?),
-                ticket_key: take_key(&mut rest)?,
-                policy_key: take_key(&mut rest)?,
-                snapshot: decode_policy(rest)?,
-            }))),
+            ACTIVATE_RV => {
+                let rv_id = take_id(&mut rest)?;
+                take_activation(RelayTarget::Rv { rv_id }, rest)
+            }
+            ACTIVATE_PEER => {
+                let target = take_member(&mut rest)?;
+                take_activation(target, rest)
+            }
             APPLY => Ok(Self::Apply {
                 instance: check_instance(take(&mut rest)?)?,
                 envelope: decode_policy(rest)?,

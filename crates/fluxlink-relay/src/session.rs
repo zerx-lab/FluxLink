@@ -3,10 +3,10 @@ use std::net::SocketAddr;
 
 use bytes::{Bytes, BytesMut};
 use ed25519_dalek::VerifyingKey;
-use fluxlink_proto::ProtoError;
 use fluxlink_proto::control::PolicyEnvelope;
 use fluxlink_proto::ticket::{PeerId, RelayTarget, SignedTicket, TicketFlags};
 use fluxlink_proto::wire::{RELAY_HEADER_LEN, RelayHeader};
+use fluxlink_proto::{AppErrorCode, ProtoError};
 
 use crate::replay::effective_time;
 use crate::{
@@ -139,6 +139,7 @@ pub struct RelaySessionTable {
     policy: RevocationStore,
     audit: Option<Box<dyn AuditSink>>,
     last_time: i64,
+    revoked: Vec<(RelaySessionId, AppErrorCode)>,
 }
 
 impl std::fmt::Debug for RelaySessionTable {
@@ -176,6 +177,7 @@ impl RelaySessionTable {
             policy: RevocationStore::new(min_sequence, min_epoch),
             audit: None,
             last_time: i64::MIN,
+            revoked: Vec::new(),
         })
     }
 
@@ -237,6 +239,12 @@ impl RelaySessionTable {
         Ok(self.last_time)
     }
 
+    /// Sessions that a directive of the last policy update ended, by their first ID, with
+    /// the code to report to their peers. Expiry and a lapsed lease are not listed.
+    pub fn last_revoked(&self) -> &[(RelaySessionId, AppErrorCode)] {
+        &self.revoked
+    }
+
     /// Policy application and in-flight eviction share a single exclusive state transition.
     pub fn apply_policy_envelope(
         &mut self,
@@ -244,6 +252,7 @@ impl RelaySessionTable {
         trusted_key: &VerifyingKey,
         now: i64,
     ) -> Result<usize, RelayError> {
+        self.revoked.clear();
         let now = self.observe_time(now)?;
         // A snapshot received after a partition must not resurrect stale sessions.
         let before = self.len();
@@ -261,9 +270,12 @@ impl RelaySessionTable {
         }
         self.expire_tickets(now);
         // Only a policy change requires checking every live session.
-        self.sessions.retain(|_, session| {
-            if self.policy.check_ticket(&session.ticket, now).is_ok() {
+        self.sessions.retain(|id, session| {
+            let Err(error) = self.policy.check_ticket(&session.ticket, now) else {
                 return true;
+            };
+            if let RelayError::Revoked { code, .. } = error {
+                self.revoked.push((*id, code));
             }
             session.audit(
                 self.audit.as_deref(),
@@ -358,7 +370,10 @@ impl RelaySessionTable {
             app_id: ticket.payload.app_id,
             duration_ms: 0,
             bytes_forwarded: 0,
-            outcome: RelayAuditOutcome::RejectedAuth,
+            outcome: match err {
+                RelayError::Revoked { .. } => RelayAuditOutcome::RejectedRevoked,
+                _ => RelayAuditOutcome::RejectedAuth,
+            },
             reason: Some(reason),
         });
     }

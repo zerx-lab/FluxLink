@@ -1,7 +1,6 @@
 //! Shared relay engine with an in-memory ledger per control-plane activation.
 //!
-//! Consumed by both the standalone `fluxlink-rv` binary and `fluxlink-path`
-//! (when its optional `peer-relay` feature is enabled).
+//! Consumed by `fluxlink-rv`, which serves both official relays and member relays.
 //!
 //! Hard boundaries:
 //! - Zero business database dependencies.

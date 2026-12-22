@@ -817,6 +817,37 @@ fn invalid_signature_logs_only_a_stable_rejection_code() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn revoked_admission_is_audited_as_a_policy_match() -> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut relay = table(&signer, 1)?;
+    relay.apply_policy_envelope(
+        policy(&signer, 2, 1, Some(PolicyTarget::Mapping([1; 16]))),
+        &key,
+        1501,
+    )?;
+    let records = Arc::new(Mutex::new(Vec::new()));
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+    let candidate = ticket(&signer, 1);
+    assert!(matches!(
+        relay.validate_candidate(&candidate, &key, 1501),
+        Err(RelayError::Revoked { .. })
+    ));
+    assert!(matches!(
+        relay.attach_directional(candidate, &key, &request(), OUTBOUND, 1501),
+        Err(RelayError::Revoked { .. })
+    ));
+    let events = records.lock().map_err(|_| "audit lock")?;
+    assert_eq!(events.len(), 2);
+    for event in events.iter() {
+        assert_eq!(event.outcome, RelayAuditOutcome::RejectedRevoked);
+        assert_eq!(event.reason, Some("policy_denied"));
+        assert_eq!((event.bytes_forwarded, event.duration_ms), (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
 fn forwarding_at_expiry_audits_once() -> Result<(), Box<dyn std::error::Error>> {
     let signer = SigningKey::from_bytes(&[7; 32]);
     let mut relay = table(&signer, 1)?;
@@ -1121,6 +1152,7 @@ fn every_governance_scope_evicts_active_sessions() -> Result<(), Box<dyn std::er
         Some(PolicyTarget::Ticket(TicketId([1; 16]))),
         Some(PolicyTarget::SigningKeyId("issuer".into())),
         Some(PolicyTarget::GlobalKillSwitch),
+        Some(PolicyTarget::Relaying),
         None,
     ] {
         let mut relay = table(&signer, 1)?;

@@ -14,7 +14,10 @@ use fluxlink_path::{AuthDecision, PolicyDecision, PolicyGuard, SessionAuthorizer
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::{PeerId, RelayTarget, SignedTicket, TicketId};
-use fluxlink_relay::{AuditSink, RelaySessionId, RelaySessionTable, SessionAttachRequest};
+use fluxlink_relay::replay::effective_time;
+use fluxlink_relay::{
+    AuditSink, RelayError, RelaySessionId, RelaySessionTable, SessionAttachRequest,
+};
 use fluxlink_sock::DefaultNetworkPolicy;
 use tokio::sync::{oneshot, watch};
 
@@ -37,7 +40,8 @@ struct Active {
     direct_time: i64,
     waiting: Pending,
     // A sender is removed together with the corresponding session, waking both peers.
-    controls: HashMap<RelaySessionId, watch::Sender<()>>,
+    // It first carries the code if the relay, not a departing peer, ended the session.
+    controls: HashMap<RelaySessionId, watch::Sender<Option<AppErrorCode>>>,
 }
 
 #[derive(Default)]
@@ -77,6 +81,19 @@ impl Pending {
         Some(waiting)
     }
 
+    /// Tell each peer whose ticket fails `check` why, as a new attach would.
+    fn deny(&mut self, check: impl Fn(&SignedTicket) -> Result<(), RelayError>) {
+        for (_, waiting) in self
+            .tickets
+            .extract_if(|_, waiting| check(&waiting.ticket).is_err())
+        {
+            Self::release(&mut self.counts, waiting.party.peer);
+            if let Err(error) = check(&waiting.ticket) {
+                let _cancelled = waiting.reply.send(Err(error.into()));
+            }
+        }
+    }
+
     fn retain(&mut self, keep: impl Fn(&Waiting) -> bool) {
         self.tickets.retain(|_, w| {
             if keep(w) {
@@ -90,6 +107,8 @@ impl Pending {
 
 pub(crate) struct Registry {
     config: RvConfig,
+    /// The key that this service proves in its handshakes.
+    identity: PeerId,
     active: Option<Active>,
     audit: Option<Box<dyn AuditSink>>,
 }
@@ -99,25 +118,35 @@ pub(crate) struct Registry {
 struct DirectTrust(Shared);
 
 impl DirectTrust {
-    fn check(&self, permitted: impl FnOnce(&Active, i64) -> bool) -> PolicyDecision {
-        let allowed = self.0.lock().is_ok_and(|mut state| {
-            let (Some(active), Ok(now)) = (state.active.as_mut(), crate::server::now()) else {
-                return false;
-            };
-            // Follow the shared clock floor without touching the relay ledger.
-            active.direct_time = active
-                .direct_time
-                .max(now)
-                .max(active.table.last_observed_time());
-            permitted(active, active.direct_time)
-        });
-        if allowed {
-            PolicyDecision::Allow
-        } else {
-            PolicyDecision::Deny {
+    fn check(
+        &self,
+        permitted: impl FnOnce(&Active, i64) -> Result<(), RelayError>,
+    ) -> PolicyDecision {
+        let checked = self
+            .0
+            .lock()
+            .map_or(Err(RelayError::Unauthorized), |mut state| {
+                let (Some(active), Ok(now)) = (state.active.as_mut(), crate::server::now()) else {
+                    return Err(RelayError::Unauthorized);
+                };
+                // Follow the shared clock floor without touching the relay ledger. Like the
+                // relay, refuse a larger rollback: the floor would freeze the policy lease.
+                let floor = active.direct_time.max(active.table.last_observed_time());
+                active.direct_time = effective_time(floor, now)?;
+                permitted(active, active.direct_time)
+            });
+        match checked {
+            Ok(()) => PolicyDecision::Allow,
+            Err(RelayError::Revoked { code, reason }) => PolicyDecision::Deny { code, reason },
+            // Passes once the clock has caught up.
+            Err(RelayError::ClockRollback) => PolicyDecision::Deny {
+                code: AppErrorCode::Unavailable,
+                reason: "the clock was set back".into(),
+            },
+            Err(_) => PolicyDecision::Deny {
                 code: AppErrorCode::PolicyDenied,
                 reason: "direct rendezvous unavailable".into(),
-            }
+            },
         }
     }
 }
@@ -140,6 +169,8 @@ impl SessionAuthorizer for DirectTrust {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "untrusted rendezvous ticket".into(),
             }
         }
@@ -152,7 +183,7 @@ impl PolicyGuard for DirectTrust {
     }
 
     fn check_content(&self, id: &ContentId) -> PolicyDecision {
-        self.check(|active, now| active.table.policy().check_content(*id, now).is_ok())
+        self.check(|active, now| active.table.policy().check_content(*id, now))
     }
 }
 
@@ -166,12 +197,27 @@ struct Waiting {
     party: Participant,
     ticket: SignedTicket,
     slot: Arc<AtomicU32>,
-    reply: oneshot::Sender<Grant>,
+    // Dropped without a reply when the ticket or the policy lease expires.
+    reply: oneshot::Sender<Offer>,
+}
+
+/// Pairing result for a parked peer. `Unavailable` reports the capacity limit that the
+/// other peer ran into, `Relay` the policy change that ended this peer's authorization.
+pub(crate) type Offer = Result<Grant, ServiceError>;
+
+/// Whether the relay had no room, as opposed to denying the ticket.
+pub(crate) const fn at_capacity(error: &RelayError) -> bool {
+    matches!(
+        error,
+        RelayError::PeerLedgerFull { .. }
+            | RelayError::LedgerCapacityExceeded { .. }
+            | RelayError::SessionTableFull { .. }
+    )
 }
 
 pub(crate) struct Grant {
     pub(crate) id: RelaySessionId,
-    pub(crate) ended: watch::Receiver<()>,
+    pub(crate) ended: watch::Receiver<Option<AppErrorCode>>,
 }
 
 /// Installed before parking a peer. Pairing fills both slots while holding the registry
@@ -190,7 +236,7 @@ impl Registration {
         ticket: SignedTicket,
         clock: impl FnOnce() -> Result<i64, ServiceError>,
         derive: impl FnOnce(&SignedTicket) -> Result<HopKeys, ServiceError>,
-    ) -> Result<(Self, oneshot::Receiver<Grant>), ServiceError> {
+    ) -> Result<(Self, oneshot::Receiver<Offer>), ServiceError> {
         let lease = Self {
             registry: Arc::clone(registry),
             ticket: ticket.payload.ticket_id,
@@ -242,9 +288,10 @@ impl Drop for Registration {
 }
 
 impl Registry {
-    pub(crate) fn new(config: RvConfig, audit: Box<dyn AuditSink>) -> Self {
+    pub(crate) fn new(config: RvConfig, identity: PeerId, audit: Box<dyn AuditSink>) -> Self {
         Self {
             config,
+            identity,
             active: None,
             audit: Some(audit),
         }
@@ -259,6 +306,7 @@ impl Registry {
             policy: trust,
             // The active signed policy supplies the moving epoch floor.
             min_policy_epoch: 0,
+            events: None,
         }
     }
 
@@ -298,22 +346,24 @@ impl Registry {
                     active
                         .table
                         .apply_policy_envelope(envelope, &active.policy_key.key, now);
+                for (id, code) in active.table.last_revoked() {
+                    if let Some(stop) = active.controls.remove(id) {
+                        stop.send_replace(Some(*code));
+                    }
+                }
                 // Even an error can be an authenticated gap: stop forwarding immediately.
                 active.reconcile_controls();
                 let observed = active.table.last_observed_time();
-                active.waiting.retain(|w| {
-                    active
-                        .table
-                        .policy()
-                        .check_ticket(&w.ticket, observed)
-                        .is_ok()
-                });
+                active
+                    .waiting
+                    .deny(|ticket| active.table.policy().check_ticket(ticket, observed));
                 // A jumping snapshot restores new admissions but cannot attest to
                 // uninterrupted authorization for registrations already in flight.
                 direct = active
                     .direct
                     .retain_pending(|ticket| {
-                        (result.is_err() || !skipped) && active.permits_direct(ticket, observed)
+                        (result.is_err() || !skipped)
+                            && active.permits_direct(ticket, observed).is_ok()
                     })
                     .map_err(|_| ServiceError::Unavailable)?;
                 result?;
@@ -340,7 +390,7 @@ impl Registry {
         now: i64,
     ) -> Result<(), ServiceError> {
         let Activation {
-            rv_id,
+            target,
             min_sequence,
             min_epoch,
             ticket_key,
@@ -358,9 +408,9 @@ impl Registry {
         {
             return Err(ServiceError::Rejected);
         }
-        let mut table = self
-            .config
-            .activate(rv_id, instance, min_sequence, min_epoch)?;
+        let mut table =
+            self.config
+                .activate(self.identity, target, instance, min_sequence, min_epoch)?;
         table.apply_policy_envelope(snapshot, &policy_key.key, now)?;
         let mut active = Active {
             instance,
@@ -410,7 +460,12 @@ impl Registry {
         let Some(active) = self.active.as_mut() else {
             return Ok(0);
         };
-        active.table.prune(now.max(active.direct_time))?;
+        // Check the raw clock before catching up with direct checks. Their floor would
+        // otherwise hide a rollback and keep an expired policy lease current.
+        active.table.prune(now)?;
+        if active.direct_time > now {
+            active.table.prune(active.direct_time)?;
+        }
         active.reconcile_controls();
         active.expire_waiting();
         let observed = active.table.last_observed_time();
@@ -430,10 +485,11 @@ impl Registry {
 }
 
 impl Active {
-    fn permits_direct(&self, ticket: &SignedTicket, now: i64) -> bool {
-        let policy = self.table.policy();
-        ticket.payload.policy_epoch <= policy.last_sequence()
-            && policy.check_ticket(ticket, now).is_ok()
+    fn permits_direct(&self, ticket: &SignedTicket, now: i64) -> Result<(), RelayError> {
+        if !self.epoch_current(ticket) {
+            return Err(RelayError::Unauthorized);
+        }
+        self.table.policy().check_ticket(ticket, now)
     }
 
     fn epoch_current(&self, ticket: &SignedTicket) -> bool {
@@ -461,8 +517,15 @@ impl Active {
     fn reconcile_controls(&mut self) {
         // Only removals can be outstanding: join installs the sender for every new ID.
         if self.table.len() != self.controls.len() {
-            self.controls
-                .retain(|id, _| self.table.contains_session(*id));
+            self.controls.retain(|id, stop| {
+                if self.table.contains_session(*id) {
+                    return true;
+                }
+                // Expiry, spent quota and a lapsed policy lease share the generic denial,
+                // as they do when a peer attaches.
+                stop.send_replace(Some(AppErrorCode::PolicyDenied));
+                false
+            });
         }
     }
 
@@ -513,13 +576,18 @@ impl Active {
         if let Err(error) = result {
             // Capacity can disappear between the two arrivals. Reject both halves,
             // but never let an unrelated ticket with the same ID evict a waiter.
-            if self
-                .waiting
-                .tickets
-                .get(&p.ticket_id)
-                .is_some_and(|other| other.party.peer != peer && other.ticket == *ticket)
+            // A clock rollback says nothing about the ticket and may pass in time.
+            if !matches!(error, ServiceError::Relay(RelayError::ClockRollback))
+                && self
+                    .waiting
+                    .tickets
+                    .get(&p.ticket_id)
+                    .is_some_and(|other| other.party.peer != peer && other.ticket == *ticket)
+                && let Some(other) = self.waiting.remove(&p.ticket_id)
+                && let ServiceError::Relay(full) = &error
+                && at_capacity(full)
             {
-                self.waiting.remove(&p.ticket_id);
+                let _cancelled = other.reply.send(Err(ServiceError::Unavailable));
             }
             return Err(error);
         }
@@ -559,26 +627,38 @@ impl Active {
             .ticket_keys
             .get(&a.ticket.key_id)
             .ok_or(ServiceError::Rejected)?;
-        let (first, second) = self.table.attach_directional(
+        let attached = self.table.attach_directional(
             a.ticket,
             key,
             &req,
             [a.party.keys.from_relay, b.party.keys.from_relay],
             now,
-        )?;
+        );
+        let (first, second) = match attached {
+            Ok(ids) => ids,
+            Err(error) => {
+                if at_capacity(&error) {
+                    // The later peer gets the error directly and ignores this reply.
+                    for reply in [a.reply, b.reply] {
+                        let _cancelled = reply.send(Err(ServiceError::Unavailable));
+                    }
+                }
+                return Err(error.into());
+            }
+        };
         a.slot.store(first.0, Ordering::Relaxed);
         b.slot.store(first.0, Ordering::Relaxed);
-        let (stop, ended) = watch::channel(());
+        let (stop, ended) = watch::channel(None);
         let other_end = stop.subscribe();
         self.controls.insert(first, stop);
         a.reply
-            .send(Grant { id: first, ended })
+            .send(Ok(Grant { id: first, ended }))
             .map_err(|_| ServiceError::Unavailable)?;
         b.reply
-            .send(Grant {
+            .send(Ok(Grant {
                 id: second,
                 ended: other_end,
-            })
+            }))
             .map_err(|_| ServiceError::Unavailable)
     }
 }

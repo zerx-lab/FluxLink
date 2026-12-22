@@ -6,7 +6,7 @@ use fluxlink_proto::ticket::{PeerId, TicketId, TicketPayload};
 use crate::{RelayError, RelaySessionId};
 
 /// Tolerate small clock corrections without extending any signed deadline.
-pub(crate) fn effective_time(last: i64, now: i64) -> Result<i64, RelayError> {
+pub fn effective_time(last: i64, now: i64) -> Result<i64, RelayError> {
     if last.saturating_sub(now) > 2 {
         return Err(RelayError::ClockRollback);
     }

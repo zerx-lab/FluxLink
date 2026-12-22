@@ -303,6 +303,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluxlink_proto::ticket::RelayTarget;
 
     #[cfg(unix)]
     #[test]
@@ -367,13 +368,20 @@ mod tests {
                 assert_eq!(cfg.udp_alt_listen.port(), 3479);
                 assert_eq!(cfg.static_endpoints.len(), 1);
                 assert_eq!(cfg.max_sessions, 4096);
-                let relay = cfg.activate("test-region".into(), [8; 16], 5, 1)?;
+                let identity = PeerId([7; 32]);
+                let rv = |id: &str| RelayTarget::Rv { rv_id: id.into() };
+                let relay = cfg.activate(identity, rv("test-region"), [8; 16], 5, 1)?;
                 assert_eq!(
                     relay.policy().ensure_current(100),
                     Err(fluxlink_relay::RelayError::PolicyUnavailable)
                 );
-                assert!(cfg.activate("test-region".into(), [0; 16], 5, 1).is_err());
-                assert!(cfg.activate("é".repeat(128), [8; 16], 5, 1).is_err());
+                for (target, instance) in [
+                    (rv("test-region"), [0; 16]),
+                    (rv(&"é".repeat(128)), [8; 16]),
+                    (RelayTarget::Direct, [8; 16]),
+                ] {
+                    assert!(cfg.activate(identity, target, instance, 5, 1).is_err());
+                }
             }
             other => return Err(format!("unexpected action: {other:?}").into()),
         }

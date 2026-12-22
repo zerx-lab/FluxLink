@@ -10,7 +10,7 @@ use fluxlink_path::{
     ConnectionPath, build_endpoint_config, build_transport_config, rpk_sni_for_peer,
 };
 use fluxlink_proto::control::PolicyEnvelope;
-use fluxlink_proto::ticket::PeerId;
+use fluxlink_proto::ticket::{PeerId, RelayTarget};
 use noq::{Connection, Endpoint, VarInt};
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -18,6 +18,8 @@ use tokio::time::timeout;
 mod codec;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use codec::target_len;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 pub(crate) const MAX_COMMAND: usize = 1024 * 1024;
@@ -60,8 +62,10 @@ pub struct KeyRegistration {
 /// never from the snapshot or any other reusable activation field.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Activation {
-    /// Logical relay name, 1–255 UTF-8 bytes.
-    pub rv_id: String,
+    /// What tickets must name, compared verbatim. An RV name has 1–255 UTF-8 bytes. A
+    /// member relay needs its own identity key and 1–255 endpoints in canonical form;
+    /// whoever issues the tickets has already challenged them. `Direct` is refused.
+    pub target: RelayTarget,
     pub min_sequence: u64,
     pub min_epoch: u64,
     pub ticket_key: KeyRegistration,
@@ -94,19 +98,28 @@ pub(crate) enum Command {
 }
 
 /// A successful activation consumes the connection's activation context. Replacing a ledger
-/// requires a fresh handshake; the same connection and name yield the same exporter value.
+/// requires a fresh handshake; the same connection and target yield the same exporter value.
 pub(crate) fn activation_instance(
     conn: &Connection,
-    rv_id: &str,
+    target: &RelayTarget,
 ) -> Result<[u8; 16], ServiceError> {
-    codec::id_len(rv_id)?;
+    let size = target_len(target)?;
+    let (label, context) = if let RelayTarget::Rv { rv_id } = target {
+        (
+            b"EXPORTER-FluxLink-v2-rv-activation".as_slice(),
+            Cow::Borrowed(rv_id.as_bytes()),
+        )
+    } else {
+        let mut encoded = Vec::with_capacity(size);
+        codec::put_target(&mut encoded, target)?;
+        (
+            b"EXPORTER-FluxLink-v2-peer-relay-activation".as_slice(),
+            Cow::Owned(encoded),
+        )
+    };
     let mut instance = [0; 16];
-    conn.export_keying_material(
-        &mut instance,
-        b"EXPORTER-FluxLink-v2-rv-activation",
-        rv_id.as_bytes(),
-    )
-    .map_err(|_| ServiceError::Transport)?;
+    conn.export_keying_material(&mut instance, label, &context)
+        .map_err(|_| ServiceError::Transport)?;
     if instance == [0; 16] {
         return Err(ServiceError::Unavailable);
     }
@@ -167,7 +180,7 @@ impl Controller {
     /// Activate once and confirm that the relay used this connection's ledger instance.
     pub async fn activate(&self, activation: &Activation) -> Result<RelayStatus, ServiceError> {
         let header = codec::activation_header(activation)?;
-        let expected = activation_instance(&self.connection, &activation.rv_id)?;
+        let expected = activation_instance(&self.connection, &activation.target)?;
         self.request(header.into(), Some(&activation.snapshot), Some(expected))
             .await
     }
