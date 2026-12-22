@@ -1,15 +1,20 @@
-//! Join one ticket-bound RV allocation. The physical socket carries QUIC control and
-//! authenticated `0x0C` frames. A second, pinned QUIC handshake protects peer data.
+//! Join one ticket-bound allocation on an RV or a member relay. The physical socket carries
+//! QUIC control and authenticated `0x0C` frames. A second, pinned QUIC handshake protects
+//! peer data from the relay.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags};
+use fluxlink_proto::AppErrorCode;
+use fluxlink_proto::ticket::{
+    PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketPayload,
+};
 use fluxlink_sock::MappedAddr;
 use noq::{AsyncUdpSocket, Connection, Endpoint, VarInt};
 use tokio::time::timeout;
 
+use crate::events::EventKeys;
 use crate::mux::multiplex;
 use crate::native::socket::Guarded;
 use crate::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards, unix_time};
@@ -27,13 +32,58 @@ pub const ATTACH: u8 = 1;
 pub const MAX_ATTACH: usize = 16 * 1024 + 1;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// The kind of relay that the caller expects the ticket to name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayRole<'a> {
+    /// An RV known by its logical name.
+    Rv { rv_id: &'a str },
+    /// A member relay. The ticket itself signs its public key and its addresses.
+    Peer,
+}
+
 /// Trusted routing information distributed separately from the signed ticket.
 #[derive(Debug, Clone, Copy)]
 pub struct RelayEndpoint<'a> {
-    pub rv_id: &'a str,
+    pub role: RelayRole<'a>,
     pub instance: [u8; 16],
     pub public_key: PeerId,
     pub address: SocketAddr,
+}
+
+impl RelayEndpoint<'_> {
+    /// Whether the ticket names exactly this relay, activation and, for a member, address.
+    fn matches(&self, ticket: &TicketPayload) -> bool {
+        self.instance != [0; 16]
+            && ticket.relay_instance == self.instance
+            && match (self.role, &ticket.relay_target) {
+                (RelayRole::Rv { rv_id }, RelayTarget::Rv { rv_id: signed }) => {
+                    !rv_id.is_empty() && signed == rv_id
+                }
+                (
+                    RelayRole::Peer,
+                    RelayTarget::Peer {
+                        relay_pk,
+                        static_endpoints,
+                    },
+                ) => {
+                    let address = canonical(self.address);
+                    *relay_pk == self.public_key
+                        && *relay_pk != ticket.initiator_pk
+                        && *relay_pk != ticket.responder_pk
+                        && static_endpoints
+                            .iter()
+                            .any(|signed| canonical(*signed) == address)
+                }
+                _ => false,
+            }
+    }
+
+    const fn required_flags(&self) -> TicketFlags {
+        match self.role {
+            RelayRole::Rv { .. } => TicketFlags::ALLOW_RELAY_DATA,
+            RelayRole::Peer => TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_PEER_RELAY),
+        }
+    }
 }
 
 /// Independent, connection-specific keys. Never serialize them or log them.
@@ -68,6 +118,9 @@ impl HopKeys {
 /// Both peers call this with the same ticket and with their own bound UDP socket.
 /// The signed initiator dials the inner connection. The responder pins its RPK and
 /// the precise allocation ticket, not just its content or its issuer.
+///
+/// The relay holds a ticket until both ends of its previous session have closed. Until
+/// then it refuses the same ticket with [`AppErrorCode::Unavailable`]: retry after a delay.
 pub async fn join(
     socket: UdpSocket,
     relay: RelayEndpoint<'_>,
@@ -108,9 +161,7 @@ pub async fn join_on(
     let address = relay.address.ip().to_canonical();
     let p = &ticket.payload;
     let initiator = p.initiator_pk == identity.peer_id();
-    if !matches!(&p.relay_target, RelayTarget::Rv { rv_id } if rv_id == relay.rv_id && !rv_id.is_empty())
-        || relay.instance == [0; 16]
-        || p.relay_instance != relay.instance
+    if !relay.matches(p)
         || p.initiator_pk == p.responder_pk
         || (p.responder_pk != identity.peer_id() && !initiator)
         || remote
@@ -123,6 +174,7 @@ pub async fn join_on(
         || relay.address.port() == 0
         || address.is_unspecified()
         || address.is_multicast()
+        || matches!(address, std::net::IpAddr::V4(v4) if v4.is_broadcast())
     {
         return Err(PathError::InvalidPathState.into());
     }
@@ -133,15 +185,27 @@ pub async fn join_on(
     };
     let version = ProtocolVersion::negotiate(&[p.version], PROTOCOL_VERSION)?;
     let auth = guards.authorize(ticket, peers, version)?;
-    auth.require_flag(TicketFlags::ALLOW_RELAY_DATA)?;
+    let keys = EventKeys::from(auth.payload());
+    auth.require_flag(relay.required_flags())
+        .map_err(NativeError::from)
+        .inspect_err(|error| guards.rejected(keys, error))?;
     let physical = Guarded::new(socket, Arc::clone(&guards.network));
     timeout(JOIN_TIMEOUT, async {
         let attaching = attach(Box::new(physical), relay, &identity, &guards, &auth);
-        let link = guards.while_authorized(Some(&auth), attaching).await?;
+        let link = guards
+            .while_authorized(Some(&auth), attaching)
+            .await
+            .inspect_err(|error| guards.rejected(keys, error))?;
         let addr = link.remote_addr();
+        let control = link.control();
         guards.require_udp()?;
+        let authorized = auth
+            .check(unix_time()?, guards.policy.as_ref())
+            .map_err(NativeError::from)
+            .inspect_err(|error| guards.rejected(keys, error))?
+            .signature;
         guards.authorizer = Arc::new(ExactTicket {
-            authorized: auth.check(unix_time()?, guards.policy.as_ref())?.signature,
+            authorized,
             verifier: guards.authorizer,
         });
         let endpoint = NativeEndpoint::new(
@@ -151,12 +215,14 @@ pub async fn join_on(
             config,
             ConnectionPath::UdpRelay,
             (!initiator).then_some(remote),
-        )?;
-        if initiator {
+        )?
+        .with_relay(control);
+        let joined = if initiator {
             endpoint.connect(addr, remote, auth.into_ticket()).await
         } else {
             endpoint.accept_attached(&auth).await
-        }
+        };
+        joined.map_err(|error| endpoint.explain(error))
     })
     .await
     .map_err(|_| NativeError::AuthorizationTimeout)?
@@ -171,6 +237,8 @@ impl SessionAuthorizer for ExactTicket {
     fn authorize(&self, ticket: &SignedTicket, peer: PeerId) -> AuthDecision {
         if ticket.signature != self.authorized {
             return AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "inner ticket differs from relay allocation".into(),
             };
         }

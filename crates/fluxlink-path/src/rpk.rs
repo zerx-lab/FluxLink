@@ -18,7 +18,7 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    CertificateError, DigitallySignedStruct, DistinguishedName, Error as TlsError,
+    CertificateError, CipherSuite, DigitallySignedStruct, DistinguishedName, Error as TlsError,
     PeerIncompatible, PeerMisbehaved, SignatureScheme,
 };
 
@@ -27,21 +27,21 @@ use crate::{PathError, ProtocolVersion, quic};
 // RFC 8410: id-Ed25519 (1.3.101.112), absent parameters, 32 bytes in a byte-aligned BIT STRING.
 const ED25519_SPKI: &[u8] = b"\x30\x2a\x30\x05\x06\x03\x2b\x65\x70\x03\x21\x00";
 
-static PROVIDER: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
+pub(crate) static PROVIDER: LazyLock<Arc<CryptoProvider>> =
+    LazyLock::new(|| Arc::new(crypto_provider(quic::has_aes_instructions())));
+
+fn crypto_provider(aes_instructions: bool) -> CryptoProvider {
     // Set the provider locally; never depend on a host's process-wide rustls defaults.
     #[expect(
         deprecated,
         reason = "ADR D2 pins ring; optional hybrid KX comes from noq"
     )]
-    let provider = rustls::crypto::ring::default_provider();
+    let mut provider = rustls::crypto::ring::default_provider();
+    quic::prefer_fast_cipher_suite(&mut provider, aes_instructions);
     #[cfg(feature = "pq-hybrid")]
-    let provider = {
-        let mut provider = provider;
-        quic::prefer_hybrid_key_exchange(&mut provider);
-        provider
-    };
-    Arc::new(provider)
-});
+    quic::prefer_hybrid_key_exchange(&mut provider);
+    provider
+}
 
 /// Errors building the TLS configuration or extracting a verified peer identity.
 #[derive(Debug, thiserror::Error)]
@@ -102,7 +102,7 @@ impl Identity {
         remote: PeerId,
         transport: noq::TransportConfig,
     ) -> Result<noq::ClientConfig, RpkError> {
-        let crypto = QuicClientConfig::try_from(self.client_tls(remote)?)?;
+        let crypto = QuicClientConfig::try_from(self.client_tls(&PROVIDER, remote)?)?;
         let mut config = noq::ClientConfig::new(Arc::new(crypto));
         config.transport_config(Arc::new(transport));
         Ok(config)
@@ -115,15 +115,19 @@ impl Identity {
         pinned: Option<PeerId>,
         transport: noq::TransportConfig,
     ) -> Result<noq::ServerConfig, RpkError> {
-        let crypto = QuicServerConfig::try_from(self.server_tls(pinned)?)?;
+        let crypto = QuicServerConfig::try_from(self.server_tls(&PROVIDER, pinned)?)?;
         let mut config = noq::ServerConfig::with_crypto(Arc::new(crypto));
         config.transport_config(Arc::new(transport));
         Ok(config)
     }
 
-    fn client_tls(&self, remote: PeerId) -> Result<rustls::ClientConfig, TlsError> {
+    fn client_tls(
+        &self,
+        provider: &Arc<CryptoProvider>,
+        remote: PeerId,
+    ) -> Result<rustls::ClientConfig, TlsError> {
         let resolver = AlwaysResolvesClientRawPublicKeys::new(Arc::clone(&self.certified));
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&PROVIDER))
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(ServerPin(remote)))
@@ -133,13 +137,24 @@ impl Identity {
         Ok(config)
     }
 
-    fn server_tls(&self, pinned: Option<PeerId>) -> Result<rustls::ServerConfig, TlsError> {
+    fn server_tls(
+        &self,
+        provider: &Arc<CryptoProvider>,
+        pinned: Option<PeerId>,
+    ) -> Result<rustls::ServerConfig, TlsError> {
         let resolver = AlwaysResolvesServerRawPublicKeys::new(Arc::clone(&self.certified));
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(&PROVIDER))
+        // Follow the client's order unless this server lacks AES instructions. ChaCha20 then wins
+        // whenever either end lacks them, and costs a peer that has them comparatively little.
+        let prefers_chacha = provider
+            .cipher_suites
+            .first()
+            .is_some_and(|suite| suite.suite() == CipherSuite::TLS13_CHACHA20_POLY1305_SHA256);
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(Arc::new(ClientPin(pinned)))
             .with_cert_resolver(Arc::new(resolver));
         quic::configure_server_tls(&mut config);
+        config.ignore_client_order = prefers_chacha;
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
         config.max_tls13_tickets = 0;

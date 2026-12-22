@@ -1,13 +1,18 @@
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::io::{self, IoSliceMut};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
 use fluxlink_path::native::{NativeEndpoint, NativeError, SessionGuards};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, PathError, PeerConnConfig, PolicyDecision, PolicyGuard, SessionAuthorizer,
+    AuthDecision, ConnectionPath, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
+    SessionAuthorizer, build_endpoint_config, build_transport_config, rpk_sni_for_peer,
 };
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
@@ -16,7 +21,11 @@ use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
 };
+use fluxlink_sock::socket::bind_udp_socket;
 use fluxlink_sock::{InterfaceAddr, InterfaceInfo, NetworkPolicy};
+use noq::udp::RecvMeta;
+use noq::{AsyncUdpSocket, Runtime, UdpSender};
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -30,6 +39,9 @@ const RETRANSMIT_AFTER: Duration = Duration::from_millis(600);
 struct Policy {
     revoked: AtomicBool,
     blocked: AtomicBool,
+    checks: AtomicUsize,
+    /// Revokes the content at this check. Zero never does.
+    revoke_at: usize,
 }
 
 impl NetworkPolicy for Policy {
@@ -59,6 +71,10 @@ impl PolicyGuard for Policy {
     }
 
     fn check_content(&self, _: &ContentId) -> PolicyDecision {
+        let check = self.checks.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        if self.revoke_at != 0 && check >= self.revoke_at {
+            self.revoked.store(true, Ordering::Release);
+        }
         if self.revoked.load(Ordering::Acquire) {
             PolicyDecision::Deny {
                 code: AppErrorCode::ContentRevoked,
@@ -84,6 +100,8 @@ impl SessionAuthorizer for Policy {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "untrusted".into(),
             }
         }
@@ -135,21 +153,63 @@ fn ticket_for(initiator: u8, id: u8, budget: u16) -> TestResult<SignedTicket> {
     ))
 }
 
-fn endpoint(seed: u8, policy: &Arc<Policy>) -> TestResult<NativeEndpoint> {
+fn guards(policy: &Arc<Policy>) -> SessionGuards {
     let network = Arc::clone(policy);
     let authorizer = Arc::clone(policy);
     let policy = Arc::clone(policy);
+    SessionGuards {
+        network,
+        policy,
+        authorizer,
+        min_policy_epoch: 7,
+        events: None,
+    }
+}
+
+fn endpoint(seed: u8, policy: &Arc<Policy>) -> TestResult<NativeEndpoint> {
     Ok(NativeEndpoint::from_udp(
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
         Identity::from_seed([seed; 32])?,
-        SessionGuards {
-            network,
-            policy,
-            authorizer,
-            min_policy_epoch: 7,
-        },
+        guards(policy),
         PeerConnConfig::default(),
     )?)
+}
+
+/// Receiving fails permanently once `cut` fires. Senders keep working.
+#[derive(Debug)]
+struct Severed {
+    inner: Box<dyn AsyncUdpSocket>,
+    cut: mpsc::Receiver<()>,
+}
+
+impl AsyncUdpSocket for Severed {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        self.inner.create_sender()
+    }
+
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        if let Poll::Ready(Some(())) = self.cut.poll_recv(cx) {
+            return Poll::Ready(Err(io::ErrorKind::ConnectionAborted.into()));
+        }
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_receive_segments(&self) -> NonZeroUsize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 fn candidate(addr: SocketAddr, priority: u32) -> Candidate {
@@ -276,6 +336,274 @@ async fn only_one_authenticated_path_gets_client_stream_credit() -> TestResult {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+enum Ending {
+    Revoked,
+    Abandoned,
+    Outrun,
+}
+
+#[tokio::test]
+async fn racing_dials_tell_their_peers_only_about_a_withdrawn_authorization() -> TestResult {
+    for (ending, expected) in [
+        (Ending::Revoked, AppErrorCode::ContentRevoked.as_u32()),
+        (Ending::Abandoned, 0),
+        (Ending::Outrun, 0),
+    ] {
+        let codes = Box::pin(timeout(LIMIT, unacknowledged_race(ending))).await??;
+        assert_eq!(codes, [u64::from(expected); 2], "{ending:?}");
+    }
+    Ok(())
+}
+
+/// Two responders take the ticket but never acknowledge it. Returns the close codes that
+/// they receive when the race ends.
+async fn unacknowledged_race(ending: Ending) -> TestResult<[u64; 2]> {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let silent = || -> TestResult<_> {
+        let tls = Identity::from_seed([B; 32])?.server_config(
+            Some(peer(A)),
+            build_transport_config(true, ConnectionPath::Direct)?,
+        )?;
+        Ok(noq::Endpoint::new(
+            build_endpoint_config(),
+            Some(tls),
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+            Arc::new(noq::TokioRuntime),
+        )?)
+    };
+    let [first, second] = [silent()?, silent()?];
+    let candidates = [
+        candidate(first.local_addr()?, 3),
+        candidate(second.local_addr()?, 2),
+        candidate(b.local_addr()?, 1),
+    ];
+    let waiting = tokio::sync::Barrier::new(3);
+    let respond = async |endpoint: &noq::Endpoint| {
+        let connection = endpoint.accept().await.ok_or("closed")?.await?;
+        let (_send, mut recv) = connection.accept_bi().await?;
+        recv.read_to_end(16 * 1024).await?;
+        waiting.wait().await;
+        match connection.closed().await {
+            noq::ConnectionError::ApplicationClosed(close) => {
+                TestResult::Ok(close.error_code.into_inner())
+            }
+            other => Err(other.into()),
+        }
+    };
+    let signed = ticket(80, 3)?;
+    let race = async {
+        let mut dialing = Box::pin(a.punch(peer(B), signed, &candidates));
+        tokio::select! {
+            result = &mut dialing => return Err(format!("race ended early: {result:?}").into()),
+            _ = waiting.wait() => {}
+        }
+        match ending {
+            Ending::Revoked => {
+                policy.revoked.store(true, Ordering::Release);
+                assert!(matches!(
+                    dialing.await,
+                    Err(NativeError::Path(PathError::AuthorizationDenied {
+                        code: AppErrorCode::ContentRevoked,
+                        ..
+                    }))
+                ));
+            }
+            Ending::Abandoned => drop(dialing),
+            Ending::Outrun => {
+                let (winner, accepted) = tokio::try_join!(dialing, b.accept())?;
+                assert_eq!(winner.ticket()?, accepted.ticket()?);
+            }
+        }
+        TestResult::Ok(())
+    };
+    let (raced, one, two) = tokio::join!(race, respond(&first), respond(&second));
+    raced?;
+    Ok([one?, two?])
+}
+
+#[tokio::test]
+async fn racing_responder_tells_its_peers_only_about_a_withdrawn_authorization() -> TestResult {
+    for (ending, expected) in [
+        (Ending::Revoked, AppErrorCode::ContentRevoked.as_u32()),
+        (Ending::Abandoned, 0),
+        (Ending::Outrun, 0),
+    ] {
+        let code = Box::pin(timeout(LIMIT, unfinished_admission(ending))).await??;
+        assert_eq!(code, u64::from(expected), "{ending:?}");
+    }
+    Ok(())
+}
+
+/// Starts a dial from peer A to peer B that never grants the responder stream credit.
+fn withholding_dial(raw: &noq::Endpoint, target: SocketAddr) -> TestResult<noq::Connecting> {
+    let mut transport = build_transport_config(true, ConnectionPath::Direct)?;
+    transport.max_concurrent_bidi_streams(0_u32.into());
+    Ok(raw.connect_with(
+        Identity::from_seed([A; 32])?.client_config(peer(B), transport)?,
+        target,
+        &rpk_sni_for_peer(peer(B))?.to_str(),
+    )?)
+}
+
+fn raw_endpoint() -> TestResult<noq::Endpoint> {
+    Ok(noq::Endpoint::new(
+        build_endpoint_config(),
+        None,
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Arc::new(noq::TokioRuntime),
+    )?)
+}
+
+/// Wherever the revocation strikes, a peer that has presented its ticket learns of a denial.
+#[tokio::test]
+async fn responder_race_never_closes_a_presented_ticket_without_a_code() -> TestResult {
+    let mut revoked = 0_usize;
+    for revoke_at in 1..=12 {
+        let policy = Arc::new(Policy {
+            revoke_at,
+            ..Policy::default()
+        });
+        let b = endpoint(B, &policy)?;
+        let raw = raw_endpoint()?;
+        let candidates = [candidate(raw.local_addr()?, 1)];
+        let signed = ticket(82, 1)?;
+        let encoded = signed.encode();
+        let connecting = withholding_dial(&raw, b.local_addr()?)?;
+        let dial = async {
+            let connection = connecting.await?;
+            let (mut send, _recv) = connection.open_bi().await?;
+            send.write_all(&encoded).await?;
+            send.finish()?;
+            TestResult::Ok(connection.closed().await)
+        };
+        let (raced, closed) = tokio::join!(
+            timeout(LIMIT, b.punch(peer(A), signed, &candidates)),
+            timeout(Duration::from_millis(500), dial)
+        );
+        assert!(raced?.is_err());
+        // A race that ended first leaves the attempt to `accept()`, which nobody calls here.
+        if let Ok(Ok(closed)) = closed {
+            let noq::ConnectionError::ApplicationClosed(close) = closed else {
+                return Err(closed.into());
+            };
+            let code = close.error_code.into_inner();
+            assert_ne!(code, 0, "revoked at check {revoke_at}");
+            revoked = revoked.saturating_add(usize::from(
+                code == u64::from(AppErrorCode::ContentRevoked.as_u32()),
+            ));
+        }
+    }
+    assert!(revoked > 0);
+    Ok(())
+}
+
+/// Wherever the revocation strikes, a responder that has read the ticket learns the reason.
+#[tokio::test]
+async fn a_dial_revoked_at_any_check_tells_the_responder_why() -> TestResult {
+    let mut told = 0_usize;
+    for revoke_at in 1..=64 {
+        let revoking = Arc::new(Policy {
+            revoke_at,
+            ..Policy::default()
+        });
+        let responder = Arc::new(Policy::default());
+        let a = endpoint(A, &revoking)?;
+        let b = endpoint(B, &responder)?;
+        let (dialed, accepted) = tokio::join!(
+            timeout(LIMIT, a.connect(b.local_addr()?, peer(B), ticket(83, 1)?)),
+            timeout(Duration::from_millis(500), b.accept())
+        );
+        if dialed?.is_ok() {
+            assert!(told > 0);
+            return Ok(());
+        }
+        if responder.checks.load(Ordering::Acquire) == 0 {
+            continue; // The ticket never arrived.
+        }
+        let error = accepted?.err().ok_or("accepted a revoked dial")?;
+        let (NativeError::Connection(closed)
+        | NativeError::Write(noq::WriteError::ConnectionLost(closed))) = &error
+        else {
+            return Err(error.into());
+        };
+        let noq::ConnectionError::ApplicationClosed(close) = closed else {
+            return Err(error.into());
+        };
+        assert_eq!(
+            close.error_code.into_inner(),
+            u64::from(AppErrorCode::ContentRevoked.as_u32()),
+            "revoked at check {revoke_at}"
+        );
+        told = told.saturating_add(1);
+    }
+    Err("the dial never succeeded".into())
+}
+
+/// The peer's first dial never grants the stream credit that ends its admission. Returns
+/// the close code that this dial receives when the race ends.
+async fn unfinished_admission(ending: Ending) -> TestResult<u64> {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let raw = raw_endpoint()?;
+    let candidates = [
+        candidate(raw.local_addr()?, 2),
+        candidate(a.local_addr()?, 1),
+    ];
+    let target = [candidate(b.local_addr()?, 1)];
+    let signed = ticket(81, 3)?;
+    let encoded = signed.encode();
+    let copy = SignedTicket::decode(&encoded)?;
+    let connecting = withholding_dial(&raw, b.local_addr()?)?;
+    let acknowledged = tokio::sync::Notify::new();
+    let dial = async {
+        let connection = connecting.await?;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        send.write_all(&encoded).await?;
+        send.finish()?;
+        recv.read_to_end(32).await?;
+        acknowledged.notify_one();
+        match connection.closed().await {
+            noq::ConnectionError::ApplicationClosed(close) => {
+                TestResult::Ok(close.error_code.into_inner())
+            }
+            other => Err(other.into()),
+        }
+    };
+    let race = async {
+        let mut listening = Box::pin(b.punch(peer(A), signed, &candidates));
+        tokio::select! {
+            result = &mut listening => return Err(format!("race ended early: {result:?}").into()),
+            () = acknowledged.notified() => {}
+        }
+        match ending {
+            Ending::Revoked => {
+                policy.revoked.store(true, Ordering::Release);
+                assert!(matches!(
+                    listening.await,
+                    Err(NativeError::Path(PathError::AuthorizationDenied {
+                        code: AppErrorCode::ContentRevoked,
+                        ..
+                    }))
+                ));
+            }
+            Ending::Abandoned => drop(listening),
+            Ending::Outrun => {
+                let (accepted, winner) =
+                    tokio::try_join!(listening, a.punch(peer(B), copy, &target))?;
+                assert_eq!(winner.ticket()?, accepted.ticket()?);
+            }
+        }
+        TestResult::Ok(())
+    };
+    let (raced, code) = tokio::join!(race, dial);
+    raced?;
+    code
+}
+
 #[tokio::test]
 async fn shared_socket_routes_second_ticket_before_first() -> TestResult {
     let policy = Arc::new(Policy::default());
@@ -305,7 +633,154 @@ async fn shared_socket_routes_second_ticket_before_first() -> TestResult {
     Ok(())
 }
 
-async fn remapped_initial(late_registration: bool) -> TestResult {
+#[tokio::test]
+async fn lost_endpoint_ends_current_and_later_responder_races() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let (cut, severed) = mpsc::channel(1);
+    let b = NativeEndpoint::new(
+        Box::new(Severed {
+            inner: noq::TokioRuntime.wrap_udp_socket(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?)?,
+            cut: severed,
+        }),
+        Identity::from_seed([B; 32])?,
+        guards(&policy),
+        PeerConnConfig::default(),
+        ConnectionPath::Direct,
+        None,
+    )?;
+    let silent = capture().await?;
+    let candidates = [candidate(silent.local_addr()?, 1)];
+    let sever = async {
+        // The opener proves that the race is registered before the endpoint dies.
+        silent.recv_from(&mut [0; 64]).await?;
+        cut.send(()).await?;
+        TestResult::Ok(())
+    };
+    let signed = ticket(60, 1)?;
+    // LIMIT is well below the 8 s race limit: a race must not outlive its endpoint.
+    let (current, lost) = Box::pin(timeout(LIMIT, async {
+        tokio::join!(b.punch(peer(A), signed, &candidates), sever)
+    }))
+    .await?;
+    lost?;
+    let later = Box::pin(timeout(
+        LIMIT,
+        b.punch(peer(A), ticket(61, 1)?, &candidates),
+    ))
+    .await?;
+    for result in [current, later, timeout(LIMIT, b.accept()).await?] {
+        assert!(matches!(
+            result,
+            Err(NativeError::Path(PathError::StaleConnection))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn stalled_attempts_from_one_race_leave_room_for_another() -> TestResult {
+    // One stalling peer may advertise several addresses that it controls.
+    for addresses in [1, 4, 8] {
+        Box::pin(stalled_race(addresses))
+            .await
+            .map_err(|error| format!("{addresses} stalling addresses: {error}"))?;
+    }
+    Ok(())
+}
+
+async fn stalled_race(addresses: usize) -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let b = endpoint(B, &policy)?;
+    let honest = endpoint(A, &policy)?;
+    let address = b.local_addr()?;
+    let hoarders = (0..addresses)
+        .map(|_| {
+            noq::Endpoint::new(
+                build_endpoint_config(),
+                None,
+                UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+                Arc::new(noq::TokioRuntime),
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let to_hoarders = hoarders
+        .iter()
+        .map(|hoarder| Ok(candidate(hoarder.local_addr()?, 1)))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let to_honest = [candidate(honest.local_addr()?, 1)];
+    let to_b = [candidate(address, 1)];
+    let signed = ticket(71, 1)?;
+    let matching = SignedTicket::decode(&signed.encode())?;
+    let dial = async {
+        // Authenticate, then never present a ticket. Each attempt holds its slot for
+        // the 2 s ticket deadline. There are more attempts than slots.
+        let identity = Identity::from_seed([A; 32])?;
+        let sni = rpk_sni_for_peer(peer(B))?;
+        let mut stalled = Vec::new();
+        let attempts = 80_usize.div_euclid(addresses).max(20);
+        for hoarder in hoarders
+            .iter()
+            .flat_map(|h| std::iter::repeat_n(h, attempts))
+        {
+            let tls = identity.client_config(
+                peer(B),
+                build_transport_config(true, ConnectionPath::Direct)?,
+            )?;
+            let connecting = hoarder.connect_with(tls, address, &sni.to_str())?;
+            stalled.push(tokio::spawn(async move {
+                let connection = connecting.await?;
+                Err::<(), _>(connection.closed().await)
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Shorter than the wait for a retransmission after those slots expire.
+        let client = timeout(
+            Duration::from_millis(1200),
+            honest.punch(peer(B), signed, &to_b),
+        )
+        .await??;
+        for attempt in stalled {
+            attempt.abort();
+        }
+        TestResult::Ok(client)
+    };
+    let expected = async { Ok(b.punch(peer(A), matching, &to_honest).await?) };
+    let (server, client) = tokio::select! {
+        biased;
+        result = Box::pin(b.punch(peer(A), ticket(70, 8)?, &to_hoarders)) => {
+            return Err(format!("stalled race ended early: {result:?}").into());
+        }
+        result = Box::pin(async { tokio::try_join!(biased; expected, dial) }) => result?,
+    };
+    assert_eq!(client.ticket()?, server.ticket()?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ipv4_mapped_bind_still_sends_opening_markers() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let b = NativeEndpoint::from_udp(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST.to_ipv6_mapped(), 0))?,
+        Identity::from_seed([B; 32])?,
+        guards(&policy),
+        PeerConnConfig::default(),
+    )?;
+    let port = b.local_addr()?.port();
+    let silent = capture().await?;
+    let candidates = [candidate(silent.local_addr()?, 1)];
+    let mut buf = [0; 64];
+    let (len, from) = tokio::select! {
+        result = Box::pin(b.punch(peer(A), ticket(62, 1)?, &candidates)) => {
+            return Err(format!("race ended early: {result:?}").into());
+        }
+        received = timeout(LIMIT, silent.recv_from(&mut buf)) => received??,
+    };
+    assert_eq!(from, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+    assert_eq!(buf.get(..len), Some([0x0e].as_slice()));
+    Ok(())
+}
+
+async fn remapped_initial(late_registration: bool, accepting: bool) -> TestResult {
     let policy = Arc::new(Policy::default());
     let a = endpoint(A, &policy)?;
     let b = endpoint(B, &policy)?;
@@ -348,10 +823,20 @@ async fn remapped_initial(late_registration: bool) -> TestResult {
     };
     let punch =
         async { tokio::try_join!(biased; responder, a.punch(peer(B), signed, &candidates)) };
+    // Replies to the rewritten port never reach the client, as after a NAT conflict.
+    let accept = async {
+        if !accepting {
+            std::future::pending::<()>().await;
+        }
+        while b.accept().await.is_err() {}
+    };
     let mut unexpected = [0; 1];
     let (server, client) = tokio::select! {
         result = forward => return result,
-        _ = remapped.recv_from(&mut unexpected) => return Err("reply to unregistered port".into()),
+        () = accept => return Err("ordinary accept took the race".into()),
+        _ = remapped.recv_from(&mut unexpected), if !accepting => {
+            return Err("reply to unregistered port".into());
+        }
         result = Box::pin(timeout(LIMIT, punch)) => result??,
     };
     assert_eq!(client.ticket()?, server.ticket()?);
@@ -360,12 +845,17 @@ async fn remapped_initial(late_registration: bool) -> TestResult {
 
 #[tokio::test]
 async fn punch_recovers_after_first_initial_source_port_changes() -> TestResult {
-    remapped_initial(false).await
+    remapped_initial(false, false).await
+}
+
+#[tokio::test]
+async fn concurrent_accept_does_not_capture_a_remapped_race_initial() -> TestResult {
+    remapped_initial(false, true).await
 }
 
 #[tokio::test]
 async fn late_race_releases_unmatched_initial_queued_before_registration() -> TestResult {
-    remapped_initial(true).await
+    remapped_initial(true, false).await
 }
 
 #[tokio::test]
@@ -379,19 +869,19 @@ async fn queued_initial_is_claimed_by_late_accept() -> TestResult {
     let address = proxy.local_addr()?;
     let signed = ticket(34, 1)?;
     // Start accept only after the client retransmits (first PTO ~1 s). Until the
-    // server responds, deliver only the original Initial: no retry can mask its loss.
-    // A second datagram can still belong to the first flight (a large ClientHello
-    // spans two packets), so only a client datagram past RETRANSMIT_AFTER counts.
+    // server responds, deliver only the first flight: no retry can mask its loss.
+    // A hybrid ClientHello spans two datagrams, so the flight is every client
+    // datagram before RETRANSMIT_AFTER. Later ones are retransmissions.
     let retransmitted = tokio::sync::Notify::new();
     let forward = async {
         let mut buf = [0; 2048];
         let (len, from) = proxy.recv_from(&mut buf).await?;
         assert_eq!(from, a_addr);
         assert!(len >= 1200);
+        let first_flight = tokio::time::Instant::now();
         proxy
             .send_to(buf.get(..len).ok_or("truncated Initial")?, b_addr)
             .await?;
-        let first_flight = tokio::time::Instant::now();
         let mut replied = false;
         loop {
             let (len, from) = proxy.recv_from(&mut buf).await?;
@@ -401,9 +891,9 @@ async fn queued_initial_is_claimed_by_late_accept() -> TestResult {
                 proxy.send_to(packet, a_addr).await?;
             } else {
                 assert_eq!(from, a_addr);
-                if replied {
+                if replied || first_flight.elapsed() < RETRANSMIT_AFTER {
                     proxy.send_to(packet, b_addr).await?;
-                } else if first_flight.elapsed() >= RETRANSMIT_AFTER {
+                } else {
                     retransmitted.notify_one();
                 }
             }
@@ -611,6 +1101,28 @@ async fn responder_resends_open_mapping_until_race_ends() -> TestResult {
     );
     received?;
     assert!(punch.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ipv6_only_socket_does_not_spend_its_budget_on_ipv4() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let a = NativeEndpoint::from_udp(
+        bind_udp_socket(SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)), None)?,
+        Identity::from_seed([A; 32])?,
+        guards(&policy),
+        PeerConnConfig::default(),
+    )?;
+    let unreachable = [candidate(SocketAddr::from(([192, 0, 2, 1], 5030)), 126)];
+    let result = Box::pin(timeout(
+        LIMIT,
+        a.punch(peer(B), ticket(70, 1)?, &unreachable),
+    ))
+    .await?;
+    assert!(
+        matches!(result, Err(NativeError::NoCandidates)),
+        "{result:?}"
+    );
     Ok(())
 }
 

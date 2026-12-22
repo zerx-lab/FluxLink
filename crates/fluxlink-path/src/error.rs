@@ -51,6 +51,12 @@ pub enum PathError {
     /// No suitable validated path is available for a transition.
     #[error("path state does not permit the requested transition")]
     InvalidPathState,
+    /// A [`PortMapper`](crate::PortMapper) could not obtain a mapping.
+    #[error("port mapping failed: {reason}")]
+    PortMapping {
+        /// Local diagnosis.
+        reason: String,
+    },
     /// Application DATAGRAM is disabled by the peer, active path, or transport.
     #[error("application datagrams unavailable on the active transport")]
     DatagramsUnavailable,

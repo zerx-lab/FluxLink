@@ -9,8 +9,6 @@ description = "Protocol-agnostic NAT traversal, dual-mode PeerConn policy, host 
 
 [features]
 default = []
-# Optional first-class member Peer Relay reusing fluxlink-relay.
-peer-relay = ["dep:fluxlink-relay"]
 # Expose the audited ring hybrid TLS key exchange group for host TLS configuration.
 pq-hybrid = ["noq/ring-ml-kem"]
 # Optional UPnP IGD/IGD:2 + NAT-PMP/PCP port mapping support.
@@ -21,7 +19,6 @@ bytes = { workspace = true }
 crab_nat = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true }
 fluxlink-proto = { workspace = true }
-fluxlink-relay = { workspace = true, optional = true }
 fluxlink-sock = { workspace = true }
 igd-next = { workspace = true, optional = true }
 noq = { workspace = true }

@@ -1,6 +1,7 @@
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::ticket::{PeerId, SignedTicket, TicketFlags};
+use fluxlink_proto::ticket::{PeerId, SignedTicket, TicketFlags, TicketPayload};
 
+use crate::community::MAX_CLOCK_ROLLBACK_SECS;
 use crate::{
     AuthDecision, PathError, PolicyDecision, PolicyGuard, ProtocolVersion, SessionAuthorizer,
 };
@@ -14,6 +15,22 @@ pub struct PeerPair {
     pub responder: PeerId,
     /// The remote authenticated identity presented to the host verifier.
     pub remote: PeerId,
+}
+
+/// A denial, and whether the ticket's identifiers may be trusted for correlation.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    pub(crate) error: PathError,
+    pub(crate) ticket_verified: bool,
+}
+
+impl From<PathError> for Refusal {
+    fn from(error: PathError) -> Self {
+        Self {
+            error,
+            ticket_verified: false,
+        }
+    }
 }
 
 /// Short-lived authorization independent of transport connectivity and relay allocation.
@@ -36,6 +53,20 @@ impl SessionAuthorization {
         authorizer: &dyn SessionAuthorizer,
         policy: &dyn PolicyGuard,
     ) -> Result<Self, PathError> {
+        let lease = Self::identify(ticket, peers, version, min_policy_epoch, authorizer)
+            .map_err(|refusal| refusal.error)?;
+        lease.admit(now_unix_secs, policy)?;
+        Ok(lease)
+    }
+
+    /// Verifies only the ticket and its parties. Call `admit` before using the result.
+    pub(crate) fn identify(
+        ticket: SignedTicket,
+        peers: PeerPair,
+        version: ProtocolVersion,
+        min_policy_epoch: u64,
+        authorizer: &dyn SessionAuthorizer,
+    ) -> Result<Self, Refusal> {
         let lease = Self {
             ticket,
             peers,
@@ -43,8 +74,11 @@ impl SessionAuthorization {
             min_policy_epoch,
         };
         lease.verify_identity(&lease.ticket, authorizer)?;
-        lease.check(now_unix_secs, policy)?;
         Ok(lease)
+    }
+
+    pub(crate) const fn payload(&self) -> &TicketPayload {
+        &self.ticket.payload
     }
 
     pub(crate) fn into_ticket(self) -> SignedTicket {
@@ -66,13 +100,24 @@ impl SessionAuthorization {
         self.ticket.payload.expires_at
     }
 
+    /// The first check of time and governance. Unlike later ones it requires a clock that has
+    /// reached the ticket's issue time.
+    pub(crate) fn admit(
+        &self,
+        now_unix_secs: i64,
+        policy: &dyn PolicyGuard,
+    ) -> Result<(), PathError> {
+        self.check_ticket(&self.ticket, now_unix_secs, 0, policy)
+    }
+
     /// Rechecks time and live governance before admitting a business operation or transferring a chunk.
+    /// The clock may have been set back by up to 5 seconds, even to before the ticket was issued.
     pub fn check(
         &self,
         now_unix_secs: i64,
         policy: &dyn PolicyGuard,
     ) -> Result<&SignedTicket, PathError> {
-        self.check_ticket(&self.ticket, now_unix_secs, policy)?;
+        self.check_ticket(&self.ticket, now_unix_secs, MAX_CLOCK_ROLLBACK_SECS, policy)?;
         Ok(&self.ticket)
     }
 
@@ -102,8 +147,9 @@ impl SessionAuthorization {
                 "replacement must extend the lease without changing its business scope",
             ));
         }
-        self.verify_identity(&replacement, authorizer)?;
-        self.check_ticket(&replacement, now_unix_secs, policy)?;
+        self.verify_identity(&replacement, authorizer)
+            .map_err(|refusal| refusal.error)?;
+        self.check_ticket(&replacement, now_unix_secs, 0, policy)?;
         self.ticket = replacement;
         Ok(())
     }
@@ -141,7 +187,7 @@ impl SessionAuthorization {
         &self,
         ticket: &SignedTicket,
         authorizer: &dyn SessionAuthorizer,
-    ) -> Result<(), PathError> {
+    ) -> Result<(), Refusal> {
         self.version.require(ticket.payload.version)?;
         let PeerPair {
             initiator,
@@ -152,31 +198,24 @@ impl SessionAuthorization {
             || (remote != initiator && remote != responder)
             || !ticket.payload.matches_peers(initiator, responder)
         {
-            return Err(deny(
-                "authenticated transport peers do not match the ticket",
-            ));
+            return Err(deny("authenticated transport peers do not match the ticket").into());
         }
         ticket
             .payload
             .validate_window()
             .map_err(|err| deny(err.to_string()))?;
-        match authorizer.authorize(ticket, remote) {
-            AuthDecision::Allow => Ok(()),
-            AuthDecision::Deny { reason } => Err(PathError::AuthorizationDenied {
-                code: AppErrorCode::PolicyDenied,
-                reason,
-            }),
-        }
+        verify_ticket(ticket, remote, authorizer)
     }
 
     fn check_ticket(
         &self,
         ticket: &SignedTicket,
         now_unix_secs: i64,
+        rollback: i64,
         policy: &dyn PolicyGuard,
     ) -> Result<(), PathError> {
         let p = &ticket.payload;
-        if !p.is_active_at(now_unix_secs) {
+        if !active_despite_rollback(p, now_unix_secs, rollback) {
             return Err(deny(
                 "ticket is outside the short business authorization window",
             ));
@@ -185,6 +224,43 @@ impl SessionAuthorization {
             return Err(deny("ticket policy epoch is below the local minimum"));
         }
         check_policy(ticket, policy)
+    }
+}
+
+/// Whether the ticket is active, on a clock that may have been set back by up to `rollback`
+/// seconds since admission. This never extends the expiry.
+pub(crate) fn active_despite_rollback(p: &TicketPayload, now: i64, rollback: i64) -> bool {
+    let early = p.issued_at.saturating_sub(now);
+    p.is_active_at(if early <= rollback {
+        now.max(p.issued_at)
+    } else {
+        now
+    })
+}
+
+/// Runs the host verifier. An unverified ticket never selects the wire code.
+pub(crate) fn verify_ticket(
+    ticket: &SignedTicket,
+    presented: PeerId,
+    authorizer: &dyn SessionAuthorizer,
+) -> Result<(), Refusal> {
+    match authorizer.authorize(ticket, presented) {
+        AuthDecision::Allow => Ok(()),
+        AuthDecision::Deny {
+            code,
+            ticket_verified,
+            reason,
+        } => Err(Refusal {
+            error: PathError::AuthorizationDenied {
+                code: if ticket_verified {
+                    code
+                } else {
+                    AppErrorCode::PolicyDenied
+                },
+                reason,
+            },
+            ticket_verified,
+        }),
     }
 }
 

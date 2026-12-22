@@ -2,28 +2,92 @@ use std::fmt;
 use std::future::poll_fn;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
 
 use bytes::Bytes;
 use fluxlink_proto::AppErrorCode;
+use fluxlink_proto::control::{ObservabilityEventKind, SessionCloseReason, SessionPath};
 use fluxlink_proto::ticket::SignedTicket;
-use noq::{Connection, RecvStream, SendStream, VarInt};
+use noq::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use tokio::task::JoinHandle;
 
-use super::{NativeError, SessionGuards, StreamPair, close_denied, unix_time};
+use super::{
+    NativeError, SessionGuards, StreamPair, application_code, close_denied, denial_code, relay_end,
+    unix_time,
+};
+use crate::events::EventKeys;
 use crate::{ConnectionPath, PathError, PeerConn, PeerPair};
 
 const WRITE_BATCH: usize = 64 * 1024;
 
 struct Live {
     connection: Connection,
+    relay: Option<Connection>,
     peer: PeerConn,
     guards: Arc<SessionGuards>,
+    path: SessionPath,
     retired: AtomicBool,
+    ended: OnceLock<SessionCloseReason>,
 }
 
 impl Live {
+    /// Closes the connection, unless it already is, and reports the session's end. Only
+    /// the first caller decides, so the reported reason is the one the peer receives.
+    /// A withdrawn UDP permission is the exception: it also stops the close frame.
+    fn end(&self, denied: Option<&NativeError>) {
+        // The host's callback must not run inside the initializer, which it could re-enter.
+        let forbidden = self.guards.require_udp().map_err(NativeError::from).err();
+        let mut first = false;
+        let reason = *self.ended.get_or_init(|| {
+            first = true;
+            match (self.closed(), denied.or(forbidden.as_ref())) {
+                // The guarded socket fails as soon as it carries traffic, so the endpoint
+                // may be lost before a denial arrives, or before the host drops the session.
+                // The withdrawal is still the cause.
+                (
+                    Some((_, SessionCloseReason::TransportLost)),
+                    Some(error @ NativeError::Path(PathError::NativeUdpForbidden)),
+                ) => SessionCloseReason::Denied(denial_code(error)),
+                (Some((_, reason)), _) => reason,
+                (None, Some(error)) => {
+                    close_denied(&self.connection, error);
+                    SessionCloseReason::Denied(denial_code(error))
+                }
+                (None, None) => {
+                    self.connection.close(VarInt::from_u32(0), b"");
+                    SessionCloseReason::Released
+                }
+            }
+        });
+        if first {
+            self.report(|path| ObservabilityEventKind::SessionClosed { path, reason });
+        }
+    }
+
+    /// The error and reason of a closed connection.
+    fn closed(&self) -> Option<(ConnectionError, SessionCloseReason)> {
+        let error = self.connection.close_reason()?;
+        if let ConnectionError::ApplicationClosed(close) = &error {
+            let code = application_code(close.error_code);
+            return Some((error, SessionCloseReason::PeerClosed(code)));
+        }
+        // Losing the relay fails the local socket. Report the relay's own reason instead.
+        if let Some((relayed, code)) = self.relay.as_ref().and_then(relay_end) {
+            return Some((relayed, SessionCloseReason::RelayClosed(code)));
+        }
+        // Only `end` closes a session locally, and it reports that itself. Any other
+        // local close is a failure of the endpoint.
+        Some((error, SessionCloseReason::TransportLost))
+    }
+
+    fn report(&self, kind: impl FnOnce(SessionPath) -> ObservabilityEventKind) {
+        self.guards
+            .emit(EventKeys::from(self.peer.authorization().payload()), || {
+                kind(self.path)
+            });
+    }
+
     fn ticket(&self) -> Result<&SignedTicket, NativeError> {
         let checked = self.current_ticket();
         if let Err(error) = &checked {
@@ -34,7 +98,7 @@ impl Live {
 
     fn retire(&self, error: &NativeError) {
         if !self.retired.swap(true, Ordering::AcqRel) {
-            close_denied(&self.connection, error);
+            self.end(Some(error));
         }
     }
 
@@ -47,9 +111,16 @@ impl Live {
             .authorization()
             .check(unix_time()?, self.guards.policy.as_ref())?;
         if self.retired.load(Ordering::Acquire) {
+            // Operations that notice a remote close later get its reason as well.
+            if let Some(SessionCloseReason::PeerClosed(_) | SessionCloseReason::RelayClosed(_)) =
+                self.ended.get()
+                && let Some((error, _)) = self.closed()
+            {
+                return Err(error.into());
+            }
             return Err(PathError::StaleConnection.into());
         }
-        if let Some(error) = self.connection.close_reason() {
+        if let Some((error, _)) = self.closed() {
             return Err(error.into());
         }
         Ok(ticket)
@@ -62,12 +133,13 @@ impl Live {
             self.connection.closed().await;
             Ok(())
         };
-        if let Err(error) = self
+        match self
             .guards
             .while_authorized(Some(self.peer.authorization()), closed)
             .await
         {
-            self.retire(&error);
+            Ok(()) => self.end(None),
+            Err(error) => self.retire(&error),
         }
     }
 }
@@ -106,7 +178,7 @@ impl Drop for NativeSession {
         self.live.retired.store(true, Ordering::Release);
         self.monitor.abort();
         // Close before dropping a reserved stream: its implicit FIN is not a message.
-        self.live.connection.close(VarInt::from_u32(0), b"");
+        self.live.end(None);
     }
 }
 
@@ -115,14 +187,21 @@ impl NativeSession {
         connection: Connection,
         peer: PeerConn,
         guards: Arc<SessionGuards>,
+        path: ConnectionPath,
+        relay: Option<Connection>,
         first: Option<StreamPair>,
     ) -> Self {
         let live = Arc::new(Live {
             connection,
+            relay,
             peer,
             guards,
+            path: path.into(),
             retired: AtomicBool::new(false),
+            ended: OnceLock::new(),
         });
+        // Before the monitor starts, which may report the end at once.
+        live.report(|path| ObservabilityEventKind::SessionEstablished { path });
         let monitor = tokio::spawn(Arc::clone(&live).monitor());
         Self {
             live,
@@ -327,9 +406,113 @@ impl Drop for NativeStream<'_> {
     fn drop(&mut self) {
         // noq would otherwise implicitly FIN a cancelled or partially written reply.
         if !self.finished {
-            let _closed = self
-                .send
-                .reset(VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32()));
+            // Cancellation is not a policy decision unless the session lost its grant.
+            let code = if self.session.ticket().is_ok() {
+                AppErrorCode::Unavailable
+            } else {
+                AppErrorCode::PolicyDenied
+            };
+            let _closed = self.send.reset(VarInt::from_u32(code.as_u32()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use bytes::Bytes;
+    use fluxlink_proto::AppErrorCode;
+    use fluxlink_proto::control::SessionCloseReason;
+    use fluxlink_proto::ticket::PeerId;
+    use fluxlink_sock::{InterfaceAddr, InterfaceInfo, NetworkPolicy};
+
+    use crate::native::tests::{allow_all, ticket};
+    use crate::native::{NativeEndpoint, NativeError, SessionGuards};
+    use crate::rpk::Identity;
+    use crate::{PathError, PeerConnConfig};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn endpoint(seed: u8, guards: SessionGuards) -> TestResult<(NativeEndpoint, PeerId)> {
+        let identity = Identity::from_seed([seed; 32])?;
+        let peer = identity.peer_id();
+        let endpoint = NativeEndpoint::from_udp(
+            UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+            identity,
+            guards,
+            PeerConnConfig::default(),
+        )?;
+        Ok((endpoint, peer))
+    }
+
+    #[derive(Default)]
+    struct UdpWithdrawn(AtomicBool);
+
+    impl NetworkPolicy for UdpWithdrawn {
+        fn allow_interface(&self, _: &InterfaceInfo) -> bool {
+            self.allow_native_udp()
+        }
+
+        fn allow_candidate_addr(&self, _: &InterfaceInfo, _: &InterfaceAddr) -> bool {
+            self.allow_native_udp()
+        }
+
+        fn allow_native_udp(&self) -> bool {
+            !self.0.load(Ordering::Acquire)
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_session_reports_the_udp_withdrawal_that_ended_it() -> TestResult {
+        let withdrawn = Arc::new(UdpWithdrawn::default());
+        let network = Arc::clone(&withdrawn);
+        let (client, near) = endpoint(
+            1,
+            SessionGuards {
+                network,
+                ..allow_all()
+            },
+        )?;
+        let (server, far) = endpoint(2, allow_all())?;
+        let signed = ticket(near, far)?;
+        let address = server.local_addr()?;
+        let (session, _peer) =
+            tokio::try_join!(client.connect(address, far, signed), server.accept())?;
+        // The host drops the session before the monitor sees the withdrawal.
+        session.monitor.abort();
+        withdrawn.0.store(true, Ordering::Release);
+        let live = Arc::clone(&session.live);
+        live.connection.send_datagram(Bytes::from_static(b"data"))?;
+        live.connection.closed().await;
+        drop(session);
+        assert_eq!(
+            live.ended.get(),
+            Some(&SessionCloseReason::Denied(AppErrorCode::PolicyDenied))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn withdrawn_udp_permission_does_not_hide_that_the_peer_left() -> TestResult {
+        let (client, near) = endpoint(1, allow_all())?;
+        let (server, far) = endpoint(2, allow_all())?;
+        let signed = ticket(near, far)?;
+        let address = server.local_addr()?;
+        let (session, peer) =
+            tokio::try_join!(client.connect(address, far, signed), server.accept())?;
+        // Only this test may report the end.
+        session.monitor.abort();
+        drop(peer);
+        session.live.connection.closed().await;
+        let denied = NativeError::from(PathError::NativeUdpForbidden);
+        session.live.end(Some(&denied));
+        assert!(matches!(
+            session.live.ended.get(),
+            Some(SessionCloseReason::PeerClosed(_))
+        ));
+        Ok(())
     }
 }

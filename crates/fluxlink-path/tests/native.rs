@@ -1,19 +1,21 @@
 use std::net::{Ipv4Addr, UdpSocket};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
-use fluxlink_path::relay_control::{RelayEndpoint, join};
+use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, ConnectionPath, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
-    QuarantineConfig, SessionAuthorizer, build_endpoint_config, build_transport_config,
-    rpk_sni_for_peer,
+    AuthDecision, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision,
+    PolicyGuard, QuarantineConfig, SessionAuthorizer, SessionEvents, build_endpoint_config,
+    build_transport_config, rpk_sni_for_peer,
 };
-use fluxlink_proto::control::ContentId;
+use fluxlink_proto::control::{
+    ContentId, ObservabilityEvent, ObservabilityEventKind, TransferReceipt,
+};
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -53,6 +55,7 @@ impl Trust {
             policy,
             authorizer,
             min_policy_epoch: 7,
+            events: None,
         }
     }
 }
@@ -81,6 +84,8 @@ impl SessionAuthorizer for Trust {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: "untrusted ticket".into(),
             }
         }
@@ -297,6 +302,141 @@ async fn relay_requires_pin_on_accept_and_relay_permission() -> TestResult {
     Ok(())
 }
 
+#[derive(Default)]
+struct Log(Mutex<Vec<ObservabilityEvent>>);
+
+impl ObservabilitySink for Log {
+    fn emit(&self, event: &ObservabilityEvent) {
+        if let Ok(mut log) = self.0.lock() {
+            log.push(event.clone());
+        }
+    }
+
+    fn emit_receipt(&self, _: &TransferReceipt) {}
+}
+
+#[tokio::test]
+async fn relay_refusals_reach_the_host_before_contacting_rv() -> TestResult {
+    let silent = socket()?;
+    for (flags, revoked, code) in [
+        (TicketFlags::empty(), false, AppErrorCode::PolicyDenied),
+        (
+            TicketFlags::ALLOW_RELAY_DATA,
+            true,
+            AppErrorCode::ContentRevoked,
+        ),
+    ] {
+        let mut payload = ticket(now()?.saturating_add(90), flags).payload;
+        payload.relay_target = RelayTarget::Rv { rv_id: "rv".into() };
+        payload.relay_instance = [9; 16];
+        let (id, trace) = (payload.ticket_id, payload.audit_trace_id);
+        let signed = SignedTicket::sign(
+            "loopback".into(),
+            payload,
+            &SigningKey::from_bytes(&[ISSUER; 32]),
+        );
+        let trust = Trust::new(ISSUER);
+        trust.revoked.store(revoked, Ordering::Release);
+        let log = Arc::new(Log::default());
+        let sink = Arc::clone(&log);
+        let mut guards = trust.guards();
+        guards.events = Some(SessionEvents::new(sink));
+        let relay = RelayEndpoint {
+            role: RelayRole::Rv { rv_id: "rv" },
+            instance: [9; 16],
+            public_key: peer(4),
+            address: silent.local_addr()?,
+        };
+        let attempt = join(
+            socket()?,
+            relay,
+            Identity::from_seed([CLIENT; 32])?,
+            guards,
+            PeerConnConfig::default(),
+            peer(SERVER),
+            signed,
+        );
+        assert!(matches!(
+            timeout(LIMIT, attempt).await?,
+            Err(NativeError::Path(PathError::AuthorizationDenied { code: denied, .. }))
+                if denied == code
+        ));
+        let events = log.0.lock().map_err(|_| "poisoned")?;
+        let [event] = events.as_slice() else {
+            return Err(format!("unexpected events: {events:?}").into());
+        };
+        assert_eq!(event.ticket_id, Some(id));
+        assert_eq!(event.audit_trace_id, Some(trace));
+        assert_eq!(
+            event.kind,
+            ObservabilityEventKind::PolicyRejected {
+                reason: code.to_string(),
+            }
+        );
+    }
+    Ok(())
+}
+
+/// Admits one peer, then ends its session before the other peer can answer.
+async fn revoking_relay(endpoint: noq::Endpoint) -> TestResult<noq::Connection> {
+    let connection = endpoint.accept().await.ok_or("no peer")?.await?;
+    let (mut send, mut recv) = connection.accept_bi().await?;
+    recv.read_to_end(16 * 1024).await?;
+    send.write_all(&1_u32.to_be_bytes()).await?;
+    send.finish()?;
+    send.stopped().await?;
+    // Let the peer start its inner handshake. Without this, attaching itself may fail.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    connection.close(AppErrorCode::ContentRevoked.as_u32().into(), b"ended");
+    Ok(connection)
+}
+
+#[tokio::test]
+async fn join_reports_why_the_relay_ended_the_session_during_the_handshake() -> TestResult {
+    for (local, remote) in [(CLIENT, SERVER), (SERVER, CLIENT)] {
+        let endpoint = noq::Endpoint::new(
+            build_endpoint_config(),
+            Some(
+                Identity::from_seed([4; 32])?
+                    .server_config(None, build_transport_config(false, ConnectionPath::Direct)?)?,
+            ),
+            socket()?,
+            Arc::new(noq::TokioRuntime),
+        )?;
+        let signed = ticket(now()?.saturating_add(90), TicketFlags::ALLOW_RELAY_DATA);
+        let route = RelayEndpoint {
+            role: RelayRole::Rv { rv_id: "loopback" },
+            instance: signed.payload.relay_instance,
+            public_key: peer(4),
+            address: endpoint.local_addr()?,
+        };
+        let attempt = join(
+            socket()?,
+            route,
+            Identity::from_seed([local; 32])?,
+            Trust::new(ISSUER).guards(),
+            PeerConnConfig::default(),
+            peer(remote),
+            signed,
+        );
+        let (joined, relayed) = Box::pin(timeout(LIMIT, async {
+            tokio::join!(attempt, revoking_relay(endpoint))
+        }))
+        .await?;
+        relayed?;
+        let error = joined.err().ok_or("joined without a peer")?;
+        assert!(
+            matches!(
+                &error,
+                NativeError::Connection(noq::ConnectionError::ApplicationClosed(close))
+                    if close.error_code == AppErrorCode::ContentRevoked.as_u32().into()
+            ),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn oversized_relay_ticket_fails_before_contacting_rv() -> TestResult {
     let mut payload = ticket(now()?.saturating_add(90), TicketFlags::ALLOW_RELAY_DATA).payload;
@@ -305,7 +445,9 @@ async fn oversized_relay_ticket_fails_before_contacting_rv() -> TestResult {
     };
     let silent = socket()?;
     let relay = RelayEndpoint {
-        rv_id: &"x".repeat(16 * 1024),
+        role: RelayRole::Rv {
+            rv_id: &"x".repeat(16 * 1024),
+        },
         instance: payload.relay_instance,
         public_key: peer(4),
         address: silent.local_addr()?,
@@ -555,7 +697,54 @@ async fn revoked_ticket_interrupts_unanswered_handshake() -> TestResult {
     Ok(())
 }
 
-async fn rejected_ack(revoke: bool) -> TestResult<NativeError> {
+#[tokio::test]
+async fn an_initial_that_never_answers_does_not_hold_up_the_next_peer() -> TestResult {
+    let trust = Trust::new(ISSUER);
+    let client = direct(CLIENT, &trust)?;
+    let server = direct(SERVER, &trust)?;
+    let address = server.local_addr()?;
+    let raw = noq::Endpoint::new(
+        build_endpoint_config(),
+        None,
+        socket()?,
+        Arc::new(noq::TokioRuntime),
+    )?;
+    // Like a forged source address: it sends one genuine Initial and ignores the reply.
+    let silent = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let remote = peer(SERVER);
+    let _connecting = raw.connect_with(
+        Identity::from_seed([7; 32])?.client_config(
+            remote,
+            build_transport_config(true, ConnectionPath::Direct)?,
+        )?,
+        silent.local_addr()?,
+        &rpk_sni_for_peer(remote)?.to_str(),
+    )?;
+    let mut initial = [0; 2048];
+    let (len, _) = timeout(LIMIT, silent.recv_from(&mut initial)).await??;
+    silent
+        .send_to(initial.get(..len).ok_or("truncated Initial")?, address)
+        .await?;
+    // One call at a time, as in a sequential accept loop. The handshake limit is 10 s.
+    let valid = fresh()?;
+    let (a, b) = timeout(Duration::from_secs(2), async {
+        tokio::try_join!(client.connect(address, remote, valid), server.accept())
+    })
+    .await??;
+    assert_eq!(a.ticket()?, b.ticket()?);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum Ending {
+    WrongAck,
+    Revoked,
+    Abandoned,
+}
+
+/// Ends a dial that waits for its acknowledgement. Returns its error, unless the caller
+/// abandoned it, and the close code that the responder received.
+async fn unacknowledged_dial(ending: Ending) -> TestResult<(Option<NativeError>, u64)> {
     let trust = Trust::new(ISSUER);
     let client = direct(CLIENT, &trust)?;
     let tls = Identity::from_seed([SERVER; 32])?.server_config(
@@ -571,6 +760,7 @@ async fn rejected_ack(revoke: bool) -> TestResult<NativeError> {
     let address = raw.local_addr()?;
     let valid = fresh()?;
     let expected = valid.encode();
+    let abandon = tokio::sync::Notify::new();
     let exchange = async {
         let connection = raw.accept().await.ok_or("raw listener closed")?.await?;
         let (mut send, mut recv) = connection.accept_bi().await?;
@@ -579,42 +769,60 @@ async fn rejected_ack(revoke: bool) -> TestResult<NativeError> {
             recv.read_to_end(16 * 1024).await?.as_slice(),
             expected.as_ref()
         );
-        if revoke {
-            trust.revoked.store(true, Ordering::Release);
-        } else {
-            send.write_all(&[0; 32]).await?;
-            send.finish()?;
+        match ending {
+            Ending::WrongAck => {
+                send.write_all(&[0; 32]).await?;
+                send.finish()?;
+            }
+            Ending::Revoked => trust.revoked.store(true, Ordering::Release),
+            Ending::Abandoned => abandon.notify_one(),
         }
-        let reason = connection.closed().await;
-        assert!(matches!(reason, noq::ConnectionError::ApplicationClosed(_)));
-        TestResult::Ok(())
+        match connection.closed().await {
+            noq::ConnectionError::ApplicationClosed(close) => {
+                TestResult::Ok(close.error_code.into_inner())
+            }
+            other => Err(other.into()),
+        }
     };
-    let (outbound, replied) = timeout(LIMIT, async {
-        tokio::join!(client.connect(address, peer(SERVER), valid), exchange)
-    })
-    .await?;
-    replied?;
-    outbound.err().ok_or_else(|| "unexpected admission".into())
+    let dial = async {
+        tokio::select! {
+            result = client.connect(address, peer(SERVER), valid) => {
+                result.err().map(Some).ok_or("unexpected admission")
+            }
+            () = abandon.notified() => Ok(None),
+        }
+    };
+    let (outbound, code) = timeout(LIMIT, async { tokio::join!(dial, exchange) }).await?;
+    Ok((outbound?, code?))
 }
 
 #[tokio::test]
 async fn client_requires_ticket_bound_acknowledgement() -> TestResult {
-    assert!(matches!(
-        rejected_ack(false).await?,
-        NativeError::Quarantine
-    ));
+    let (error, code) = unacknowledged_dial(Ending::WrongAck).await?;
+    assert!(matches!(error, Some(NativeError::Quarantine)));
+    assert_eq!(code, u64::from(AppErrorCode::PolicyDenied.as_u32()));
     Ok(())
 }
 
 #[tokio::test]
 async fn revocation_interrupts_pending_acknowledgement() -> TestResult {
+    let (error, code) = unacknowledged_dial(Ending::Revoked).await?;
     assert!(matches!(
-        rejected_ack(true).await?,
-        NativeError::Path(PathError::AuthorizationDenied {
+        error,
+        Some(NativeError::Path(PathError::AuthorizationDenied {
             code: AppErrorCode::ContentRevoked,
             ..
-        })
+        }))
     ));
+    assert_eq!(code, u64::from(AppErrorCode::ContentRevoked.as_u32()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn abandoned_dial_closes_its_connection_without_a_denial() -> TestResult {
+    let (error, code) = unacknowledged_dial(Ending::Abandoned).await?;
+    assert!(error.is_none());
+    assert_eq!(code, 0);
     Ok(())
 }
 

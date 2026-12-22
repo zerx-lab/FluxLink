@@ -61,6 +61,11 @@ struct Registration {
     denied: OnceLock<PolicyError>,
 }
 
+/// Largest backward step of the wall clock, in seconds, that leaves the policy usable.
+/// It must stay small: a clock that stopped, or that was set back further, would otherwise
+/// hold the time at the latest reading and extend the policy lease without limit.
+pub(crate) const MAX_CLOCK_ROLLBACK_SECS: i64 = 5;
+
 #[derive(Default)]
 struct Clock(AtomicI64);
 
@@ -78,16 +83,18 @@ impl Clock {
         // out of order, in which case both use the later trustworthy observation.
         let floor = self.0.load(Ordering::Acquire);
         let now = read()?;
-        // A rollback or clock read failure is a temporary denial, never a latch:
-        // once time reads at or above the floor again the guard recovers normally.
-        if now < floor {
+        // Judge a small correction at the floor, because sessions end on the first denial.
+        // The floor never moves back, so this cannot revive an expired policy.
+        // A larger rollback or a clock read failure is a denial, but this guard does not
+        // latch it: it recovers once the time is back within the tolerance.
+        if floor.saturating_sub(now) > MAX_CLOCK_ROLLBACK_SECS {
             return Err(PolicyError::PolicyUnavailable);
         }
         let latest = self.0.fetch_max(now, Ordering::AcqRel).max(now);
         Ok(latest)
     }
 
-    // Only a valid newer snapshot may re-establish the floor after a wall-clock rollback.
+    // Only a valid newer snapshot may re-establish the floor after a larger rollback.
     fn rebase(&self, now: i64) {
         self.0.store(now, Ordering::Release);
     }
@@ -215,7 +222,11 @@ impl LivePolicy {
         envelope: PolicyEnvelope,
         now: i64,
     ) -> Result<(), PolicyError> {
-        let expired = self.policy.ensure_current(now).is_err();
+        // During a wall-clock rollback `now` runs behind the last trusted reading. Judge
+        // the old policy at that reading: a rollback must neither expire healthy tasks
+        // nor undo a deadline that was already reached.
+        let seen = owner.clock.0.load(Ordering::Acquire).max(now);
+        let expired = self.policy.ensure_current(seen).is_err();
         let skipped =
             self.policy.last_sequence().checked_add(1) != Some(envelope.revision.sequence);
         let applied = self
@@ -223,7 +234,7 @@ impl LivePolicy {
             .apply_verified_envelope(envelope, &owner.governance, now);
         // Invalid signatures or replays must not retire healthy tasks. A signed gap,
         // however, invalidates the current policy even though application failed.
-        if applied.is_err() && self.policy.ensure_current(now).is_ok() {
+        if applied.is_err() && self.policy.ensure_current(seen).is_ok() {
             return applied;
         }
         self.watches.retain(|weak| {
@@ -279,7 +290,8 @@ impl Community {
         self.issuer_allowed(policy, now)
     }
 
-    fn ticket(&self, ticket: &SignedTicket) -> Result<(), PolicyError> {
+    /// Sets `verified` once the issuer signature is known to be valid.
+    fn ticket(&self, ticket: &SignedTicket, verified: &mut bool) -> Result<(), PolicyError> {
         let p = &ticket.payload;
         if self.app_id == 0
             || p.app_id != self.app_id
@@ -297,12 +309,14 @@ impl Community {
                 .read()
                 .map_err(|_| PolicyError::PolicyUnavailable)?;
             if state.verified(ticket) {
+                *verified = true;
                 return state.check_ticket(ticket, self.clock.now()?);
             }
         }
         // Keep public-key verification outside the lock. Recheck current policy and
         // time after verifying: a policy update may have raced the signature check.
         ticket.verify(&self.issuer)?;
+        *verified = true;
         {
             let state = self
                 .state
@@ -340,13 +354,18 @@ impl SessionAuthorizer for CommunityGuard {
         let p = &ticket.payload;
         if presented_peer != p.initiator_pk && presented_peer != p.responder_pk {
             return AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: String::from("peer is not a party to this ticket"),
             };
         }
-        match self.0.ticket(ticket) {
-            Ok(()) => AuthDecision::Allow,
-            Err(error) => AuthDecision::Deny {
-                reason: error.to_string(),
+        let mut ticket_verified = false;
+        match decision(self.0.ticket(ticket, &mut ticket_verified)) {
+            PolicyDecision::Allow => AuthDecision::Allow,
+            PolicyDecision::Deny { code, reason } => AuthDecision::Deny {
+                code,
+                ticket_verified,
+                reason,
             },
         }
     }
@@ -354,7 +373,7 @@ impl SessionAuthorizer for CommunityGuard {
 
 impl PolicyGuard for CommunityGuard {
     fn check_ticket(&self, ticket: &SignedTicket) -> PolicyDecision {
-        decision(self.0.ticket(ticket))
+        decision(self.0.ticket(ticket, &mut false))
     }
 
     fn check_content(&self, content_id: &ContentId) -> PolicyDecision {
@@ -428,7 +447,12 @@ mod tests {
         AuditTraceId, PROTOCOL_VERSION, RelayTarget, TicketFlags, TicketPayload,
     };
 
+    use fluxlink_sock::DefaultNetworkPolicy;
+
     use super::*;
+    use crate::PeerConnConfig;
+    use crate::native::{NativeEndpoint, SessionGuards};
+    use crate::rpk::Identity;
 
     const BINDING: ContentBinding = ContentBinding {
         content_id: ContentId {
@@ -600,6 +624,49 @@ mod tests {
     }
 
     #[test]
+    fn admission_reports_the_revoked_target_only_for_an_authentic_ticket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        for (target, revoked) in [
+            (
+                PolicyTarget::Content(BINDING.content_id),
+                AppErrorCode::ContentRevoked,
+            ),
+            (
+                PolicyTarget::Mapping(BINDING.mapping_id),
+                AppErrorCode::MappingRevoked,
+            ),
+            (
+                PolicyTarget::Peer(payload(now).responder_pk),
+                AppErrorCode::PolicyDenied,
+            ),
+        ] {
+            let guard = guard();
+            guard.apply(envelope(now, 3, None, Some(target)))?;
+            let ticket = sign(payload(now));
+            let denied = |ticket: &SignedTicket, presented| match guard.authorize(ticket, presented)
+            {
+                AuthDecision::Deny {
+                    code,
+                    ticket_verified,
+                    ..
+                } => Some((code, ticket_verified)),
+                AuthDecision::Allow => None,
+            };
+            let peer = ticket.payload.initiator_pk;
+            assert_eq!(denied(&ticket, peer), Some((revoked, true)));
+            let forged = SignedTicket::sign("issuer".into(), payload(now), &governance());
+            for (ticket, presented) in [(&forged, peer), (&ticket, PeerId([5; 32]))] {
+                assert_eq!(
+                    denied(ticket, presented),
+                    Some((AppErrorCode::PolicyDenied, false))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn revoked_mapping_stays_blocked_for_idle_watch_only() -> Result<(), Box<dyn std::error::Error>>
     {
         let guard = guard();
@@ -755,7 +822,10 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let clock = Clock::default();
         assert_eq!(clock.sample(|| Ok(100))?, 100);
-        assert_eq!(clock.sample(|| Ok(99)), Err(PolicyError::PolicyUnavailable));
+        // A small step back is judged at the latest time seen, which it does not move.
+        assert_eq!(clock.sample(|| Ok(99))?, 100);
+        assert_eq!(clock.sample(|| Ok(95))?, 100);
+        assert_eq!(clock.sample(|| Ok(94)), Err(PolicyError::PolicyUnavailable));
         assert_eq!(
             clock.sample(|| Err(PolicyError::PolicyUnavailable)),
             Err(PolicyError::PolicyUnavailable)
@@ -783,6 +853,162 @@ mod tests {
     }
 
     #[test]
+    fn small_clock_rollback_does_not_revive_an_expired_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now.saturating_sub(57), 3, None, None))?;
+        assert_eq!(guard.check_binding(&BINDING), PolicyDecision::Allow);
+        // The guard has already read the exact policy deadline, 3 s ahead of the clock.
+        guard
+            .0
+            .clock
+            .0
+            .store(now.saturating_add(3), Ordering::Release);
+        assert!(matches!(
+            guard.check_binding(&BINDING),
+            PolicyDecision::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn an_admitted_ticket_survives_a_small_rollback_behind_its_issue_time()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let community = guard();
+        community.apply(envelope(now, 3, None, None))?;
+        let admit = |clock| -> Result<_, Box<dyn std::error::Error>> {
+            let ticket = sign(payload(now));
+            let peers = crate::PeerPair {
+                initiator: ticket.payload.initiator_pk,
+                responder: ticket.payload.responder_pk,
+                remote: ticket.payload.initiator_pk,
+            };
+            let version = ticket.payload.version;
+            Ok(crate::SessionAuthorization::authorize(
+                ticket,
+                peers,
+                crate::ProtocolVersion::negotiate(&[version], version)?,
+                2,
+                clock,
+                &community,
+                &community,
+            )?)
+        };
+        // Admission itself stays strict.
+        assert!(admit(now.saturating_sub(1)).is_err());
+        let lease = admit(now)?;
+        for (clock, valid) in [
+            (now.saturating_sub(5), true),
+            (now.saturating_sub(6), false),
+            (lease.expires_at().saturating_sub(1), true),
+            (lease.expires_at(), false),
+        ] {
+            assert_eq!(lease.check(clock, &community).is_ok(), valid, "{clock}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn small_clock_rollback_does_not_end_a_session() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let now = unix_time()?;
+        let community = Arc::new(guard());
+        community.apply(envelope(now, 3, None, None))?;
+        let endpoint = |seed| -> Result<_, Box<dyn std::error::Error>> {
+            let policy = Arc::clone(&community);
+            let authorizer = Arc::clone(&community);
+            Ok(NativeEndpoint::from_udp(
+                std::net::UdpSocket::bind("127.0.0.1:0")?,
+                Identity::from_seed([seed; 32])?,
+                SessionGuards {
+                    network: Arc::new(DefaultNetworkPolicy),
+                    policy,
+                    authorizer,
+                    min_policy_epoch: 2,
+                    events: None,
+                },
+                PeerConnConfig::default(),
+            )?)
+        };
+        let [client, server] = [endpoint(1)?, endpoint(2)?];
+        let [initiator_pk, responder_pk] = [
+            Identity::from_seed([1; 32])?.peer_id(),
+            Identity::from_seed([2; 32])?.peer_id(),
+        ];
+        let ticket = sign(TicketPayload {
+            initiator_pk,
+            responder_pk,
+            ..payload(now)
+        });
+        let address = server.local_addr()?;
+        let (session, _peer) = tokio::try_join!(
+            client.connect(address, responder_pk, ticket),
+            server.accept()
+        )?;
+        // The guard has read a time that the clock only reaches again in 4 s.
+        community
+            .0
+            .clock
+            .0
+            .store(unix_time()?.saturating_add(4), Ordering::Release);
+        session.ticket()?;
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_envelopes_during_a_clock_rollback_do_not_retire_tasks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now, 3, None, None))?;
+        let watch = guard.watch(BINDING)?;
+        let mut forged = envelope(now, 4, Some(3), None);
+        forged.signature = [0; 64];
+        // One second before the snapshot was issued, while the clock floor is at `now`.
+        let behind = now.saturating_sub(1);
+        {
+            let mut state = guard.0.state.write().map_err(|_| "policy lock poisoned")?;
+            assert_eq!(
+                state.apply(&guard.0, forged, behind),
+                Err(PolicyError::Proto(ProtoError::InvalidSignature))
+            );
+            assert!(matches!(
+                state.apply(&guard.0, envelope(now, 3, None, None), behind),
+                Err(PolicyError::StalePolicyEnvelope { .. })
+            ));
+        }
+        assert_eq!(watch.check_binding(&BINDING), PolicyDecision::Allow);
+        Ok(())
+    }
+
+    #[test]
+    fn clock_rollback_cannot_revive_a_task_whose_policy_expired()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let guard = guard();
+        let now = unix_time()?;
+        guard.apply(envelope(now, 3, None, None))?;
+        let watch = guard.watch(BINDING)?;
+        // The guard has already read a time at the exact policy deadline.
+        guard
+            .0
+            .clock
+            .0
+            .store(now.saturating_add(60), Ordering::Release);
+        guard.apply(envelope(now, 4, None, None))?;
+        assert_eq!(guard.check_binding(&BINDING), PolicyDecision::Allow);
+        assert_eq!(
+            watch.check_binding(&BINDING),
+            PolicyDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                reason: PolicyError::PolicyUnavailable.to_string(),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
     fn verified_cache_evicts_expiring_entries_instead_of_refusing_inserts()
     -> Result<(), Box<dyn std::error::Error>> {
         let guard = guard();
@@ -803,7 +1029,7 @@ mod tests {
         for offset in 1..=(MAX_VERIFIED.saturating_add(8)) {
             let offset = u16::try_from(offset)?;
             let ticket = signed(offset);
-            guard.0.ticket(&ticket)?;
+            guard.0.ticket(&ticket, &mut false)?;
         }
         let state = guard.0.state.read().map_err(|_| "policy lock poisoned")?;
         assert_eq!(state.verified.len(), MAX_VERIFIED);

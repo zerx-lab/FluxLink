@@ -1,11 +1,14 @@
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
+use noq::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::quic::{ClientConnection, KeyChange, ServerConnection, Space, Version};
-use rustls::{CertificateError, ClientConfig, Error as TlsError, HandshakeKind, ServerConfig};
+use rustls::{
+    CertificateError, CipherSuite, ClientConfig, Error as TlsError, HandshakeKind, ServerConfig,
+};
 
-use super::{ED25519_SPKI, Identity, parse_spki};
+use super::{ED25519_SPKI, Identity, PROVIDER, crypto_provider, parse_spki};
 use crate::{QUIC_ALPN, quic};
 
 // Exchange the real QUIC TLS flights, keeping Initial and Handshake spaces separate.
@@ -56,9 +59,9 @@ fn mutual_rpk_reauthenticates_even_without_client_pin() -> Result<(), Box<dyn st
     let bob = Identity::from_seed([2; 32])?;
     let expected = SigningKey::from_bytes(&[1; 32]).verifying_key();
     assert_eq!(alice.peer_id().as_bytes(), expected.as_bytes());
-    let client = Arc::new(alice.client_tls(bob.peer_id())?);
+    let client = Arc::new(alice.client_tls(&PROVIDER, bob.peer_id())?);
     for pin in [Some(alice.peer_id()), None] {
-        let server = Arc::new(bob.server_tls(pin)?);
+        let server = Arc::new(bob.server_tls(&PROVIDER, pin)?);
         for _ in 0..2 {
             let (outbound, inbound) = handshake(
                 Arc::clone(&client),
@@ -89,8 +92,8 @@ fn rejects_wrong_pin_in_either_direction() -> Result<(), Box<dyn std::error::Err
     let other = Identity::from_seed([3; 32])?.peer_id();
     for (remote, pinned) in [(other, alice.peer_id()), (bob.peer_id(), other)] {
         let result = handshake(
-            Arc::new(alice.client_tls(remote)?),
-            Arc::new(bob.server_tls(Some(pinned))?),
+            Arc::new(alice.client_tls(&PROVIDER, remote)?),
+            Arc::new(bob.server_tls(&PROVIDER, Some(pinned))?),
             quic::rpk_sni_for_peer(remote)?,
         );
         assert_eq!(
@@ -112,8 +115,8 @@ fn rejects_bad_certificate_verify_in_both_roles() -> Result<(), Box<dyn std::err
         .key = Arc::clone(&wrong_key.certified.key);
     for (client, server) in [(&forged, &honest), (&honest, &forged)] {
         let result = handshake(
-            Arc::new(client.client_tls(server.peer_id())?),
-            Arc::new(server.server_tls(None)?),
+            Arc::new(client.client_tls(&PROVIDER, server.peer_id())?),
+            Arc::new(server.server_tls(&PROVIDER, None)?),
             quic::rpk_sni_for_peer(server.peer_id())?,
         );
         assert_eq!(result.err(), Some(CertificateError::BadSignature.into()));
@@ -125,7 +128,7 @@ fn rejects_bad_certificate_verify_in_both_roles() -> Result<(), Box<dyn std::err
 fn quarantine_still_requires_exactly_one_key() -> Result<(), Box<dyn std::error::Error>> {
     let mut alice = Identity::from_seed([1; 32])?;
     let bob = Identity::from_seed([2; 32])?;
-    let server = Arc::new(bob.server_tls(None)?);
+    let server = Arc::new(bob.server_tls(&PROVIDER, None)?);
     let extra = bob.certified.end_entity_cert()?.as_ref().to_vec();
     Arc::get_mut(&mut alice.certified)
         .ok_or("shared test key")?
@@ -133,7 +136,7 @@ fn quarantine_still_requires_exactly_one_key() -> Result<(), Box<dyn std::error:
         .push(CertificateDer::from(extra));
     let attempt = |client: &Identity| -> Result<_, Box<dyn std::error::Error>> {
         Ok(handshake(
-            Arc::new(client.client_tls(bob.peer_id())?),
+            Arc::new(client.client_tls(&PROVIDER, bob.peer_id())?),
             Arc::clone(&server),
             quic::rpk_sni_for_peer(bob.peer_id())?,
         )
@@ -169,14 +172,58 @@ fn rejects_old_or_absent_alpn() -> Result<(), Box<dyn std::error::Error>> {
     let alice = Identity::from_seed([1; 32])?;
     let bob = Identity::from_seed([2; 32])?;
     for offered in [vec![b"fluxlink/1".to_vec()], Vec::new()] {
-        let mut client = alice.client_tls(bob.peer_id())?;
+        let mut client = alice.client_tls(&PROVIDER, bob.peer_id())?;
         client.alpn_protocols = offered;
         let result = handshake(
             Arc::new(client),
-            Arc::new(bob.server_tls(Some(alice.peer_id()))?),
+            Arc::new(bob.server_tls(&PROVIDER, Some(alice.peer_id()))?),
             quic::rpk_sni_for_peer(bob.peer_id())?,
         );
         assert_eq!(result.err(), Some(TlsError::NoApplicationProtocol));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_cpu_only_reorders_cipher_suites() {
+    const AES: CipherSuite = CipherSuite::TLS13_AES_128_GCM_SHA256;
+    const CHACHA: CipherSuite = CipherSuite::TLS13_CHACHA20_POLY1305_SHA256;
+    for (aes_instructions, first) in [(true, AES), (false, CHACHA)] {
+        let provider = crypto_provider(aes_instructions);
+        let mut suites = Vec::new();
+        for suite in &provider.cipher_suites {
+            suites.push(suite.suite());
+        }
+        assert_eq!(suites.first(), Some(&first));
+        suites.sort_unstable_by_key(|suite| u16::from(*suite));
+        assert_eq!(suites, [AES, CipherSuite::TLS13_AES_256_GCM_SHA384, CHACHA]);
+    }
+}
+
+#[test]
+fn chacha_wins_when_either_end_lacks_aes_instructions() -> Result<(), Box<dyn std::error::Error>> {
+    let alice = Identity::from_seed([1; 32])?;
+    let bob = Identity::from_seed([2; 32])?;
+    let provider = |aes_instructions| Arc::new(crypto_provider(aes_instructions));
+    for (client_aes, server_aes, expected) in [
+        (true, true, CipherSuite::TLS13_AES_128_GCM_SHA256),
+        (true, false, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
+        (false, true, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
+        (false, false, CipherSuite::TLS13_CHACHA20_POLY1305_SHA256),
+    ] {
+        let client = Arc::new(alice.client_tls(&provider(client_aes), bob.peer_id())?);
+        let server = Arc::new(bob.server_tls(&provider(server_aes), None)?);
+        // Both conversions fail without AES-128-GCM for the Initial packets.
+        QuicClientConfig::try_from(Arc::clone(&client))?;
+        QuicServerConfig::try_from(Arc::clone(&server))?;
+        let (outbound, inbound) =
+            handshake(client, server, quic::rpk_sni_for_peer(bob.peer_id())?)?;
+        for suite in [
+            outbound.negotiated_cipher_suite(),
+            inbound.negotiated_cipher_suite(),
+        ] {
+            assert_eq!(suite.map(|s| s.suite()), Some(expected));
+        }
     }
     Ok(())
 }

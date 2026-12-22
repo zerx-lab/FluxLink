@@ -116,11 +116,19 @@ impl RelaySocket {
     pub(super) fn remote_addr(&self) -> SocketAddr {
         self.hop.remote
     }
+
+    /// The connection on which the relay reports why it ended the session.
+    pub(super) fn control(&self) -> Connection {
+        Connection::clone(&self.hop.control)
+    }
 }
 
 impl Drop for RelaySocket {
     fn drop(&mut self) {
-        self.hop.control.close(VarInt::from_u32(0), b"detach");
+        // A local close would replace the reason that the relay gave for its own close.
+        if self.hop.control.close_reason().is_none() {
+            self.hop.control.close(VarInt::from_u32(0), b"detach");
+        }
     }
 }
 

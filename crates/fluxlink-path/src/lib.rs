@@ -11,10 +11,9 @@ pub mod authorization;
 pub mod budget;
 pub mod community;
 pub mod error;
+pub mod events;
 pub mod mux;
 pub mod native;
-#[cfg(feature = "peer-relay")]
-pub mod peer_relay;
 #[cfg(feature = "portmap")]
 pub mod portmap;
 pub mod ports;
@@ -28,11 +27,10 @@ pub mod session;
 pub use authorization::{PeerPair, SessionAuthorization};
 pub use budget::BudgetedUdpSocket;
 pub use error::PathError;
+pub use events::SessionEvents;
 pub use fluxlink_proto::{PolicyDecision, PolicyGuard};
-#[cfg(feature = "peer-relay")]
-pub use peer_relay::peer_relay;
 #[cfg(feature = "portmap")]
-pub use portmap::PortMapDiscoveryConfig;
+pub use portmap::{ActiveLeases, GatewayPortMapper, PortMapDiscoveryConfig, PortMapError};
 pub use ports::{
     AuthDecision, ObservabilitySink, PortMapper, PortMappingLease, PortMappingProtocol,
     PortMappingRequest, RelayControl, RelayTransport, SessionAuthorizer, open_hosted_relay_control,

@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use fluxlink_proto::ticket::PeerId;
-use noq::{EndpointConfig, IdleTimeout, TransportConfig};
+use noq::{AckFrequencyConfig, EndpointConfig, IdleTimeout, TransportConfig, VarInt};
+use rustls::CipherSuite;
 use rustls::pki_types::ServerName;
 
 use crate::{PathError, QUIC_ALPN};
@@ -10,6 +11,12 @@ use crate::{PathError, QUIC_ALPN};
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 /// Default keep-alive interval for NAT mapping refresh (25 seconds).
 pub const DEFAULT_KEEP_ALIVE_SECS: u64 = 25;
+/// Ack-eliciting packets the peer may receive before it must acknowledge.
+const ACK_ELICITING_THRESHOLD: u32 = 10;
+/// Longest acknowledgement delay requested from the peer. A sender whose window is below the
+/// threshold waits for it every round trip, so it stays close to the 1 ms timer granularity and
+/// `min_ack_delay` of `noq`. Faster transfers reach the threshold first.
+const REQUESTED_MAX_ACK_DELAY: Duration = Duration::from_millis(2);
 /// Default RFC 9221 DATAGRAM receive buffer size when datagrams are enabled (256 KiB).
 pub const DEFAULT_DATAGRAM_RECV_BUF: usize = 256 * 1024;
 /// Default RFC 9221 DATAGRAM send buffer size when datagrams are enabled (256 KiB).
@@ -46,6 +53,12 @@ pub fn build_transport_config(
         })?;
     cfg.max_idle_timeout(Some(idle));
     cfg.keep_alive_interval(Some(Duration::from_secs(DEFAULT_KEEP_ALIVE_SECS)));
+    // The default reordering threshold already equals `packet_threshold - 1`.
+    let mut ack_frequency = AckFrequencyConfig::default();
+    ack_frequency
+        .ack_eliciting_threshold(VarInt::from_u32(ACK_ELICITING_THRESHOLD))
+        .max_ack_delay(Some(REQUESTED_MAX_ACK_DELAY));
+    cfg.ack_frequency_config(Some(ack_frequency));
 
     if enable_datagrams {
         cfg.datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_RECV_BUF));
@@ -65,6 +78,43 @@ pub fn prefer_hybrid_key_exchange(provider: &mut rustls::crypto::CryptoProvider)
         .kx_groups
         .retain(|group| group.name() != hybrid.name());
     provider.kx_groups.insert(0, hybrid);
+}
+
+/// Whether this CPU has the AES and carry-less multiply instructions that AES-GCM needs to be fast.
+/// Architectures without a stable detection macro report `false`.
+pub fn has_aes_instructions() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::arch::is_x86_feature_detected!("aes")
+            && std::arch::is_x86_feature_detected!("pclmulqdq")
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // This name covers both FEAT_AES and FEAT_PMULL.
+        std::arch::is_aarch64_feature_detected!("aes")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+}
+
+/// Moves the fastest TLS 1.3 suite for the CPU to the front: AES-128-GCM with AES instructions
+/// (see [`has_aes_instructions`]), otherwise ChaCha20-Poly1305. Every other suite stays available,
+/// both for peers with other hardware and because QUIC Initial packets always need AES-128-GCM.
+pub fn prefer_fast_cipher_suite(
+    provider: &mut rustls::crypto::CryptoProvider,
+    aes_instructions: bool,
+) {
+    let preferred = if aes_instructions {
+        CipherSuite::TLS13_AES_128_GCM_SHA256
+    } else {
+        CipherSuite::TLS13_CHACHA20_POLY1305_SHA256
+    };
+    // `false` sorts first and the sort is stable.
+    provider
+        .cipher_suites
+        .sort_by_key(|suite| suite.suite() != preferred);
 }
 
 /// Sets the v2 ALPN on the host's QUIC TLS client config. App data starts after authentication.

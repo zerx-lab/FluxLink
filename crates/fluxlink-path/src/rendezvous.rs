@@ -19,13 +19,14 @@ use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
-use crate::authorization::{check_policy, deny};
+use crate::authorization::{check_policy, deny, verify_ticket};
+use crate::community::MAX_CLOCK_ROLLBACK_SECS;
+use crate::events::EventKeys;
 use crate::native::socket::Guarded;
-use crate::native::{NativeEndpoint, NativeError, SessionGuards, unix_time};
+use crate::native::{NativeEndpoint, NativeError, SessionGuards, denial_code, unix_time};
 use crate::rpk::{Identity, authenticated_peer};
 use crate::{
-    AuthDecision, ConnectionPath, PathError, build_endpoint_config, build_transport_config,
-    rpk_sni_for_peer,
+    ConnectionPath, PathError, build_endpoint_config, build_transport_config, rpk_sni_for_peer,
 };
 
 // Stream zero: a distinct operation byte, canonical ticket and FIN. The response
@@ -38,6 +39,8 @@ const MAX_REQUEST: usize = 16 * 1024 + 1;
 const ADDRESS_LEN: usize = 18;
 // Bounds an unauthenticated or ticketless handshake before any rendezvous slot exists.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
+// A paired client has nothing left to wait for. It only has to acknowledge the reply.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 // ICE-like priority below Host (126): observed but not externally verified reachability.
 const OBSERVED_PRIORITY: u32 = 100;
 
@@ -54,9 +57,23 @@ pub enum RendezvousError {
 }
 
 impl RendezvousError {
-    /// True when the observer closed the control connection for policy denial.
+    /// True when the observer closed the control connection for policy denial,
+    /// including a revocation.
     pub fn is_policy_denied(&self) -> bool {
-        self.close_code() == Some(VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32()))
+        self.denied_code().is_some()
+    }
+
+    /// The governance code with which the observer refused the registration.
+    pub fn denied_code(&self) -> Option<AppErrorCode> {
+        let code = u32::try_from(self.close_code()?.into_inner()).ok()?;
+        AppErrorCode::from_u32(code).filter(|code| {
+            matches!(
+                code,
+                AppErrorCode::PolicyDenied
+                    | AppErrorCode::ContentRevoked
+                    | AppErrorCode::MappingRevoked
+            )
+        })
     }
 
     fn close_code(&self) -> Option<VarInt> {
@@ -154,21 +171,39 @@ impl Permit<'_> {
         // The observer verifies the actual TLS client. On the client the host
         // authorizes the intended data peer, as it does for the direct handshake.
         let presented = if observer { participant } else { other };
-        if let AuthDecision::Deny { reason } =
-            self.guards.authorizer.authorize(self.ticket, presented)
-        {
-            return Err(deny(reason).into());
-        }
-        self.check()
+        verify_ticket(self.ticket, presented, self.guards.authorizer.as_ref())
+            .map_err(|refusal| self.guards.refused(EventKeys::from(p), refusal))?;
+        self.check_within(0)
     }
 
+    /// Call only after `authorize` has verified the ticket.
     fn check(&self) -> Result<(), NativeError> {
+        self.check_within(MAX_CLOCK_ROLLBACK_SECS)
+    }
+
+    fn check_within(&self, rollback: i64) -> Result<(), NativeError> {
+        self.check_current(rollback).inspect_err(|error| {
+            self.guards
+                .rejected(EventKeys::from(&self.ticket.payload), error);
+        })
+    }
+
+    fn check_current(&self, rollback: i64) -> Result<(), NativeError> {
         self.guards.require_udp()?;
         let p = &self.ticket.payload;
-        if p.policy_epoch < self.guards.min_policy_epoch || !p.is_active_at(unix_time()?) {
+        let now = unix_time()?;
+        if p.policy_epoch < self.guards.min_policy_epoch || !p.is_active_at(now.max(p.issued_at)) {
             return Err(deny("stale rendezvous authorization").into());
         }
         check_policy(self.ticket, self.guards.policy.as_ref())?;
+        // Passes once this clock has caught up with the issuer's.
+        if p.issued_at.saturating_sub(now) > rollback {
+            return Err(PathError::AuthorizationDenied {
+                code: AppErrorCode::Unavailable,
+                reason: "rendezvous ticket is not valid yet".into(),
+            }
+            .into());
+        }
         if Instant::now() >= self.until {
             return Err(NativeError::AuthorizationTimeout);
         }
@@ -304,9 +339,13 @@ impl RendezvousServer {
     /// all admissions, including partially paired registrations.
     pub async fn serve(self) -> Result<(), RendezvousError> {
         let mut workers = JoinSet::new();
-        // Parked entries own `capacity`; short-lived handshake workers have their own
-        // bound so an incomplete handshake cannot consume a pairing slot.
-        let worker_limit = self.table.capacity.saturating_mul(2).max(16);
+        // Parked entries own `capacity` and untaken replies `reply_limit`; short-lived
+        // handshake workers use the rest, so neither can keep new clients out.
+        let worker_limit = reply_limit(self.table.capacity).saturating_mul(2);
+        // Registration has its own per-IP limit, which a source that never sends a
+        // ticket would not reach. Keep it from occupying every worker.
+        let per_source = worker_limit / 8;
+        let sources = Arc::new(Sources::default());
         loop {
             tokio::select! {
                 biased;
@@ -326,11 +365,16 @@ impl RendezvousServer {
                         let _retry = incoming.retry();
                         continue;
                     }
+                    let ip = incoming.remote_address().ip();
+                    let Some(source) = SourceSlot::acquire(&sources, ip, per_source) else {
+                        incoming.refuse();
+                        continue;
+                    };
                     let guards = Arc::clone(&self.guards);
                     let table = Arc::clone(&self.table);
                     let timeout = self.timeout;
                     workers.spawn(async move {
-                        handle(incoming, &guards, &table, timeout).await
+                        handle(incoming, source, &guards, &table, timeout).await
                     });
                 }
             }
@@ -375,8 +419,57 @@ fn bind_observer(
     )?)
 }
 
+/// Handshakes without a complete request, counted by source network.
+type Sources = Mutex<HashMap<IpAddr, usize>>;
+
+/// One counted handshake. Dropping it on any path returns the share.
+struct SourceSlot {
+    sources: Arc<Sources>,
+    network: IpAddr,
+}
+
+impl SourceSlot {
+    fn acquire(sources: &Arc<Sources>, ip: IpAddr, limit: usize) -> Option<Self> {
+        let network = source_network(ip);
+        let mut counts = sources.lock().ok()?;
+        let count = counts.get(&network).copied().unwrap_or(0);
+        if count >= limit {
+            return None;
+        }
+        counts.insert(network, count.saturating_add(1));
+        drop(counts);
+        Some(Self {
+            sources: Arc::clone(sources),
+            network,
+        })
+    }
+}
+
+impl Drop for SourceSlot {
+    fn drop(&mut self) {
+        if let Ok(mut counts) = self.sources.lock()
+            && let Entry::Occupied(mut entry) = counts.entry(self.network)
+        {
+            if *entry.get() > 1 {
+                *entry.get_mut() = entry.get().saturating_sub(1);
+            } else {
+                entry.remove();
+            }
+        }
+    }
+}
+
+/// One IPv6 host usually controls a whole /64, so its addresses share one count.
+pub(crate) fn source_network(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & (u128::MAX << 64))),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 async fn handle(
     incoming: Incoming,
+    source: SourceSlot,
     guards: &SessionGuards,
     table: &RendezvousTable,
     timeout: Duration,
@@ -404,6 +497,8 @@ async fn handle(
         })
         .await
         .map_err(|_| NativeError::AuthorizationTimeout)??;
+        // The table bounds registrations by peer and IP from here on.
+        drop(source);
         let until = Instant::now()
             .checked_add(timeout)
             .ok_or(NativeError::Clock)?;
@@ -414,7 +509,7 @@ async fn handle(
         let code = match error {
             NativeError::AuthorizationTimeout => OBSERVER_TIMEOUT,
             NativeError::ListenerBusy => AppErrorCode::Unavailable.as_u32(),
-            _ => AppErrorCode::PolicyDenied.as_u32(),
+            _ => denial_code(error).as_u32(),
         };
         connection.close(VarInt::from_u32(code), b"refused");
     }
@@ -538,22 +633,34 @@ impl RendezvousTable {
             self.per_ip,
         )?;
         let exchange = async {
-            let remote = tokio::select! {
+            let (remote, _replying) = tokio::select! {
                 biased;
                 _ = send.stopped() => return Err(NativeError::Quarantine),
-                result = arrival.exchange(Observation { addr, until }) => result?,
+                result = arrival.exchange(Observation { addr, until }) => match result {
+                    Ok(remote) => remote,
+                    Err(error) => {
+                        // A policy change may have cancelled the wait. Prefer its code.
+                        permit.check()?;
+                        return Err(error);
+                    }
+                },
             };
             permit.check()?;
             if Instant::now() >= remote.until {
                 return Err(NativeError::AuthorizationTimeout);
             }
-            send.write_all(&encode_address(remote.addr)).await?;
-            send.finish()?;
-            // Dropping the last connection handle before ACK can discard the reply.
-            match send.stopped().await {
-                Ok(None) => Ok(()),
-                _ => Err(NativeError::Quarantine),
-            }
+            let reply = async {
+                send.write_all(&encode_address(remote.addr)).await?;
+                send.finish()?;
+                // Dropping the last connection handle before ACK can discard the reply.
+                match send.stopped().await {
+                    Ok(None) => Ok(()),
+                    _ => Err(NativeError::Quarantine),
+                }
+            };
+            tokio::time::timeout(REPLY_TIMEOUT, reply)
+                .await
+                .map_err(|_| NativeError::AuthorizationTimeout)?
         };
         if self.managed {
             timeout_at(until, exchange)
@@ -572,6 +679,9 @@ type Table = Mutex<TableState>;
 #[derive(Default)]
 struct TableState {
     entries: HashMap<TicketId, Waiting>,
+    /// Paired peers that have not taken their reply yet, once per registration, and their
+    /// source networks.
+    replying: Vec<(PeerId, IpAddr)>,
     next_token: u64,
 }
 
@@ -620,9 +730,44 @@ impl Drop for Slot<'_> {
     }
 }
 
+/// One entry of `TableState::replying`. Never drop it while holding the table's lock.
+struct Replying<'a> {
+    table: &'a Table,
+    client: (PeerId, IpAddr),
+}
+
+impl<'a> Replying<'a> {
+    fn enter(
+        table: &'a Table,
+        replying: &mut Vec<(PeerId, IpAddr)>,
+        peer: PeerId,
+        ip: IpAddr,
+    ) -> Self {
+        let client = (peer, source_network(ip));
+        replying.push(client);
+        Self { table, client }
+    }
+}
+
+impl Drop for Replying<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.table.lock()
+            && let Some(index) = state.replying.iter().position(|held| *held == self.client)
+        {
+            state.replying.swap_remove(index);
+        }
+    }
+}
+
 enum Arrival<'a> {
     First(Slot<'a>, oneshot::Receiver<Offer>),
-    Second(oneshot::Sender<Offer>),
+    Second(Replying<'a>, oneshot::Sender<Offer>),
+}
+
+/// How many paired clients may hold a worker until they take their reply. One network may
+/// use three quarters of it.
+fn reply_limit(capacity: usize) -> usize {
+    capacity.max(8).saturating_mul(2)
 }
 
 fn arrive<'a>(
@@ -637,8 +782,32 @@ fn arrive<'a>(
     let mut state = table.lock().map_err(|_| PathError::StaleConnection)?;
     let TableState {
         entries,
+        replying,
         next_token,
     } = &mut *state;
+    // Pairing frees the waiting slot, but a client that never takes its reply still holds
+    // a worker. Allow for replies whose acknowledgement is on its way.
+    let own = replying.iter().filter(|(other, _)| *other == peer);
+    if own.count() >= per_peer.saturating_mul(2) {
+        return Err(NativeError::ListenerBusy);
+    }
+    // Several identities must not add up to all workers. A waiter whose offer is taken is
+    // about to reply as well.
+    let network = source_network(addr.ip());
+    let limit = reply_limit(capacity);
+    let (mut total, mut here) = (0_usize, 0_usize);
+    let paired = entries.values().filter(|waiting| waiting.offer.is_none());
+    for held in replying
+        .iter()
+        .map(|(_, held)| *held)
+        .chain(paired.map(|waiting| source_network(waiting.ip)))
+    {
+        total = total.saturating_add(1);
+        here = here.saturating_add(usize::from(held == network));
+    }
+    if total >= limit || here >= limit / 4 * 3 {
+        return Err(NativeError::ListenerBusy);
+    }
     let id = ticket.payload.ticket_id;
     let previous = entries.get(&id);
     if previous.is_none()
@@ -686,44 +855,60 @@ fn arrive<'a>(
                 first.offer = Some(offer);
                 return Ok(Arrival::First(Slot { table, id, token }, receive));
             }
-            Ok(Arrival::Second(
-                first.offer.take().ok_or(NativeError::Quarantine)?,
-            ))
+            // Already taken if this peer registers again before the first one has noticed.
+            let offer = first.offer.take().ok_or(NativeError::ListenerBusy)?;
+            let replying = Replying::enter(table, replying, peer, addr.ip());
+            Ok(Arrival::Second(replying, offer))
         }
     }
 }
 
-impl Arrival<'_> {
-    async fn exchange(self, observation: Observation) -> Result<Observation, NativeError> {
-        match self {
+impl<'a> Arrival<'a> {
+    /// Fails with `ListenerBusy` if a newer registration replaced one of the two, or if the
+    /// other peer left. Neither is a denial, so the caller may retry with the same ticket.
+    async fn exchange(
+        self,
+        observation: Observation,
+    ) -> Result<(Observation, Replying<'a>), NativeError> {
+        let addr = observation.addr;
+        let (remote, replying) = match self {
             Self::First(slot, receive) => {
-                let offer = receive.await.map_err(|_| NativeError::Quarantine)?;
-                if offer.observation.addr == observation.addr {
-                    return Err(NativeError::Quarantine);
-                }
-                {
-                    let table = slot.table.lock().map_err(|_| PathError::StaleConnection)?;
-                    if !slot.holds(&table) {
-                        return Err(NativeError::Quarantine);
-                    }
-                    offer
-                        .confirm
-                        .send(observation)
-                        .map_err(|_| NativeError::Quarantine)?;
-                }
-                Ok(offer.observation)
+                let received = receive.await;
+                let mut table = slot.table.lock().map_err(|_| PathError::StaleConnection)?;
+                let Some(waiting) = table
+                    .entries
+                    .get(&slot.id)
+                    .filter(|waiting| waiting.token == slot.token)
+                else {
+                    return Err(NativeError::ListenerBusy);
+                };
+                let (peer, ip) = (waiting.peer, waiting.ip);
+                // The slot is still ours, so the table's owner cancelled the wait.
+                let offer = received.map_err(|_| NativeError::Quarantine)?;
+                offer
+                    .confirm
+                    .send(observation)
+                    .map_err(|_| NativeError::ListenerBusy)?;
+                let replying = Replying::enter(slot.table, &mut table.replying, peer, ip);
+                (offer.observation, replying)
             }
-            Self::Second(sender) => {
+            Self::Second(replying, sender) => {
                 let (confirm, receive) = oneshot::channel();
                 sender
                     .send(Offer {
                         observation,
                         confirm,
                     })
-                    .map_err(|_| NativeError::Quarantine)?;
-                receive.await.map_err(|_| NativeError::Quarantine)
+                    .map_err(|_| NativeError::ListenerBusy)?;
+                let remote = receive.await.map_err(|_| NativeError::ListenerBusy)?;
+                (remote, replying)
             }
+        };
+        // Both ends make this check. Two peers cannot share one address.
+        if remote.addr == addr {
+            return Err(NativeError::Quarantine);
         }
+        Ok((remote, replying))
     }
 }
 
@@ -787,8 +972,120 @@ mod tests {
             per_ip,
         )? {
             Arrival::First(slot, receive) => Ok((slot, receive)),
-            Arrival::Second(_) => Err("expected first registration".into()),
+            Arrival::Second(..) => Err("expected first registration".into()),
         }
+    }
+
+    #[test]
+    fn source_slots_group_networks_and_leave_no_entry_behind() -> Test {
+        let sources = Arc::new(Sources::default());
+        let acquire = |ip: &str| -> Test<Option<SourceSlot>> {
+            Ok(SourceSlot::acquire(&sources, ip.parse()?, 2))
+        };
+        let first = acquire("2001:db8::1")?.ok_or("first slot")?;
+        let second = acquire("2001:db8::ffff:1")?.ok_or("second slot")?;
+        assert!(acquire("2001:db8::2")?.is_none());
+        let other = acquire("2001:db8:0:1::1")?.ok_or("another /64")?;
+        drop(first);
+        let third = acquire("2001:db8::3")?.ok_or("released slot")?;
+        let v4 = acquire("192.0.2.1")?.ok_or("IPv4 slot")?;
+        let mapped = acquire("::ffff:192.0.2.1")?.ok_or("mapped slot")?;
+        assert!(acquire("192.0.2.1")?.is_none());
+        assert!(acquire("192.0.2.2")?.is_some());
+        drop((second, other, third, v4, mapped));
+        assert!(sources.lock().map_err(|_| "poisoned")?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn untaken_replies_of_many_identities_are_bounded_per_network_and_in_total() -> Test {
+        let table = Table::default();
+        let pair = |id: u8, host: u8| {
+            let ticket = signed(id);
+            let from = SocketAddr::from(([192, 0, 2, host], 1));
+            let arrive = |peer| arrive(&table, &ticket, PeerId([peer; 32]), from, 8, 2, 4);
+            // Only the second client is left without its reply.
+            let _first = arrive(id)?;
+            match arrive(id.saturating_add(100))? {
+                Arrival::Second(replying, _) => Ok(replying),
+                Arrival::First(..) => Err(NativeError::Quarantine),
+            }
+        };
+        let mut held = Vec::new();
+        for id in 0..12 {
+            held.push(pair(id, 1)?);
+        }
+        assert!(matches!(pair(12, 1), Err(NativeError::ListenerBusy)));
+        for id in 12..16 {
+            held.push(pair(id, 2)?);
+        }
+        assert!(matches!(pair(16, 3), Err(NativeError::ListenerBusy)));
+        // Taking a reply returns its share.
+        held.swap_remove(0);
+        drop(pair(16, 1)?);
+        drop(held);
+        assert_eq!(table.lock().map_err(|_| "table lock")?.replying, []);
+        Ok(())
+    }
+
+    struct AllowAll;
+
+    impl crate::PolicyGuard for AllowAll {
+        fn check_ticket(&self, _: &SignedTicket) -> crate::PolicyDecision {
+            crate::PolicyDecision::Allow
+        }
+
+        fn check_content(&self, _: &fluxlink_proto::control::ContentId) -> crate::PolicyDecision {
+            crate::PolicyDecision::Allow
+        }
+    }
+
+    impl crate::SessionAuthorizer for AllowAll {
+        fn authorize(&self, _: &SignedTicket, _: PeerId) -> crate::AuthDecision {
+            crate::AuthDecision::Allow
+        }
+    }
+
+    /// The observer's clock may be behind the issuer's, or was set back. Waiting helps then.
+    #[test]
+    fn a_ticket_from_the_future_is_a_temporary_refusal_unlike_an_expired_one() -> Test {
+        let guards = SessionGuards {
+            network: Arc::new(fluxlink_sock::DefaultNetworkPolicy),
+            policy: Arc::new(AllowAll),
+            authorizer: Arc::new(AllowAll),
+            min_policy_epoch: 0,
+            events: None,
+        };
+        let now = unix_time()?;
+        for (issued, code) in [
+            (now.saturating_add(3), Some(AppErrorCode::Unavailable)),
+            (now.saturating_add(30), Some(AppErrorCode::Unavailable)),
+            (now.saturating_sub(60), Some(AppErrorCode::PolicyDenied)),
+            (now, None),
+        ] {
+            let mut payload = Arc::unwrap_or_clone(signed(1)).payload;
+            payload.issued_at = issued;
+            payload.expires_at = issued.saturating_add(60);
+            payload.binding = Some(fluxlink_proto::ticket::ContentBinding {
+                content_id: fluxlink_proto::control::ContentId {
+                    blake3_root_hash: [9; 32],
+                    total_bytes: 1024,
+                },
+                mapping_id: [10; 16],
+            });
+            let ticket =
+                SignedTicket::sign("issuer".into(), payload, &SigningKey::from_bytes(&[9; 32]));
+            let permit = Permit {
+                guards: &guards,
+                ticket: &ticket,
+                until: Instant::now()
+                    .checked_add(Duration::from_secs(5))
+                    .ok_or("clock")?,
+            };
+            let refused = permit.authorize(PeerId([1; 32]), true).err();
+            assert_eq!(refused.as_ref().map(denial_code), code, "{refused:?}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -815,6 +1112,65 @@ mod tests {
             Err(oneshot::error::TryRecvError::Closed)
         ));
         drop(original);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_cancelled_wait_is_a_denial_not_a_replaced_one() -> Test {
+        let table = Table::default();
+        let ticket = signed(1);
+        let seen = |port| {
+            Ok::<_, &str>(Observation {
+                addr: addr(port),
+                until: Instant::now()
+                    .checked_add(Duration::from_secs(1))
+                    .ok_or("clock")?,
+            })
+        };
+        let arrive = |peer, port| arrive(&table, &ticket, PeerId([peer; 32]), addr(port), 4, 4, 4);
+
+        // Replaced before the other peer arrived.
+        let old = arrive(1, 1001)?;
+        let fresh = arrive(1, 1002)?;
+        assert!(matches!(
+            old.exchange(seen(1001)?).await,
+            Err(NativeError::ListenerBusy)
+        ));
+
+        // Replaced between the other peer's offer and its confirmation.
+        let mut second = pin!(arrive(2, 2001)?.exchange(seen(2001)?));
+        let offered = poll_fn(|cx| std::task::Poll::Ready(second.as_mut().poll(cx))).await;
+        assert!(offered.is_pending());
+        let newest = arrive(1, 1003)?;
+        assert!(matches!(
+            fresh.exchange(seen(1002)?).await,
+            Err(NativeError::ListenerBusy)
+        ));
+        assert!(matches!(second.await, Err(NativeError::ListenerBusy)));
+
+        // Cancelled by the owner of the table, as after a revocation.
+        for waiting in table.lock().map_err(|_| "table lock")?.entries.values_mut() {
+            waiting.offer = None;
+        }
+        assert!(matches!(
+            newest.exchange(seen(1003)?).await,
+            Err(NativeError::Quarantine)
+        ));
+
+        // The second peer moved before the first one's task noticed its offer.
+        let first = arrive(1, 1001)?;
+        let moved = arrive(2, 2001)?;
+        assert!(matches!(arrive(2, 2002), Err(NativeError::ListenerBusy)));
+        drop((moved, first));
+
+        // Two peers cannot share one address.
+        let first = arrive(1, 1001)?;
+        let second = arrive(2, 1001)?;
+        let both = tokio::join!(first.exchange(seen(1001)?), second.exchange(seen(1001)?));
+        assert!(matches!(
+            both,
+            (Err(NativeError::Quarantine), Err(NativeError::Quarantine))
+        ));
         Ok(())
     }
 

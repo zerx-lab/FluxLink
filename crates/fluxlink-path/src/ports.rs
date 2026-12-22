@@ -1,5 +1,6 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEvent, TransferReceipt};
 use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags};
 
@@ -13,7 +14,13 @@ pub enum AuthDecision {
     Allow,
     /// Connection must be rejected immediately.
     Deny {
-        /// Structured rejection reason for audit telemetry.
+        /// Wire code for the peer. Used only with `ticket_verified`; otherwise the peer
+        /// receives `PolicyDenied`, so that a forged ticket cannot probe revocations.
+        code: AppErrorCode,
+        /// Whether this ticket's issuer signature was verified before the denial. Without
+        /// it the ticket's identifiers are untrusted and no event is emitted.
+        ticket_verified: bool,
+        /// Structured rejection reason for audit telemetry. Never sent to the peer.
         reason: String,
     },
 }
@@ -27,6 +34,9 @@ pub trait SessionAuthorizer: Send + Sync {
 }
 
 /// Host-injected structured observability & transfer receipt sink.
+///
+/// Called synchronously from I/O tasks and destructors, never while a library lock is
+/// held. Implementations must return promptly and must not panic; queue slow work.
 pub trait ObservabilitySink: Send + Sync {
     /// Records a lifecycle observability event carrying `audit_trace_id` / `ticket_id`.
     fn emit(&self, event: &ObservabilityEvent);
@@ -131,12 +141,14 @@ pub fn open_hosted_relay_control(
     }
     let control = transport.open_control(version, ticket)?;
     version.require(control.negotiated_version())?;
+    // The policy may have changed while the host was connecting. Dropping the handle detaches.
+    check_policy(ticket, policy)?;
     Ok(control)
 }
 
 /// `CallStranger` anti-SSRF guard for SSDP `LOCATION` and `UPnP` SOAP `controlURL` endpoints.
 ///
-/// Enforces all three mandatory checks before any outbound LAN request is permitted:
+/// Call it before sending a request to the URL. All three checks are mandatory:
 /// 1. Host MUST be a literal IP address (domain names are strictly forbidden).
 /// 2. IP MUST be a private RFC 1918 / link-local / ULA LAN address (rejects public IPs,
 ///    loopback, unspecified, multicast, and cloud metadata `169.254.169.254`).

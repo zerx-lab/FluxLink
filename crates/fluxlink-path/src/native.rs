@@ -8,30 +8,42 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::net::{SocketAddr, UdpSocket};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use fluxlink_proto::control::ObservabilityEventKind;
 use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags};
 use fluxlink_proto::{AppErrorCode, ProtoError};
 use fluxlink_sock::NetworkPolicy;
+use fluxlink_sock::socket::is_ipv6_only;
 use noq::{AsyncUdpSocket, Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
 use tokio::time::{Instant, timeout_at};
 
+use crate::authorization::Refusal;
+use crate::events::EventKeys;
 use crate::rpk::{Identity, RpkError, authenticated_peer};
 use crate::{
     ConnectionPath, PathError, PeerConn, PeerConnConfig, PeerPair, PolicyGuard, ProtocolVersion,
-    SessionAuthorization, SessionAuthorizer, build_endpoint_config, build_transport_config,
-    rpk_sni_for_peer,
+    SessionAuthorization, SessionAuthorizer, SessionEvents, build_endpoint_config,
+    build_transport_config, rpk_sni_for_peer,
 };
 
 mod punch;
 mod session;
 pub(crate) mod socket;
 
+use punch::Inbound;
+
 pub use session::{NativeSession, NativeStream, SessionCheck};
 
 const TICKET_LIMIT: usize = 16 * 1024;
+// Datagrams noq holds per unaccepted attempt, and for all of them together. Such an
+// attempt can wait indefinitely, and its sender is not authenticated. This leaves room
+// for a multi-packet ClientHello and for every slot of the accept queue.
+const INCOMING_BUFFER: u64 = 16 * 1024;
+const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
 const BUSINESS_STREAMS: u32 = 32;
 const BUSINESS_WINDOW: u32 = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,6 +57,8 @@ pub struct SessionGuards {
     pub policy: Arc<dyn PolicyGuard>,
     pub authorizer: Arc<dyn SessionAuthorizer>,
     pub min_policy_epoch: u64,
+    /// Lifecycle events of this endpoint. `None` disables them at no cost.
+    pub events: Option<SessionEvents>,
 }
 
 impl fmt::Debug for SessionGuards {
@@ -71,15 +85,44 @@ impl SessionGuards {
         version: ProtocolVersion,
     ) -> Result<SessionAuthorization, NativeError> {
         self.require_udp()?;
-        Ok(SessionAuthorization::authorize(
+        let keys = EventKeys::from(&ticket.payload);
+        let auth = SessionAuthorization::identify(
             ticket,
             peers,
             version,
             self.min_policy_epoch,
-            unix_time()?,
             self.authorizer.as_ref(),
-            self.policy.as_ref(),
-        )?)
+        )
+        .map_err(|refusal| self.refused(keys, refusal))?;
+        auth.admit(unix_time()?, self.policy.as_ref())
+            .map_err(NativeError::from)
+            .inspect_err(|error| self.rejected(keys, error))?;
+        Ok(auth)
+    }
+
+    /// `keys` must come from a ticket that the authorizer has accepted.
+    pub(crate) fn emit(&self, keys: EventKeys, kind: impl FnOnce() -> ObservabilityEventKind) {
+        if let Some(events) = &self.events {
+            events.emit(keys, kind());
+        }
+    }
+
+    /// Reports a local denial of an accepted ticket. Other failures are not decisions
+    /// of the policy or the authorizer.
+    pub(crate) fn rejected(&self, keys: EventKeys, error: &NativeError) {
+        if let Some(events) = &self.events
+            && let NativeError::Path(PathError::AuthorizationDenied { code, .. }) = error
+        {
+            events.reject(keys, *code);
+        }
+    }
+
+    pub(crate) fn refused(&self, keys: EventKeys, refusal: Refusal) -> NativeError {
+        let error = NativeError::from(refusal.error);
+        if refusal.ticket_verified {
+            self.rejected(keys, &error);
+        }
+        error
     }
 
     // Guard pending admission as well as established sessions. A stalled peer may never
@@ -180,6 +223,16 @@ fn application_code(code: VarInt) -> Option<AppErrorCode> {
         .and_then(AppErrorCode::from_u32)
 }
 
+/// The error and code with which a relay ended a session on its `control` connection.
+fn relay_end(control: &Connection) -> Option<(noq::ConnectionError, AppErrorCode)> {
+    let error = control.close_reason()?;
+    let noq::ConnectionError::ApplicationClosed(close) = &error else {
+        return None;
+    };
+    let code = application_code(close.error_code)?;
+    Some((error, code))
+}
+
 impl From<noq::ReadError> for NativeError {
     fn from(error: noq::ReadError) -> Self {
         if let noq::ReadError::Reset(code) = error
@@ -237,6 +290,8 @@ pub struct NativeEndpoint {
     route: ConnectionPath,
     listening: bool,
     punch: Option<punch::State>,
+    relay: Option<Connection>,
+    ipv6_only: bool,
 }
 
 impl fmt::Debug for NativeEndpoint {
@@ -251,6 +306,7 @@ impl fmt::Debug for NativeEndpoint {
 impl NativeEndpoint {
     /// Takes ownership of an abstract socket, including any routing or budget adapters.
     /// An unpinned UDP relay endpoint is dial-only, never an unpinned listener.
+    /// A socket bound to `[::]` counts as dual-stack unless [`Self::ipv6_only`] is called.
     pub fn new(
         socket: Box<dyn AsyncUdpSocket>,
         identity: Identity,
@@ -276,7 +332,8 @@ impl NativeEndpoint {
         guards: SessionGuards,
         config: PeerConnConfig,
     ) -> Result<Self, NativeError> {
-        Self::bind(
+        let ipv6_only = is_ipv6_only(&socket)?;
+        let endpoint = Self::bind(
             |runtime| {
                 socket.set_nonblocking(true)?;
                 runtime.wrap_udp_socket(socket)
@@ -286,7 +343,21 @@ impl NativeEndpoint {
             config,
             ConnectionPath::Direct,
             None,
-        )
+        )?;
+        Ok(if ipv6_only {
+            endpoint.ipv6_only()
+        } else {
+            endpoint
+        })
+    }
+
+    /// Declare that the socket passed to [`Self::new`] has `IPV6_V6ONLY` set, as those from
+    /// `fluxlink_sock::socket::bind_udp_socket` do. IPv4 candidates then never take part in
+    /// a punch or spend its budget. [`Self::from_udp`] finds this out by itself.
+    #[must_use]
+    pub fn ipv6_only(mut self) -> Self {
+        self.ipv6_only = true;
+        self
     }
 
     fn bind(
@@ -306,7 +377,12 @@ impl NativeEndpoint {
         };
         let runtime = noq::default_runtime().ok_or(NativeError::NoRuntime)?;
         let server = if listening {
-            Some(identity.server_config(pinned_client, quarantine_transport(route, true)?)?)
+            let mut server =
+                identity.server_config(pinned_client, quarantine_transport(route, true)?)?;
+            server
+                .incoming_buffer_size(INCOMING_BUFFER)
+                .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
+            Some(server)
         } else {
             None
         };
@@ -334,7 +410,39 @@ impl NativeEndpoint {
             route,
             listening,
             punch,
+            relay: None,
+            ipv6_only: false,
         })
+    }
+
+    /// Let sessions report the reason with which the relay closes `control`.
+    pub(crate) fn with_relay(mut self, control: Connection) -> Self {
+        self.relay = Some(control);
+        self
+    }
+
+    /// Replaces the failure of a relay socket with the relay's own reason, if it gave one.
+    /// Local decisions and the peer's own reason stay.
+    pub(crate) fn explain(&self, error: NativeError) -> NativeError {
+        let lost = match &error {
+            NativeError::Connection(cause)
+            | NativeError::Read(noq::ReadError::ConnectionLost(cause))
+            | NativeError::Write(noq::WriteError::ConnectionLost(cause)) => {
+                !matches!(cause, noq::ConnectionError::ApplicationClosed(_))
+            }
+            NativeError::Path(PathError::StaleConnection)
+            | NativeError::Connect(noq::ConnectError::EndpointStopping)
+            | NativeError::HandshakeTimeout
+            | NativeError::AuthorizationTimeout => true,
+            _ => false,
+        };
+        if !lost {
+            return error;
+        }
+        self.relay
+            .as_ref()
+            .and_then(relay_end)
+            .map_or(error, |(ended, _)| ended.into())
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, NativeError> {
@@ -365,6 +473,19 @@ impl NativeEndpoint {
             remote,
         };
         let auth = self.guards.authorize(ticket, peers, version)?;
+        let keys = EventKeys::from(auth.payload());
+        // Boxed to keep the caller's future small.
+        Box::pin(self.connect_authorized(remote_addr, remote, auth))
+            .await
+            .inspect_err(|error| self.guards.rejected(keys, error))
+    }
+
+    async fn connect_authorized(
+        &self,
+        remote_addr: SocketAddr,
+        remote: PeerId,
+        auth: SessionAuthorization,
+    ) -> Result<NativeSession, NativeError> {
         if self.route == ConnectionPath::UdpRelay {
             auth.require_flag(TicketFlags::ALLOW_RELAY_DATA)?;
         }
@@ -376,10 +497,7 @@ impl NativeEndpoint {
         let connecting = self
             .endpoint
             .connect_with(tls, remote_addr, &sni.to_str())?;
-        let dialed = self
-            .guards
-            .while_authorized(Some(&auth), self.dial(connecting, remote, &auth, encoded))
-            .await?;
+        let dialed = self.dial(connecting, remote, &auth, encoded).await?;
         self.finish_dial(dialed, auth)
     }
 
@@ -403,6 +521,9 @@ impl NativeEndpoint {
 
     // Do not grant server stream credit here. Only the winning dial may release its
     // responder from quarantine, even if multiple authenticated ACKs arrive together.
+    //
+    // Watches the authorization itself. A watch around this future would drop the
+    // connection on a denial, and the peer would not learn the code.
     async fn dial(
         &self,
         connecting: noq::Connecting,
@@ -410,9 +531,24 @@ impl NativeEndpoint {
         auth: &SessionAuthorization,
         encoded: bytes::Bytes,
     ) -> Result<Dialed, NativeError> {
-        let connection = handshake(connecting).await?;
+        // The responder may complete its handshake before this side has confirmed its own.
+        let mut opened = None;
+        let confirming = handshake(async {
+            let connection = connecting.await?;
+            opened = Some(Connection::clone(&connection));
+            Ok(connection)
+        });
+        let confirmed = self.guards.while_authorized(Some(auth), confirming).await;
+        if let (
+            Some(connection),
+            Err(error @ NativeError::Path(PathError::AuthorizationDenied { .. })),
+        ) = (&opened, &confirmed)
+        {
+            close_denied(connection, error);
+        }
+        let connection = confirmed?;
         let deadline = self.auth_deadline()?;
-        let exchange = async {
+        let exchange = self.guards.while_authorized(Some(auth), async {
             if authenticated_peer(&connection)? != remote
                 || ProtocolVersion::from_quic(&connection, PROTOCOL_VERSION)? != auth.version()
             {
@@ -433,7 +569,7 @@ impl NativeEndpoint {
                 Ok(())
             })
             .await
-        };
+        });
         if let Err(error) = bounded(deadline, NativeError::AuthorizationTimeout, exchange).await {
             close_denied(&connection, &error);
             return Err(error);
@@ -453,42 +589,69 @@ impl NativeEndpoint {
             connection,
             deadline,
         } = dialed;
-        let peer = self.peer(&connection, auth)?;
-        self.upgrade(&connection, &peer, deadline)?;
+        let peer = self
+            .peer(&connection, auth)
+            .and_then(|peer| {
+                self.upgrade(&connection, &peer, deadline)?;
+                Ok(peer)
+            })
+            .inspect_err(|error| close_denied(&connection, error))?;
         Ok(NativeSession::new(
             connection,
             peer,
             Arc::clone(&self.guards),
+            self.route,
+            self.relay.clone(),
             None,
         ))
     }
 
     /// Wait for one inbound attempt. The handshake and ticket timers start after it arrives.
+    ///
+    /// A direct listener takes only attempts whose source address QUIC Retry has validated,
+    /// so a forged source cannot occupy a call. A peer at a real address still can: if it
+    /// stops responding, this call lasts until the handshake limit (10 s) or the ticket
+    /// timer ends it. Hosts must therefore keep several calls running concurrently. A
+    /// sequential loop lets one such peer delay all others.
     pub async fn accept(&self) -> Result<NativeSession, NativeError> {
-        self.guards.while_authorized(None, self.incoming()).await
+        self.incoming(None).await
     }
 
-    async fn incoming(&self) -> Result<NativeSession, NativeError> {
+    // Watches `auth` step by step. A watch around all steps would drop the connection on a
+    // denial, and the peer would not learn the code.
+    async fn incoming(
+        &self,
+        auth: Option<&SessionAuthorization>,
+    ) -> Result<NativeSession, NativeError> {
         if !self.listening {
             return Err(PathError::InvalidPathState.into());
         }
-        let incoming = match &self.punch {
-            Some(punch) => punch
-                .next_accept()
-                .await
-                .ok_or(PathError::StaleConnection)?,
-            None => self
-                .endpoint
-                .accept()
-                .await
-                .ok_or(PathError::StaleConnection)?,
+        let connecting = async {
+            let inbound = match &self.punch {
+                Some(punch) => punch.next_accept().await,
+                None => self.endpoint.accept().await.map(Inbound::Request),
+            }
+            .ok_or(PathError::StaleConnection)?;
+            Ok(match inbound {
+                Inbound::Request(incoming) => {
+                    ControlFlow::Continue(handshake(incoming.accept()?).await?)
+                }
+                Inbound::Admission(admission) => ControlFlow::Break(admission),
+            })
         };
-        self.guards.require_udp()?;
-        let admission = Admission::read(
-            incoming,
+        let connection = match self.guards.while_authorized(auth, connecting).await? {
+            ControlFlow::Continue(connection) => connection,
+            ControlFlow::Break(admission) => return self.admit(admission).await,
+        };
+        let reading = Admission::read_ticket(
+            Connection::clone(&connection),
             Duration::from_millis(self.config.quarantine.auth_timeout_ms.into()),
-        )
-        .await?;
+        );
+        let admission = self
+            .guards
+            .while_authorized(auth, reading)
+            .await
+            .inspect_err(|error| close_denied(&connection, error))?;
         self.admit(admission).await
     }
 
@@ -497,9 +660,9 @@ impl NativeEndpoint {
         &self,
         auth: &SessionAuthorization,
     ) -> Result<NativeSession, NativeError> {
-        self.guards
-            .while_authorized(Some(auth), self.incoming())
-            .await
+        self.incoming(Some(auth)).await.inspect_err(|error| {
+            self.guards.rejected(EventKeys::from(auth.payload()), error);
+        })
     }
 
     async fn admit(&self, admission: Admission) -> Result<NativeSession, NativeError> {
@@ -511,6 +674,7 @@ impl NativeEndpoint {
             mut send,
             ticket,
         } = admission;
+        let mut accepted = None;
         let exchange = async {
             let peers = PeerPair {
                 initiator: remote,
@@ -518,6 +682,7 @@ impl NativeEndpoint {
                 remote,
             };
             let auth = self.guards.authorize(ticket, peers, version)?;
+            accepted = Some(EventKeys::from(auth.payload()));
             let peer = self.peer(&connection, auth)?;
             let ack = self.acknowledgement(&connection, peer.authorization())?;
             self.upgrade(&connection, &peer, deadline)?;
@@ -541,10 +706,15 @@ impl NativeEndpoint {
                 connection,
                 peer,
                 Arc::clone(&self.guards),
+                self.route,
+                self.relay.clone(),
                 Some(first),
             )),
             Err(error) => {
                 close_denied(&connection, &error);
+                if let Some(keys) = accepted {
+                    self.guards.rejected(keys, &error);
+                }
                 Err(error)
             }
         }
@@ -626,7 +796,10 @@ struct Admission {
 
 impl Admission {
     async fn read(incoming: noq::Incoming, timeout: Duration) -> Result<Self, NativeError> {
-        let connection = handshake(incoming.accept()?).await?;
+        Self::read_ticket(handshake(incoming.accept()?).await?, timeout).await
+    }
+
+    async fn read_ticket(connection: Connection, timeout: Duration) -> Result<Self, NativeError> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or(NativeError::Clock)?;
@@ -698,7 +871,9 @@ async fn bounded<T>(
     }
 }
 
-async fn handshake(connecting: noq::Connecting) -> Result<Connection, NativeError> {
+async fn handshake(
+    connecting: impl Future<Output = Result<Connection, noq::ConnectionError>>,
+) -> Result<Connection, NativeError> {
     let deadline = Instant::now()
         .checked_add(HANDSHAKE_TIMEOUT)
         .ok_or(NativeError::Clock)?;
@@ -717,19 +892,269 @@ fn require_stream_zero(recv: &RecvStream) -> Result<(), NativeError> {
     Ok(())
 }
 
-fn close_denied(connection: &Connection, error: &NativeError) {
-    let code = match error {
+/// The code a peer receives when `error` ends its connection.
+pub(crate) const fn denial_code(error: &NativeError) -> AppErrorCode {
+    match error {
         NativeError::Path(PathError::AuthorizationDenied { code, .. }) => *code,
         _ => AppErrorCode::PolicyDenied,
-    };
-    connection.close(VarInt::from_u32(code.as_u32()), b"authorization denied");
+    }
+}
+
+fn close_denied(connection: &Connection, error: &NativeError) {
+    connection.close(
+        VarInt::from_u32(denial_code(error).as_u32()),
+        b"authorization denied",
+    );
 }
 
 #[cfg(test)]
 mod tests {
     use std::future::ready;
+    use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
 
-    use super::{Instant, NativeError, bounded};
+    use ed25519_dalek::SigningKey;
+    use fluxlink_proto::AppErrorCode;
+    use fluxlink_proto::control::ContentId;
+    use fluxlink_proto::ticket::{
+        AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket,
+        TicketFlags, TicketId, TicketPayload,
+    };
+    use fluxlink_sock::DefaultNetworkPolicy;
+    use noq::Runtime;
+    use tokio::sync::Notify;
+
+    use super::{
+        INCOMING_BUFFER, Instant, NativeEndpoint, NativeError, SessionGuards, bounded, timeout_at,
+        unix_time,
+    };
+    use crate::rpk::Identity;
+    use crate::{
+        AuthDecision, ConnectionPath, PathError, PeerConnConfig, PeerPair, PolicyDecision,
+        PolicyGuard, ProtocolVersion, SessionAuthorizer, build_endpoint_config,
+        build_transport_config, rpk_sni_for_peer,
+    };
+
+    /// Allows everything until it is revoked.
+    #[derive(Default)]
+    struct Host {
+        revoked: AtomicBool,
+    }
+
+    impl PolicyGuard for Host {
+        fn check_ticket(&self, _: &SignedTicket) -> PolicyDecision {
+            if self.revoked.load(Ordering::Acquire) {
+                PolicyDecision::Deny {
+                    code: AppErrorCode::ContentRevoked,
+                    reason: "revoked".into(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn check_content(&self, _: &ContentId) -> PolicyDecision {
+            PolicyDecision::Allow
+        }
+    }
+
+    impl SessionAuthorizer for Host {
+        fn authorize(&self, _: &SignedTicket, _: PeerId) -> AuthDecision {
+            AuthDecision::Allow
+        }
+    }
+
+    fn guards(host: &Arc<Host>) -> SessionGuards {
+        let policy = Arc::clone(host);
+        let authorizer = Arc::clone(host);
+        SessionGuards {
+            network: Arc::new(DefaultNetworkPolicy),
+            policy,
+            authorizer,
+            min_policy_epoch: 0,
+            events: None,
+        }
+    }
+
+    pub(super) fn allow_all() -> SessionGuards {
+        guards(&Arc::default())
+    }
+
+    pub(super) fn ticket(
+        initiator_pk: PeerId,
+        responder_pk: PeerId,
+    ) -> Result<SignedTicket, NativeError> {
+        let issued_at = unix_time()?;
+        Ok(SignedTicket::sign(
+            "issuer".into(),
+            TicketPayload {
+                version: PROTOCOL_VERSION,
+                ticket_id: TicketId([1; 16]),
+                audit_trace_id: AuditTraceId([2; 16]),
+                app_id: 1,
+                policy_epoch: 0,
+                flags: TicketFlags::ALLOW_RELAY_DATA,
+                initiator_pk,
+                responder_pk,
+                relay_target: RelayTarget::Rv { rv_id: "rv".into() },
+                relay_instance: [3; 16],
+                relay_quota_bytes: 1_000_000,
+                punch_budget: 0,
+                issued_at,
+                expires_at: issued_at.saturating_add(90),
+                app_scope: 1,
+                app_claims: Vec::new(),
+                binding: Some(ContentBinding {
+                    content_id: ContentId {
+                        blake3_root_hash: [6; 32],
+                        total_bytes: 1,
+                    },
+                    mapping_id: [7; 16],
+                }),
+            },
+            &SigningKey::from_bytes(&[9; 32]),
+        ))
+    }
+
+    // A relay responder already holds a ticket, so its authorization can end during admission.
+    #[tokio::test]
+    async fn attached_responder_tells_the_peer_why_admission_ended()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (revoke, expected) in [(true, AppErrorCode::ContentRevoked.as_u32()), (false, 0)] {
+            let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+            let client = Identity::from_seed([1; 32])?;
+            let server = Identity::from_seed([2; 32])?;
+            let peers = PeerPair {
+                initiator: client.peer_id(),
+                responder: server.peer_id(),
+                remote: client.peer_id(),
+            };
+            let host = Arc::new(Host::default());
+            let endpoint = NativeEndpoint::new(
+                noq::TokioRuntime.wrap_udp_socket(bind()?)?,
+                server,
+                guards(&host),
+                PeerConnConfig::default(),
+                ConnectionPath::UdpRelay,
+                Some(peers.initiator),
+            )?;
+            let signed = ticket(peers.initiator, peers.responder)?;
+            let encoded = signed.encode();
+            let version = ProtocolVersion::negotiate(&[PROTOCOL_VERSION], PROTOCOL_VERSION)?;
+            let lease = endpoint.guards.authorize(signed, peers, version)?;
+            let raw = noq::Endpoint::new(
+                build_endpoint_config(),
+                None,
+                bind()?,
+                Arc::new(noq::TokioRuntime),
+            )?;
+            let mut transport = build_transport_config(true, ConnectionPath::UdpRelay)?;
+            transport.max_concurrent_bidi_streams(0_u32.into());
+            let connecting = raw.connect_with(
+                client.client_config(peers.responder, transport)?,
+                endpoint.local_addr()?,
+                &rpk_sni_for_peer(peers.responder)?.to_str(),
+            )?;
+            let abandon = Notify::new();
+            let dial = async {
+                let connection = connecting.await?;
+                let (mut send, mut recv) = connection.open_bi().await?;
+                send.write_all(&encoded).await?;
+                send.finish()?;
+                // The responder now waits for stream credit, which this client withholds.
+                recv.read_to_end(32).await?;
+                if revoke {
+                    host.revoked.store(true, Ordering::Release);
+                } else {
+                    abandon.notify_one();
+                }
+                Ok::<_, Box<dyn std::error::Error>>(connection.closed().await)
+            };
+            let accept = async {
+                tokio::select! {
+                    result = endpoint.accept_attached(&lease) => Some(result),
+                    () = abandon.notified() => None,
+                }
+            };
+            let (accepted, closed) =
+                tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(accept, dial) })
+                    .await?;
+            assert_eq!(accepted.is_some(), revoke);
+            assert!(accepted.is_none_or(|result| matches!(
+                result,
+                Err(NativeError::Path(PathError::AuthorizationDenied {
+                    code: AppErrorCode::ContentRevoked,
+                    ..
+                }))
+            )));
+            let noq::ConnectionError::ApplicationClosed(close) = closed? else {
+                return Err("the responder gave no reason".into());
+            };
+            assert_eq!(close.error_code, expected.into());
+        }
+        Ok(())
+    }
+
+    // An attempt nobody has accepted yet is unauthenticated, and so is anyone who
+    // repeats its connection ID. Such datagrams must not pile up behind it.
+    #[tokio::test]
+    async fn unaccepted_attempt_buffers_a_bounded_number_of_datagrams()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bind = || UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+        let client = Identity::from_seed([1; 32])?;
+        let server = Identity::from_seed([2; 32])?;
+        let remote = server.peer_id();
+        // This route has no dispatcher, so the test can hold the raw attempt.
+        let endpoint = NativeEndpoint::new(
+            noq::TokioRuntime.wrap_udp_socket(bind()?)?,
+            server,
+            allow_all(),
+            PeerConnConfig::default(),
+            ConnectionPath::UdpRelay,
+            Some(client.peer_id()),
+        )?;
+        let raw = noq::Endpoint::new(
+            build_endpoint_config(),
+            None,
+            bind()?,
+            Arc::new(noq::TokioRuntime),
+        )?;
+        let proxy = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let _connecting = raw.connect_with(
+            client.client_config(
+                remote,
+                build_transport_config(true, ConnectionPath::Direct)?,
+            )?,
+            proxy.local_addr()?,
+            &rpk_sni_for_peer(remote)?.to_str(),
+        )?;
+        let mut initial = [0; 2048];
+        let (len, _) = proxy.recv_from(&mut initial).await?;
+        let initial = initial.get(..len).ok_or("truncated Initial")?;
+        let limit = usize::try_from(INCOMING_BUFFER)?
+            .checked_div(len)
+            .ok_or("empty Initial")?;
+        for _ in 0..limit.saturating_mul(4) {
+            proxy.send_to(initial, endpoint.local_addr()?).await?;
+            tokio::task::yield_now().await;
+        }
+        let deadline = Instant::now()
+            .checked_add(Duration::from_secs(4))
+            .ok_or("clock")?;
+        let incoming = timeout_at(deadline, endpoint.endpoint.accept())
+            .await?
+            .ok_or("endpoint closed")?;
+        let connection = incoming.accept()?.into_0rtt().map_err(|_| "no 0.5-RTT")?;
+        // The first datagram is not buffered, only those that follow it.
+        let replayed = connection.0.stats().udp_rx.datagrams;
+        assert!(
+            replayed > 1 && replayed <= u64::try_from(limit)?.saturating_add(1),
+            "replayed {replayed} datagrams with room for {limit}"
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn already_ready_exchange_cannot_win_at_deadline()

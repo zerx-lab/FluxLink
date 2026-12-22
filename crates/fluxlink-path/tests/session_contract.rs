@@ -55,6 +55,8 @@ impl SessionAuthorizer for Governance {
             AuthDecision::Allow
         } else {
             AuthDecision::Deny {
+                code: AppErrorCode::PolicyDenied,
+                ticket_verified: false,
                 reason: String::from("invalid test authority signature or peer"),
             }
         }
@@ -382,6 +384,42 @@ impl RelayTransport for InjectedEgress {
         }
         Ok(Box::new(Control(self.0.load(Ordering::Relaxed))))
     }
+}
+
+struct RevokedWhileOpening<'a>(&'a Governance);
+impl RelayTransport for RevokedWhileOpening<'_> {
+    fn name(&self) -> &'static str {
+        "revoked while opening"
+    }
+    fn is_available(&self) -> bool {
+        true
+    }
+    fn open_control(
+        &self,
+        version: ProtocolVersion,
+        _ticket: &SignedTicket,
+    ) -> Result<Box<dyn RelayControl>, PathError> {
+        self.0.revoked.store(true, Ordering::Relaxed);
+        Ok(Box::new(Control(version.get())))
+    }
+}
+
+#[test]
+fn revocation_during_hosted_attach_withholds_the_control_channel() -> TestResult {
+    let governance = Governance::default();
+    assert!(matches!(
+        open_hosted_relay_control(
+            &RevokedWhileOpening(&governance),
+            &ticket(1, 1, 10, 110)?,
+            10,
+            &governance
+        ),
+        Err(PathError::AuthorizationDenied {
+            code: AppErrorCode::ContentRevoked,
+            ..
+        })
+    ));
+    Ok(())
 }
 
 #[test]

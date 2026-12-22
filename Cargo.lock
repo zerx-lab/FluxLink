@@ -460,7 +460,6 @@ dependencies = [
  "crab_nat",
  "ed25519-dalek",
  "fluxlink-proto",
- "fluxlink-relay",
  "fluxlink-sock",
  "igd-next",
  "noq",

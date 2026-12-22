@@ -10,11 +10,12 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::task::Poll;
 use std::time::Duration;
 
+use fluxlink_proto::control::ObservabilityEventKind;
 use fluxlink_proto::nat::{Candidate, CandidateKind};
 use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketId};
 use fluxlink_sock::MappedAddr;
 use noq::udp::Transmit;
-use noq::{Endpoint, Incoming, UdpSender};
+use noq::{Connection, Endpoint, Incoming, UdpSender};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tokio::task::JoinHandle;
@@ -24,11 +25,23 @@ use super::{
     Admission, Dialed, NativeEndpoint, NativeError, NativeSession, bounded, quarantine_transport,
     unix_time,
 };
+use crate::events::EventKeys;
+use crate::rendezvous::source_network;
 use crate::{PathError, PeerPair, ProtocolVersion, SessionAuthorization, rpk_sni_for_peer};
 
 const MAX_INPUT: usize = 64;
 const MAX_PARALLEL: usize = 8;
 const MAX_TICKETS: usize = 1024;
+// Ledger entries last until their ticket expires, even for cancelled races.
+const PEER_TICKETS: usize = MAX_TICKETS / 4;
+// Handshake slots that one race may hold, over all of its addresses. An initiator dials
+// at most MAX_PARALLEL candidates; the rest covers attempts that lost their packets.
+const RACE_SHARE: usize = 2 * MAX_PARALLEL;
+// The same for all races with one peer, which may hold several tickets.
+const PEER_SHARE: usize = MAX_INPUT / 2;
+// Below this total, a network without a pending handshake gets a slot beyond those shares:
+// a race may list the address of a peer that it does not concern.
+const SPARE_LIMIT: usize = MAX_INPUT / 4 * 3;
 const RACE_LIMIT: Duration = Duration::from_secs(8);
 // During a race, give accept() and late registration half the initial QUIC PTO (~1 s).
 // noq buffers retransmissions by Initial DCID even if the source port changes.
@@ -39,12 +52,14 @@ const ACCEPT_GRACE: Duration = Duration::from_millis(500);
 const OPEN_MAPPING: &[u8] = &[0x0e];
 
 type Sender = Pin<Box<dyn UdpSender>>;
+type Raced<T> = (CandidateKind, T);
 
 struct RaceRoute {
     id: u64,
     remote: PeerId,
     signature: [u8; 64],
-    sender: mpsc::Sender<Admission>,
+    candidate: CandidateKind,
+    sender: mpsc::Sender<Raced<Admission>>,
 }
 
 struct Queued {
@@ -56,7 +71,22 @@ struct Queued {
 struct Queues {
     races: HashMap<SocketAddr, Vec<RaceRoute>>,
     accepts: VecDeque<Queued>,
+    /// Admissions from an address of a race, by a peer that the race does not concern.
+    strays: VecDeque<Admission>,
     closed: bool,
+}
+
+/// What `accept()` continues with.
+pub(super) enum Inbound {
+    Request(Incoming),
+    Admission(Admission),
+}
+
+/// A ticket's use of its punch budget.
+struct Spent {
+    remote: PeerId,
+    expires: i64,
+    count: u16,
 }
 
 #[derive(Default)]
@@ -69,10 +99,11 @@ struct Routes {
 
 /// One direct endpoint's inbound ownership. A single dispatcher task drains the QUIC
 /// endpoint's incoming queue and routes each attempt by canonical source address to a
-/// registered race; everything else waits in the accept queue.
+/// registered race; everything else waits in the accept queue. A race's addresses are only
+/// its peer's claim, so an attempt that authenticates another peer goes to `accept()` too.
 pub(super) struct State {
     sender: Mutex<Sender>,
-    used: StdMutex<HashMap<TicketId, (i64, u16)>>,
+    used: StdMutex<HashMap<TicketId, Spent>>,
     routes: Arc<Routes>,
     dispatcher: JoinHandle<()>,
 }
@@ -99,7 +130,7 @@ impl State {
         }
     }
 
-    pub(super) async fn next_accept(&self) -> Option<Incoming> {
+    pub(super) async fn next_accept(&self) -> Option<Inbound> {
         loop {
             let available = self.routes.available.notified();
             {
@@ -107,18 +138,38 @@ impl State {
                 let Queues {
                     races,
                     accepts,
+                    strays,
                     closed,
                 } = &mut *queues;
                 if *closed {
                     return None;
                 }
                 let now = Instant::now();
+                if let Some(stray) = strays.pop_front() {
+                    drop(queues);
+                    if stray.deadline > now {
+                        return Some(Inbound::Admission(stray));
+                    }
+                    super::close_denied(&stray.connection, &NativeError::AuthorizationTimeout);
+                    continue;
+                }
                 if let Some(index) = accepts.iter().position(|entry| {
                     races.is_empty()
                         || (entry.expires > now
                             && !races.contains_key(&canonical(entry.request.remote_address())))
                 }) {
-                    return accepts.remove(index).map(|entry| entry.request);
+                    let request = accepts.remove(index)?.request;
+                    drop(queues);
+                    if request.remote_address_validated() {
+                        return Some(Inbound::Request(request));
+                    }
+                    // A forged source would hold the caller for the whole handshake limit.
+                    // During a race the source may also be a race peer's rewritten port:
+                    // accepting would bind its DCID here and capture the retransmission
+                    // from the registered address. Retry keeps no state until this source
+                    // proves reachable.
+                    let _retry = request.retry();
+                    continue;
                 }
             }
             available.await;
@@ -127,28 +178,32 @@ impl State {
 
     fn register(
         &self,
-        addresses: &[SocketAddr],
+        selected: &[Ranked],
         remote: PeerId,
         ticket: &SignedTicket,
-    ) -> (Registration, mpsc::Receiver<Admission>) {
+    ) -> (Registration, mpsc::Receiver<Raced<Admission>>) {
         let id = self.routes.next_race.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(MAX_PARALLEL);
-        if let Ok(mut queues) = self.routes.queues.lock() {
+        // Without a dispatcher, drop the sender so that the race ends at once.
+        if let Ok(mut queues) = self.routes.queues.lock()
+            && !queues.closed
+        {
             // Before the first race, ordinary accepts have no deadline. Start a
             // fresh grace period for any Initial that arrived before registration.
             if queues.races.is_empty()
-                && !addresses.is_empty()
+                && !selected.is_empty()
                 && let Some(expires) = Instant::now().checked_add(ACCEPT_GRACE)
             {
                 for entry in &mut queues.accepts {
                     entry.expires = expires;
                 }
             }
-            for address in addresses {
-                queues.races.entry(*address).or_default().push(RaceRoute {
+            for entry in selected {
+                queues.races.entry(entry.addr).or_default().push(RaceRoute {
                     id,
                     remote,
                     signature: ticket.signature,
+                    candidate: entry.kind,
                     sender: mpsc::Sender::clone(&tx),
                 });
             }
@@ -158,7 +213,7 @@ impl State {
             Registration {
                 routes: Arc::clone(&self.routes),
                 id,
-                addresses: addresses.to_vec(),
+                addresses: selected.iter().map(|entry| entry.addr).collect(),
             },
             rx,
         )
@@ -166,17 +221,30 @@ impl State {
 
     // Reserve before sending, not after success. Cancellation and concurrent calls
     // must not replenish the same signed ticket on this endpoint.
-    fn reserve(&self, ticket: &SignedTicket, requested: usize) -> Result<usize, NativeError> {
+    fn reserve(
+        &self,
+        ticket: &SignedTicket,
+        remote: PeerId,
+        requested: usize,
+    ) -> Result<usize, NativeError> {
         let p = &ticket.payload;
+        let full = |used: &HashMap<TicketId, Spent>| {
+            used.len() >= MAX_TICKETS
+                || used.values().filter(|spent| spent.remote == remote).count() >= PEER_TICKETS
+        };
         let mut used = self.used.lock().map_err(|_| NativeError::PunchLedgerFull)?;
-        if used.len() >= MAX_TICKETS {
+        if !used.contains_key(&p.ticket_id) && full(&used) {
             let now = unix_time()?;
-            used.retain(|_, (expires, _)| *expires > now);
-            if used.len() >= MAX_TICKETS && !used.contains_key(&p.ticket_id) {
+            used.retain(|_, spent| spent.expires > now);
+            if full(&used) {
                 return Err(NativeError::PunchLedgerFull);
             }
         }
-        let (expires, count) = used.entry(p.ticket_id).or_insert((p.expires_at, 0));
+        let Spent { expires, count, .. } = used.entry(p.ticket_id).or_insert(Spent {
+            remote,
+            expires: p.expires_at,
+            count: 0,
+        });
         let available = p.punch_budget.saturating_sub(*count);
         if available == 0 {
             return Err(NativeError::PunchBudget);
@@ -244,10 +312,29 @@ fn expire_accepts(routes: &Routes) -> Option<Instant> {
     }
 }
 
+// Without an accept() call nothing else would close these connections.
+fn expire_strays(routes: &Routes) -> Option<Instant> {
+    loop {
+        let mut queues = routes.queues.lock().ok()?;
+        let now = Instant::now();
+        let Some(index) = queues.strays.iter().position(|stray| stray.deadline <= now) else {
+            return queues.strays.iter().map(|stray| stray.deadline).min();
+        };
+        let stray = queues.strays.remove(index)?;
+        drop(queues);
+        super::close_denied(&stray.connection, &NativeError::AuthorizationTimeout);
+    }
+}
+
 async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Duration) {
     let mut pending = Vec::new();
+    // Owner of each pending handshake, in no particular order.
+    let mut charged: Vec<Owner> = Vec::new();
     loop {
-        let expiry = expire_accepts(&routes);
+        let expiry = [expire_accepts(&routes), expire_strays(&routes)]
+            .into_iter()
+            .flatten()
+            .min();
         let incoming = tokio::select! {
             () = async {
                 match expiry {
@@ -255,9 +342,12 @@ async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Du
                     None => std::future::pending().await,
                 }
             } => continue,
-            result = next_attempt(&mut pending), if !pending.is_empty() => {
-                if let Ok((address, admission)) = result {
-                    deliver(&routes, address, admission);
+            (address, owner, result) = next_attempt(&mut pending), if !pending.is_empty() => {
+                if let Some(index) = charged.iter().position(|entry| *entry == owner) {
+                    charged.swap_remove(index);
+                }
+                if let Ok(admission) = result {
+                    deliver(&routes, address, owner, admission);
                 }
                 continue;
             }
@@ -287,22 +377,52 @@ async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Du
                 request
             }
         };
+        let address = canonical(incoming.remote_address());
         if !incoming.remote_address_validated() {
             let _retry = incoming.retry();
-        } else if pending.len() >= MAX_INPUT {
-            incoming.ignore();
-        } else {
-            let address = canonical(incoming.remote_address());
+        } else if pending.len() < MAX_INPUT
+            && let Some(owner) = charge(&routes, address, &charged)
+        {
+            charged.push(owner);
             pending.push(Box::pin(async move {
-                let admission = Admission::read(incoming, auth_timeout).await?;
-                Ok::<_, NativeError>((address, admission))
+                let result = Admission::read(incoming, auth_timeout).await;
+                (address, owner, result)
             }));
+        } else {
+            incoming.ignore();
         }
     }
     if let Ok(mut queues) = routes.queues.lock() {
         queues.closed = true;
+        // Dropping the senders wakes every responder race.
+        queues.races.clear();
         routes.available.notify_waiters();
     }
+}
+
+/// The race, and its peer, that a pending handshake is charged to, and its source network.
+type Owner = (u64, PeerId, IpAddr);
+
+// A peer that stalls its handshakes must not use up the slots of other races, whatever
+// number of addresses it advertises. The ticket is still unknown here, so an attempt from
+// an address of several races is charged to the one with the fewest pending attempts. It
+// stays charged to that race until it completes, even if the race ends first.
+fn charge(routes: &Routes, address: SocketAddr, charged: &[Owner]) -> Option<Owner> {
+    let network = source_network(address.ip());
+    let spare = charged.len() < SPARE_LIMIT && charged.iter().all(|(.., held)| *held != network);
+    let queues = routes.queues.lock().ok()?;
+    queues
+        .races
+        .get(&address)?
+        .iter()
+        .filter_map(|route| {
+            let race = charged.iter().filter(|(id, ..)| *id == route.id).count();
+            let peer = charged.iter().filter(|(_, peer, _)| *peer == route.remote);
+            let full = race >= RACE_SHARE || peer.count() >= PEER_SHARE;
+            (!full || spare).then_some(((full, race), (route.id, route.remote, network)))
+        })
+        .min_by_key(|(order, _)| *order)
+        .map(|(_, owner)| owner)
 }
 
 fn queued_race(routes: &Routes) -> Option<Incoming> {
@@ -315,18 +435,36 @@ fn queued_race(routes: &Routes) -> Option<Incoming> {
     queues.accepts.remove(index).map(|entry| entry.request)
 }
 
-fn deliver(routes: &Routes, address: SocketAddr, mut admission: Admission) {
-    if let Ok(queues) = routes.queues.lock()
-        && let Some(list) = queues.races.get(&address)
-    {
-        for route in list {
-            if route.remote != admission.remote || route.signature != admission.ticket.signature {
+fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Admission) {
+    if let Ok(mut queues) = routes.queues.lock() {
+        // The race may have ended since. Its peer is still not one for accept().
+        let mut raced = owner.1 == admission.remote;
+        for route in queues.races.get(&address).into_iter().flatten() {
+            if route.remote != admission.remote {
                 continue;
             }
-            admission = match route.sender.try_send(admission) {
+            raced = true;
+            if route.signature != admission.ticket.signature {
+                continue;
+            }
+            admission = match route.sender.try_send((route.candidate, admission)) {
                 Ok(()) => return,
-                Err(TrySendError::Full(request) | TrySendError::Closed(request)) => request,
+                Err(TrySendError::Full((_, request)) | TrySendError::Closed((_, request))) => {
+                    request
+                }
             };
+        }
+        if !raced {
+            let strays = &mut queues.strays;
+            let held = strays
+                .iter()
+                .filter(|stray| stray.remote == admission.remote);
+            if strays.len() < MAX_INPUT && held.count() < MAX_PARALLEL {
+                strays.push_back(admission);
+                drop(queues);
+                routes.available.notify_waiters();
+                return;
+            }
         }
     }
     super::close_denied(&admission.connection, &NativeError::Quarantine);
@@ -341,7 +479,7 @@ fn canonical(mut addr: SocketAddr) -> SocketAddr {
     addr
 }
 
-fn eligible(local: SocketAddr, target: SocketAddr, candidate: &Candidate) -> bool {
+fn eligible(local: SocketAddr, ipv6_only: bool, target: SocketAddr, candidate: &Candidate) -> bool {
     if target.port() == 0
         || target == local
         || MappedAddr::is_in_mapped_prefix(target)
@@ -358,7 +496,7 @@ fn eligible(local: SocketAddr, target: SocketAddr, candidate: &Candidate) -> boo
         IpAddr::V4(ip) => {
             !ip.is_broadcast()
                 && !ip.is_link_local()
-                && (local.is_ipv4() || local.ip().is_unspecified())
+                && (local.is_ipv4() || (local.ip().is_unspecified() && !ipv6_only))
         }
         IpAddr::V6(ip) => local.is_ipv6() && !ip.is_unicast_link_local(),
     }
@@ -370,14 +508,18 @@ struct Ranked {
     kind: CandidateKind,
 }
 
-fn rank(local: SocketAddr, candidates: &[Candidate]) -> Result<Vec<Ranked>, NativeError> {
+fn rank(
+    local: SocketAddr,
+    ipv6_only: bool,
+    candidates: &[Candidate],
+) -> Result<Vec<Ranked>, NativeError> {
     if candidates.len() > MAX_INPUT {
         return Err(NativeError::TooManyCandidates);
     }
     let mut ranked = Vec::with_capacity(candidates.len());
     for (index, candidate) in candidates.iter().enumerate() {
         let addr = canonical(candidate.addr);
-        if eligible(local, addr, candidate) {
+        if eligible(local, ipv6_only, addr, candidate) {
             ranked.push((
                 Reverse((candidate.priority, candidate.verified_reachable)),
                 index,
@@ -410,6 +552,16 @@ fn rank(local: SocketAddr, candidates: &[Candidate]) -> Result<Vec<Ranked>, Nati
     }
     ordered.extend(deferred);
     Ok(ordered)
+}
+
+const fn strategy(candidate: CandidateKind) -> &'static str {
+    match candidate {
+        CandidateKind::Host => "host",
+        CandidateKind::ServerReflexive => "server-reflexive",
+        CandidateKind::PortMapped => "port-mapped",
+        CandidateKind::Nat64Synthesized => "nat64",
+        CandidateKind::StaticEndpoint => "static",
+    }
 }
 
 // The set is tiny and bounded. Poll in priority order, stop immediately at the
@@ -452,13 +604,11 @@ impl NativeEndpoint {
         ticket: SignedTicket,
         candidates: &[Candidate],
     ) -> Result<NativeSession, NativeError> {
-        let deadline = Instant::now()
-            .checked_add(RACE_LIMIT)
-            .ok_or(NativeError::Clock)?;
+        let started = Instant::now();
+        let deadline = started.checked_add(RACE_LIMIT).ok_or(NativeError::Clock)?;
         let state = self.punch.as_ref().ok_or(PathError::InvalidPathState)?;
         let local = self.identity.peer_id();
-        let initiator = local == ticket.payload.initiator_pk;
-        let peers = if initiator {
+        let peers = if local == ticket.payload.initiator_pk {
             PeerPair {
                 initiator: local,
                 responder: remote,
@@ -473,34 +623,55 @@ impl NativeEndpoint {
         };
         let version = ProtocolVersion::negotiate(&[ticket.payload.version], PROTOCOL_VERSION)?;
         let auth = self.guards.authorize(ticket, peers, version)?;
-        let ticket = auth.check(unix_time()?, self.guards.policy.as_ref())?;
-        if ticket.payload.punch_budget == 0 {
+        let keys = EventKeys::from(auth.payload());
+        let (candidate, session) = self
+            .race(state, auth, candidates, deadline)
+            .await
+            .inspect_err(|error| self.guards.rejected(keys, error))?;
+        self.guards
+            .emit(keys, || ObservabilityEventKind::PathSelected {
+                strategy: strategy(candidate).to_owned(),
+                elapsed_ms: u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX),
+            });
+        Ok(session)
+    }
+
+    async fn race(
+        &self,
+        state: &State,
+        auth: SessionAuthorization,
+        candidates: &[Candidate],
+        deadline: Instant,
+    ) -> Result<Raced<NativeSession>, NativeError> {
+        let PeerPair {
+            initiator, remote, ..
+        } = auth.peers();
+        if auth.payload().punch_budget == 0 {
             return Err(NativeError::PunchBudget);
         }
         let local_addr = canonical(self.local_addr()?);
-        let ranked = rank(local_addr, candidates)?;
-        let mut selected: Vec<SocketAddr> = ranked
-            .iter()
-            .take(MAX_PARALLEL)
-            .map(|entry| entry.addr)
-            .collect();
-        if initiator {
+        let mut selected = rank(local_addr, self.ipv6_only, candidates)?;
+        selected.truncate(MAX_PARALLEL);
+        if initiator != remote {
+            // Each dial watches the authorization itself, to close with its denial code.
             let dialing = self.dial_candidates(state, remote, &auth, &mut selected);
-            let dialed = bounded(
-                deadline,
-                NativeError::PunchTimeout,
-                self.guards.while_authorized(Some(&auth), dialing),
-            )
-            .await?;
-            return self.finish_dial(dialed, auth);
+            let (candidate, dialed) = bounded(deadline, NativeError::PunchTimeout, dialing).await?;
+            return Ok((candidate, self.finish_dial(dialed, auth)?));
         }
-        let expected = auth.check(unix_time()?, self.guards.policy.as_ref())?;
-        selected.truncate(state.reserve(expected, selected.len())?);
-        let (registration, incoming) = state.register(&selected, remote, expected);
+        let expected = self.reserve_attempts(state, &auth, &mut selected)?;
+        let (registration, mut incoming) = state.register(&selected, remote, expected);
+        let mut admitting = Vec::new();
         let listening = async {
             self.open_mappings(state, &auth, &mut selected).await?;
-            self.listen_candidates(state, &auth, expected, &mut selected, incoming)
-                .await
+            self.listen_candidates(
+                state,
+                &auth,
+                expected,
+                &mut selected,
+                &mut incoming,
+                &mut admitting,
+            )
+            .await
         };
         let result = bounded(
             deadline,
@@ -509,7 +680,42 @@ impl NativeEndpoint {
         )
         .await;
         drop(registration);
+        // The denial has already dropped the admissions, which would close with code 0.
+        if let Err(error @ NativeError::Path(PathError::AuthorizationDenied { .. })) = &result {
+            for connection in &admitting {
+                super::close_denied(connection, error);
+            }
+            // Admissions delivered after the last receive. Only the verified ticket learns why.
+            incoming.close();
+            while let Ok((_, admission)) = incoming.try_recv() {
+                let error = if &admission.ticket == expected {
+                    error
+                } else {
+                    &NativeError::Quarantine
+                };
+                super::close_denied(&admission.connection, error);
+            }
+        }
         result
+    }
+
+    // Debits the signed budget and reports the destinations it paid for.
+    fn reserve_attempts<'a>(
+        &self,
+        state: &State,
+        auth: &'a SessionAuthorization,
+        selected: &mut Vec<Ranked>,
+    ) -> Result<&'a SignedTicket, NativeError> {
+        let ticket = auth.check(unix_time()?, self.guards.policy.as_ref())?;
+        selected.truncate(state.reserve(ticket, auth.peers().remote, selected.len())?);
+        for entry in selected.iter() {
+            self.guards.emit(EventKeys::from(&ticket.payload), || {
+                ObservabilityEventKind::PunchAttempted {
+                    candidate: entry.kind,
+                }
+            });
+        }
+        Ok(ticket)
     }
 
     async fn dial_candidates(
@@ -517,27 +723,27 @@ impl NativeEndpoint {
         state: &State,
         remote: PeerId,
         auth: &SessionAuthorization,
-        selected: &mut Vec<SocketAddr>,
-    ) -> Result<Dialed, NativeError> {
+        selected: &mut Vec<Ranked>,
+    ) -> Result<Raced<Dialed>, NativeError> {
         let encoded = self.encode_ticket(auth)?;
         let sni = rpk_sni_for_peer(remote)?;
         let tls = self
             .identity
             .client_config(remote, quarantine_transport(self.route, false)?)?;
-        let ticket = auth.check(unix_time()?, self.guards.policy.as_ref())?;
-        selected.truncate(state.reserve(ticket, selected.len())?);
+        self.reserve_attempts(state, auth, selected)?;
         let mut pending = Vec::with_capacity(selected.len());
         let mut failure = NativeError::NoCandidates;
         // noq consumes the configuration. Only extra attempts need another set
         // of shared TLS and encoded-ticket handles; the last takes ownership.
         let handles = std::iter::repeat_n((tls, encoded), selected.len());
-        for (&address, (tls, encoded)) in selected.iter().zip(handles) {
+        for (&Ranked { addr, kind }, (tls, encoded)) in selected.iter().zip(handles) {
             self.guards.require_udp()?;
             auth.check(unix_time()?, self.guards.policy.as_ref())?;
-            match self.endpoint.connect_with(tls, address, &sni.to_str()) {
-                Ok(connecting) => {
-                    pending.push(Box::pin(self.dial(connecting, remote, auth, encoded)));
-                }
+            match self.endpoint.connect_with(tls, addr, &sni.to_str()) {
+                Ok(connecting) => pending.push(Box::pin(async move {
+                    let dialed = self.dial(connecting, remote, auth, encoded).await?;
+                    Ok((kind, dialed))
+                })),
                 Err(error) => failure = error.into(),
             }
         }
@@ -554,19 +760,21 @@ impl NativeEndpoint {
         &self,
         state: &State,
         auth: &SessionAuthorization,
-        selected: &mut Vec<SocketAddr>,
+        selected: &mut Vec<Ranked>,
     ) -> Result<(), NativeError> {
-        let local = canonical(self.local_addr()?);
+        // The socket family decides, not the canonical address: a socket bound to an
+        // IPv4-mapped address still takes IPv6 destinations.
+        let ipv6 = self.local_addr()?.is_ipv6();
         let mut guard = state.sender.lock().await;
         let sender: &mut Sender = &mut guard;
         let mut failure = NativeError::NoCandidates;
-        for address in selected.iter_mut() {
+        for Ranked { addr, .. } in selected.iter_mut() {
             // Match noq's IPv4 mapping on dual-stack endpoints.
-            let destination = match *address {
-                SocketAddr::V4(v4) if local.is_ipv6() => {
+            let destination = match *addr {
+                SocketAddr::V4(v4) if ipv6 => {
                     SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
                 }
-                _ => *address,
+                _ => *addr,
             };
             let tx = Transmit {
                 destination,
@@ -580,10 +788,10 @@ impl NativeEndpoint {
             // while_authorized also checks both gates on every wake from poll_send.
             if let Err(error) = poll_fn(|cx| sender.as_mut().poll_send(&tx, cx)).await {
                 failure = error.into();
-                address.set_port(0);
+                addr.set_port(0);
             }
         }
-        selected.retain(|addr| addr.port() != 0);
+        selected.retain(|entry| entry.addr.port() != 0);
         if selected.is_empty() {
             return Err(failure);
         }
@@ -595,9 +803,10 @@ impl NativeEndpoint {
         state: &State,
         auth: &SessionAuthorization,
         expected: &SignedTicket,
-        openers: &mut Vec<SocketAddr>,
-        mut incoming: mpsc::Receiver<Admission>,
-    ) -> Result<NativeSession, NativeError> {
+        openers: &mut Vec<Ranked>,
+        incoming: &mut mpsc::Receiver<Raced<Admission>>,
+        admitting: &mut Vec<Connection>,
+    ) -> Result<Raced<NativeSession>, NativeError> {
         let mut pending = Vec::with_capacity(openers.len().min(MAX_PARALLEL));
         let mut opener_gap = Duration::from_millis(200);
         let mut opener_due = Instant::now()
@@ -609,14 +818,19 @@ impl NativeEndpoint {
                 result = next_attempt(&mut pending), if !pending.is_empty() => {
                     // A failed handshake, including another valid ticket, must not
                     // preempt a matching connection still in flight.
-                    if let Ok(session) = result {
-                        return Ok(session);
+                    if let Ok(won) = result {
+                        return Ok(won);
                     }
                 }
                 incoming = incoming.recv(), if pending.len() < MAX_PARALLEL => {
-                    let incoming = incoming.ok_or(PathError::StaleConnection)?;
+                    let (candidate, incoming) = incoming.ok_or(PathError::StaleConnection)?;
                     if &incoming.ticket == expected {
-                        pending.push(Box::pin(self.admit(incoming)));
+                        admitting.retain(|open: &Connection| open.close_reason().is_none());
+                        admitting.push(Connection::clone(&incoming.connection));
+                        pending.push(Box::pin(async move {
+                            let session = self.admit(incoming).await?;
+                            Ok::<_, NativeError>((candidate, session))
+                        }));
                     } else {
                         super::close_denied(&incoming.connection, &NativeError::Quarantine);
                     }
@@ -644,8 +858,11 @@ mod tests {
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
     use fluxlink_proto::nat::{Candidate, CandidateKind};
+    use fluxlink_proto::ticket::PeerId;
 
-    use super::{Ranked, eligible, rank};
+    use super::{
+        Owner, PEER_SHARE, RACE_SHARE, RaceRoute, Ranked, Routes, charge, eligible, mpsc, rank,
+    };
 
     fn candidate(kind: CandidateKind, addr: SocketAddr, priority: u32) -> Candidate {
         Candidate {
@@ -662,6 +879,61 @@ mod tests {
     }
 
     #[test]
+    fn handshakes_are_charged_to_one_race_and_bounded_per_race_and_peer()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let routes = Routes::default();
+        let [shared, own, elsewhere] =
+            [1, 2, 3].map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let [greedy, honest] = [PeerId([1; 32]), PeerId([2; 32])];
+        let race = |address: SocketAddr, id: u64, remote: PeerId| {
+            let mut queues = routes.queues.lock().map_err(|_| "routes lock")?;
+            queues.races.entry(address).or_default().push(RaceRoute {
+                id,
+                remote,
+                signature: [0; 64],
+                candidate: CandidateKind::Host,
+                sender: mpsc::channel(1).0,
+            });
+            Ok::<_, &str>(())
+        };
+        let fill = |address: SocketAddr, charged: &mut Vec<Owner>| {
+            while let Some(owner) = charge(&routes, address, charged) {
+                charged.push(owner);
+            }
+        };
+        race(shared, 1, greedy)?;
+        race(own, 1, greedy)?;
+        let mut charged = Vec::new();
+        assert_eq!(charge(&routes, elsewhere, &charged), None);
+        // All addresses of a race share one limit.
+        fill(own, &mut charged);
+        fill(shared, &mut charged);
+        let local = shared.ip();
+        assert_eq!(charged, vec![(1, greedy, local); RACE_SHARE]);
+        // Another network that the race lists still gets one slot.
+        let listed = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 4));
+        race(listed, 1, greedy)?;
+        charged.push(charge(&routes, listed, &charged).ok_or("no spare slot")?);
+        assert_eq!(charge(&routes, listed, &charged), None);
+        charged.pop();
+        // An attempt from a shared address goes to the race that still has room.
+        race(shared, 2, honest)?;
+        assert_eq!(charge(&routes, shared, &charged), Some((2, honest, local)));
+        // More tickets for the same peer do not multiply its slots.
+        for id in 3..8 {
+            race(own, id, greedy)?;
+        }
+        fill(own, &mut charged);
+        assert_eq!(charged.len(), PEER_SHARE);
+        assert_eq!(charge(&routes, own, &charged), None);
+        assert_eq!(charge(&routes, shared, &charged), Some((2, honest, local)));
+        // A completed attempt returns its slot.
+        charged.swap_remove(0);
+        assert!(charge(&routes, own, &charged).is_some_and(|(_, peer, _)| peer == greedy));
+        Ok(())
+    }
+
+    #[test]
     fn server_reflexive_candidate_survives_budget_truncation()
     -> Result<(), Box<dyn std::error::Error>> {
         let local = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 2), 5030));
@@ -670,6 +942,7 @@ mod tests {
         let srflx = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 9), 5030));
         let ranked = rank(
             local,
+            false,
             &[
                 candidate(CandidateKind::Host, host_a, 126),
                 candidate(CandidateKind::Host, host_b, 126),
@@ -694,21 +967,28 @@ mod tests {
         let wildcard = SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, 5040, 0, 0));
         let mut locked = candidate(CandidateKind::Host, target, 126);
         locked.local_source_v6 = Some(advertised);
-        assert!(eligible(remote_socket, target, &locked));
-        assert!(eligible(wildcard, target, &locked));
+        assert!(eligible(remote_socket, false, target, &locked));
+        assert!(eligible(wildcard, false, target, &locked));
+        assert!(eligible(wildcard, true, target, &locked));
 
         let mut unspecified_lock = candidate(CandidateKind::Host, target, 126);
         unspecified_lock.local_source_v6 = Some(Ipv6Addr::UNSPECIFIED);
-        assert!(!eligible(remote_socket, target, &unspecified_lock));
+        assert!(!eligible(remote_socket, false, target, &unspecified_lock));
 
         let v4_target = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 10), 5030));
         let mut v4_with_lock = candidate(CandidateKind::Host, v4_target, 126);
         v4_with_lock.local_source_v6 = Some(advertised);
         assert!(!eligible(
             SocketAddr::from((Ipv4Addr::new(192, 0, 2, 11), 5040)),
+            false,
             v4_target,
             &v4_with_lock
         ));
+
+        // A dual-stack wildcard socket reaches IPv4, an IPv6-only one does not.
+        let v4 = candidate(CandidateKind::Host, v4_target, 126);
+        assert!(eligible(wildcard, false, v4_target, &v4));
+        assert!(!eligible(wildcard, true, v4_target, &v4));
         Ok(())
     }
 }
