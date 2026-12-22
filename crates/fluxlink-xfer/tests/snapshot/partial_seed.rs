@@ -240,6 +240,50 @@ fn index_error_retires_only_the_seed() -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+// A host index whose backing store ends early, reported the way `Read::read_exact` does.
+struct TruncatedIndex(PreOrderOutboard<Vec<u8>>);
+
+impl Outboard for TruncatedIndex {
+    fn root(&self) -> Hash {
+        self.0.root
+    }
+    fn tree(&self) -> BaoTree {
+        self.0.tree
+    }
+    fn load(&self, _node: TreeNode) -> io::Result<Option<(Hash, Hash)>> {
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
+}
+
+#[test]
+fn truncated_index_does_not_condemn_the_staged_bytes() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let destination = scratch.file("published");
+    let data = vec![3; GROUP + 9];
+    let (id, index) = compute_outboard(&data)?;
+    let version = snapshot(id, 9);
+    let policy = MappingPolicy::new(version.binding.mapping_id);
+    let mut task = DownloadTask::create(
+        version,
+        RootTrust::AuthenticatedRoot,
+        &policy,
+        scratch.file("stage"),
+        &destination,
+    )?;
+    let lease = task.begin_range(0, 2)?;
+    task.commit_origin(&lease, version.origin_revision, &data, &index)?;
+    let seed = task.partial_seed(Arc::new(TruncatedIndex(index)))?;
+    assert!(matches!(
+        seed.encode(lease.request()),
+        Err(XferError::Io { .. })
+    ));
+    assert_eq!(seed.available(), Err(XferError::UnverifiedRange));
+    // The download itself is intact and must survive its unusable upload index.
+    task.publish()?;
+    assert_eq!(fs::read(&destination)?, data);
+    Ok(())
+}
+
 #[test]
 fn a_changed_leaf_retires_all_views_even_if_repaired() -> Result<(), Box<dyn std::error::Error>> {
     let scratch = Scratch::new()?;

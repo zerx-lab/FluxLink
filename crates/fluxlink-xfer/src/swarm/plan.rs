@@ -1,43 +1,152 @@
+use std::cmp::Reverse;
+use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::availability::{AvailabilityError, receive};
+use crate::stream::StreamError;
 
 use super::{
     Availability, BTreeMap, CHUNK_GROUP_SIZE_BYTES, DownloadTask, Duration, Exchange, Flight,
-    Instant, Options, Range, RangeRequest, SwarmError,
+    Instant, Options, PeerId, Range, RangeRequest, SwarmError,
 };
 
 const HINT_LIFETIME: Duration = Duration::from_secs(10);
 const ADAPTIVE_MIN_GROUPS: u64 = 16;
+
+/// Four full-size requests fill the 16 MiB connection window of a session.
+pub(super) const MAX_PIPELINE: usize = 4;
+pub(super) const MAX_PEERS: usize = 16;
+const MIN_PEERS: usize = 8;
+// A peer that uploads one range at a time must finish its whole queue well inside
+// the 30 s deadline of the last request. This also fits four 1.5 s requests.
+const PIPELINE_SECONDS: u64 = 8;
+// Commits before a peer that refused a queued request is asked for one more again.
+const REGROW_AFTER: u32 = 16;
+// A peer without a free upload slot refuses as soon as it accepts the request. Allow a
+// 300 ms round trip, one retransmission (about three more), and local writes between.
+const REFUSAL_GRACE: Duration = Duration::from_secs(2);
+// Commits kept per peer to prove a higher rate, four full pipelines.
+const RECENT: usize = 4 * MAX_PIPELINE;
 
 type NextHint<'s> =
     Pin<Box<dyn Future<Output = Result<Availability, AvailabilityError>> + Send + 's>>;
 
 pub(super) struct Source<'s> {
     pub(super) link: &'s Exchange<'s>,
+    pub(super) supply: Supply,
+    listener: Option<NextHint<'s>>,
+}
+
+/// What one source last offered and how it has performed, apart from its session.
+pub(super) struct Supply {
     groups: Vec<Range<u64>>,
     sequence: Option<u64>,
-    listener: Option<NextHint<'s>>,
     updated: Instant,
     rate: Option<u64>,
+    // Consecutive failed requests, cleared by a committed range.
+    failures: u32,
+    delivered: u64,
+    recent: VecDeque<Served>,
+    // Requests this peer accepts at once, and commits since it last refused one.
+    depth: usize,
+    streak: u32,
+}
+
+/// One committed request, or one of zero bytes that was cancelled for a faster copy.
+struct Served {
+    start: Instant,
+    done: Instant,
+    bytes: u64,
+}
+
+/// Peers needed to reach `target` if new ones deliver the average of the measured `rates`.
+/// The `idle` peers offer nothing now, so they come on top once there is a sample.
+pub(super) fn peer_limit(
+    target: Option<NonZeroU64>,
+    rates: impl Iterator<Item = u64>,
+    idle: usize,
+) -> usize {
+    let Some(target) = target else {
+        return MAX_PEERS;
+    };
+    let (count, total) = rates.fold((0_u64, 0_u64), |(count, total), rate| {
+        (count.saturating_add(1), total.saturating_add(rate))
+    });
+    if count == 0 {
+        return MIN_PEERS;
+    }
+    let needed = target.get().saturating_mul(count).div_ceil(total.max(1));
+    usize::try_from(needed).map_or(MAX_PEERS, |needed| {
+        needed.saturating_add(idle).clamp(MIN_PEERS, MAX_PEERS)
+    })
+}
+
+/// A peer request that holds up the end of the task, with no second copy yet.
+pub(super) struct Straggler {
+    pub(super) span: Range<u64>,
+    /// Expected time to completion. Once late, as long again as it already took.
+    pub(super) left: Duration,
+    late: bool,
+}
+
+/// Peer requests open for at least `after`. Requests of one peer may be served in
+/// turn, so each waits for all those before it.
+pub(super) fn stragglers<'f>(
+    flights: &'f [Flight<'_>],
+    after: Duration,
+    supply: impl Fn(PeerId) -> Option<&'f Supply>,
+) -> impl Iterator<Item = Straggler> {
+    flights.iter().filter_map(move |flight| {
+        let peer = flight.peer?;
+        let copies = flights
+            .iter()
+            .filter(|other| other.request == flight.request);
+        if flight.start.elapsed() < after || copies.count() > 1 {
+            return None;
+        }
+        let supply = supply(peer)?;
+        let mut queue = flights.iter().filter(|other| other.peer == flight.peer);
+        let head = queue.next()?;
+        let mut bytes = head.bytes();
+        if head.request != flight.request {
+            for other in queue {
+                bytes = bytes.saturating_add(other.bytes());
+                if other.request == flight.request {
+                    break;
+                }
+            }
+        }
+        let bytes = bytes.saturating_add(supply.delivered.saturating_sub(head.delivered));
+        let elapsed = head.start.elapsed();
+        let left = supply
+            .rate
+            .and_then(|rate| duration(bytes, rate).checked_sub(elapsed));
+        Some(Straggler {
+            span: flight.span(),
+            left: left.unwrap_or(elapsed),
+            late: left.is_none(),
+        })
+    })
 }
 
 impl<'s> Source<'s> {
     pub(super) fn new(link: &'s Exchange<'s>) -> Self {
         Self {
             link,
-            groups: Vec::new(),
-            sequence: None,
+            supply: Supply::new(),
             listener: None,
-            updated: Instant::now(),
-            rate: None,
         }
     }
 
     pub(super) fn listen(&mut self) {
         let link = self.link;
-        self.listener = Some(Box::pin(receive(link.session, link.binding, self.sequence)));
+        self.listener = Some(Box::pin(receive(
+            link.session,
+            link.binding,
+            self.supply.sequence,
+        )));
     }
 
     pub(super) fn listening(&self) -> bool {
@@ -56,22 +165,43 @@ impl<'s> Source<'s> {
             self.listen();
         } else {
             // A failed or malformed control channel only disables this source.
-            self.groups.clear();
+            self.supply.groups.clear();
         }
         Poll::Ready(())
     }
 
     pub(super) fn refresh(&mut self, window: Availability) -> Result<(), SwarmError> {
+        let bytes = self.link.binding.content_id.total_bytes;
+        self.supply
+            .refresh(window, bytes.div_ceil(CHUNK_GROUP_SIZE_BYTES))
+    }
+}
+
+impl Supply {
+    /// Bytes per second over recent commits, once there is a sample.
+    pub(super) const fn rate(&self) -> Option<u64> {
+        self.rate
+    }
+
+    fn new() -> Self {
+        Self {
+            groups: Vec::new(),
+            sequence: None,
+            updated: Instant::now(),
+            rate: None,
+            failures: 0,
+            delivered: 0,
+            recent: VecDeque::new(),
+            depth: MAX_PIPELINE,
+            streak: 0,
+        }
+    }
+
+    fn refresh(&mut self, window: Availability, size: u64) -> Result<(), SwarmError> {
         if self.sequence.is_some_and(|last| window.sequence <= last) {
             return Ok(());
         }
-        let groups = window.ranges;
-        let size = self
-            .link
-            .binding
-            .content_id
-            .total_bytes
-            .div_ceil(CHUNK_GROUP_SIZE_BYTES);
+        let mut groups = window.ranges;
         let mut end = 0;
         if groups.len() > 4096 {
             return Err(SwarmError::Offer);
@@ -82,34 +212,192 @@ impl<'s> Source<'s> {
             }
             end = span.end;
         }
+        // The wire caps an entry at one request, so a long span arrives in touching
+        // pieces. Join them, or no request could cross or cover a piece boundary.
+        groups.dedup_by(|next, last| {
+            let touching = next.start == last.end;
+            if touching {
+                last.end = next.end;
+            }
+            touching
+        });
         self.groups = groups;
         self.sequence = Some(window.sequence);
         self.updated = Instant::now();
         Ok(())
     }
 
-    pub(super) fn ready(&self, flights: &[Flight<'_>]) -> bool {
-        !self.groups.is_empty()
-            && self.updated.elapsed() < HINT_LIFETIME
-            && !flights
-                .iter()
-                .any(|flight| flight.peer == Some(self.link.remote()))
+    pub(super) fn usable(&self) -> bool {
+        !self.groups.is_empty() && self.updated.elapsed() < HINT_LIFETIME
     }
 
-    pub(super) fn failed(&mut self) {
+    /// Lowest first. A source that keeps failing may advertise again at once, but
+    /// must not reclaim the range it dropped ahead of a peer that can deliver it.
+    /// Rates compare by power of two: a direct path wins unless clearly slower, and
+    /// noise does not reorder equals. Unmeasured sources follow measured ones.
+    pub(super) fn rank(&self, direct: bool) -> (u32, Reverse<Option<u32>>, bool) {
+        let rate = self.rate.and_then(u64::checked_ilog2);
+        (self.failures, Reverse(rate), !direct)
+    }
+
+    pub(super) const fn delivered(&self) -> u64 {
+        self.delivered
+    }
+
+    /// Whether a peer holding `held` requests of `queued` bytes may get one more.
+    /// Without a rate, or after a failure, one request at a time must prove it first.
+    pub(super) fn admits(&self, held: usize, queued: u64, max: u32) -> bool {
+        held == 0
+            || (held < self.depth
+                && self.failures == 0
+                && self.rate.is_some_and(|rate| {
+                    let next = adaptive_groups(self.rate, max) * CHUNK_GROUP_SIZE_BYTES;
+                    queued.saturating_add(next) <= rate.saturating_mul(PIPELINE_SECONDS)
+                }))
+    }
+
+    /// The range this idle source should race: the one expected to finish last among
+    /// those it covers in full and can deliver first. An unmeasured source only races
+    /// a request that is already late.
+    pub(super) fn overtakes(
+        &self,
+        stragglers: impl Iterator<Item = Straggler>,
+    ) -> Option<Range<u64>> {
+        stragglers
+            .filter(|straggler| {
+                let span = &straggler.span;
+                let bytes = span
+                    .end
+                    .saturating_sub(span.start)
+                    .saturating_mul(CHUNK_GROUP_SIZE_BYTES);
+                self.covers(span)
+                    && self.rate.map_or(straggler.late, |rate| {
+                        duration(bytes, rate) < straggler.left
+                    })
+            })
+            .max_by_key(|straggler| straggler.left)
+            .map(|straggler| straggler.span)
+    }
+
+    fn covers(&self, span: &Range<u64>) -> bool {
+        self.groups
+            .iter()
+            .any(|have| have.start <= span.start && have.end >= span.end)
+    }
+
+    /// Whether a peer that declined `flight` may only be out of upload slots, with
+    /// `flights` still open. It has to answer promptly once the request is due: when
+    /// opened or, for a peer that uploads in turn, after the requests before it. The
+    /// refusal may overtake the reply still being sent. A request on its own can tell
+    /// nothing apart and is a failure, as is a request held for longer.
+    pub(super) fn lacks_slots(
+        &self,
+        flight: &Flight<'_>,
+        flights: &[Flight<'_>],
+        elapsed: Duration,
+    ) -> bool {
+        let first = flights.iter().find(|other| other.peer == flight.peer);
+        if first.is_none() && !flight.behind {
+            return false;
+        }
+        let sending = first
+            .filter(|first| first.start <= flight.start)
+            .zip(self.rate)
+            .map_or(Duration::ZERO, |(first, rate)| {
+                duration(first.bytes(), rate)
+            });
+        let waited = self
+            .recent
+            .iter()
+            .filter(|served| served.start <= flight.start)
+            .map(|served| served.done.saturating_duration_since(flight.start))
+            .max()
+            .unwrap_or_default();
+        elapsed.saturating_sub(waited) <= REFUSAL_GRACE.saturating_add(sending)
+    }
+
+    /// The most a peer can have sent while the failed `flight` was open, with
+    /// `flights` still open: any of them may have arrived in part.
+    pub(super) fn sent_at_most(&self, flight: &Flight<'_>, flights: &[Flight<'_>]) -> u64 {
+        flights
+            .iter()
+            .filter(|other| other.peer == flight.peer)
+            .map(Flight::bytes)
+            .fold(flight.bytes(), u64::saturating_add)
+            .saturating_add(self.delivered.saturating_sub(flight.delivered))
+    }
+
+    /// The peer turned down a queued request and still holds `held` others.
+    pub(super) fn refused(&mut self, held: usize) {
+        self.depth = self.depth.min(held).max(1);
+        self.streak = 0;
+    }
+
+    /// `bytes` is [`Self::sent_at_most`] for the failed request.
+    pub(super) fn failed(&mut self, error: &StreamError, bytes: u64, elapsed: Duration) {
         // Do not retry a stale hint on every tick. A new advertisement is required.
         self.groups.clear();
+        self.failures = self.failures.saturating_add(1);
+        if matches!(error, StreamError::Timeout) {
+            // The peer was slower than this bound. Without it, a peer that cannot
+            // finish the first full-size request would be asked for it forever.
+            let bound = throughput(bytes, elapsed);
+            self.rate = Some(self.rate.map_or(bound, |rate| rate.min(bound)));
+        }
     }
 
-    pub(super) fn measured(&mut self, bytes: u64, elapsed: Duration) {
-        let millis = u64::try_from(elapsed.as_millis())
-            .unwrap_or(u64::MAX)
-            .max(1);
-        let sample = bytes.saturating_mul(1000) / millis;
+    /// A request may wait behind others of the same peer, so rate the peer by all it
+    /// delivered while the request was open. `since` is [`Self::delivered`] at `start`.
+    /// That may include bytes of other requests that arrived before `start`, so it can
+    /// lower the rate, but raise it only as far as [`Self::proven`].
+    pub(super) fn measured(&mut self, bytes: u64, since: u64, start: Instant, elapsed: Duration) {
+        self.failures = 0;
+        self.delivered = self.delivered.saturating_add(bytes);
+        self.streak = self.streak.saturating_add(1);
+        if self.streak >= REGROW_AFTER {
+            self.depth = self.depth.saturating_add(1).min(MAX_PIPELINE);
+            self.streak = 0;
+        }
+        let done = start.checked_add(elapsed).unwrap_or(start);
+        self.remember(Served { start, done, bytes });
+        let sample = throughput(self.delivered.saturating_sub(since), elapsed);
         // EWMA in verified payload bytes/s; request sizing targets about 1.5 s.
         self.rate = Some(self.rate.map_or(sample, |rate| {
+            let sample = sample.min(rate.max(self.proven(done)));
             rate.saturating_mul(3).saturating_add(sample) / 4
         }));
+    }
+
+    /// Another source delivered the request opened at `start` first. The peer was busy
+    /// with it until now, so its next request only becomes due now.
+    pub(super) fn outrun(&mut self, start: Instant) {
+        self.remember(Served {
+            start,
+            done: Instant::now(),
+            bytes: 0,
+        });
+    }
+
+    fn remember(&mut self, served: Served) {
+        if self.recent.len() >= RECENT {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(served);
+    }
+
+    /// The highest rate up to `now` that recent commits prove. Each window starts with
+    /// a request and counts only requests opened since, whose bytes all arrived in it.
+    fn proven(&self, now: Instant) -> u64 {
+        let rates = self.recent.iter().map(|first| {
+            let bytes = self
+                .recent
+                .iter()
+                .filter(|served| served.start >= first.start)
+                .map(|served| served.bytes)
+                .fold(0, u64::saturating_add);
+            throughput(bytes, now.saturating_duration_since(first.start))
+        });
+        rates.max().unwrap_or(0)
     }
 }
 
@@ -173,14 +461,20 @@ impl Gaps {
         }
     }
 
-    pub(super) fn for_peer(
+    /// Whether no source could start new work, whatever it offers.
+    pub(super) fn all_claimed(&self, flights: &[Flight<'_>], edges_only: bool) -> bool {
+        self.first(0..self.total, 1, flights, edges_only).is_none()
+    }
+
+    /// The next range of this offer that nobody else has claimed.
+    pub(super) fn unclaimed(
         &self,
-        source: &Source<'_>,
+        supply: &Supply,
         flights: &[Flight<'_>],
         max: u32,
         edges_only: bool,
     ) -> Option<Range<u64>> {
-        let groups = adaptive_groups(source.rate, max);
+        let groups = adaptive_groups(supply.rate, max);
         // Prefer bytes outside this participant's origin partition, then steal any
         // other useful work. A peer never reserves unadvertised or stale bytes.
         for window in [
@@ -191,12 +485,25 @@ impl Gaps {
             if window.is_empty() {
                 continue;
             }
-            for span in &source.groups {
+            for span in &supply.groups {
                 let wanted = span.start.max(window.start)..span.end.min(window.end);
                 if let Some(gap) = self.first(wanted, groups, flights, edges_only) {
                     return Some(gap);
                 }
             }
+        }
+        None
+    }
+
+    pub(super) fn for_peer(
+        &self,
+        supply: &Supply,
+        flights: &[Flight<'_>],
+        max: u32,
+        edges_only: bool,
+    ) -> Option<Range<u64>> {
+        if let Some(gap) = self.unclaimed(supply, flights, max, edges_only) {
+            return Some(gap);
         }
         // A last advertisement can arrive just after the origin has claimed the
         // remaining bytes. Race that exact lease, but never a partial overlap or
@@ -208,10 +515,7 @@ impl Gaps {
             && !flights
                 .iter()
                 .any(|flight| flight.peer.is_some() && flight.request == origin.request)
-            && source
-                .groups
-                .iter()
-                .any(|have| have.start <= span.start && have.end >= span.end)
+            && supply.covers(&span)
         {
             return Some(span);
         }
@@ -224,9 +528,6 @@ impl Gaps {
         options: Options,
         edges_only: bool,
     ) -> Option<Range<u64>> {
-        if flights.iter().any(|flight| flight.peer.is_none()) {
-            return None;
-        }
         let max = u64::from(options.groups_per_request);
         self.first(self.home.start..self.home.end, max, flights, edges_only)
             .or_else(|| {
@@ -236,15 +537,7 @@ impl Gaps {
                     // Take from another partition at its far end so both sides
                     // converge instead of stepping through it in lockstep.
                     self.last(0..self.total, max, flights)
-                        .or_else(|| self.first(0..self.total, max, flights, false))
                 }
-            })
-            .or_else(|| {
-                flights
-                    .iter()
-                    .min_by_key(|flight| flight.start)
-                    .filter(|flight| flight.start.elapsed() >= options.hedge_after)
-                    .map(Flight::span)
             })
     }
 
@@ -333,18 +626,20 @@ impl Gaps {
             let lo = left.max(wanted.start);
             let mut end = right.min(cursor);
             while end > lo {
-                let start = lo.max(end.saturating_sub(limit));
-                let mut blocked: Option<u64> = None;
+                let mut start = lo.max(end.saturating_sub(limit));
+                let mut next = end;
                 for flight in flights {
                     let span = flight.span();
-                    if span.start < end && span.end > start {
-                        blocked = Some(blocked.map_or(span.start, |low| low.min(span.start)));
+                    if span.end < end {
+                        start = start.max(span.end);
+                    } else if span.start < end {
+                        next = next.min(span.start);
                     }
                 }
-                match blocked {
-                    Some(previous) => end = previous.min(end),
-                    None => return Some(start..end),
+                if next == end {
+                    return Some(start..end);
                 }
+                end = next;
             }
             if left <= wanted.start {
                 return None;
@@ -353,6 +648,17 @@ impl Gaps {
         }
         None
     }
+}
+
+fn throughput(bytes: u64, elapsed: Duration) -> u64 {
+    let millis = u64::try_from(elapsed.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    bytes.saturating_mul(1000) / millis
+}
+
+fn duration(bytes: u64, rate: u64) -> Duration {
+    Duration::from_millis(bytes.saturating_mul(1000) / rate.max(1))
 }
 
 fn adaptive_groups(rate: Option<u64>, max: u32) -> u64 {
@@ -395,6 +701,9 @@ fn free_to_right(mut start: u64, end: u64, flights: &[Flight<'_>]) -> Option<Ran
 
 #[cfg(test)]
 mod tests {
+    use fluxlink_proto::control::ContentId;
+    use fluxlink_proto::ticket::PeerId;
+
     use super::*;
 
     fn make_gaps(missing: &[(u64, u64)], home: Range<u64>, total: u64) -> Gaps {
@@ -414,6 +723,430 @@ mod tests {
         } else {
             Err(format!("{got:?} != {want:?}").into())
         }
+    }
+
+    fn flight(peer: Option<u8>, start_group: u64, group_count: u32) -> Flight<'static> {
+        Flight {
+            peer: peer.map(|id| PeerId([id; 32])),
+            request: RangeRequest {
+                content_id: ContentId {
+                    blake3_root_hash: [0; 32],
+                    total_bytes: 1024 * CHUNK_GROUP_SIZE_BYTES,
+                },
+                start_group,
+                group_count,
+                omit_proof: false,
+            },
+            start: Instant::now(),
+            delivered: 0,
+            behind: false,
+            paused: Duration::ZERO,
+            response: Box::pin(std::future::pending()),
+        }
+    }
+
+    fn supply(ranges: Vec<Range<u64>>, size: u64) -> Result<Supply, SwarmError> {
+        let mut supply = Supply::new();
+        supply.refresh(
+            Availability {
+                sequence: 0,
+                ranges,
+            },
+            size,
+        )?;
+        Ok(supply)
+    }
+
+    #[test]
+    fn peer_limit_covers_the_downlink_target() -> Result<(), Box<dyn std::error::Error>> {
+        let limit =
+            |target, rates: &[u64]| peer_limit(NonZeroU64::new(target), rates.iter().copied(), 0);
+        // One of eight peers delivers. The silent ones do not count towards the target.
+        let one = |target| peer_limit(NonZeroU64::new(target), std::iter::once(100), 7);
+        same(&one(200), &9)?;
+        same(&one(2000), &16)?;
+        same(&peer_limit(NonZeroU64::new(200), std::iter::empty(), 8), &8)?;
+        // No target, then a target without any sample yet.
+        same(&limit(0, &[1]), &16)?;
+        same(&limit(1000, &[]), &8)?;
+        // Fast peers need no more than the minimum. Slower ones need 10, then too many.
+        same(&limit(1000, &[500, 500]), &8)?;
+        same(&limit(1000, &[150, 50]), &10)?;
+        same(&limit(1001, &[150, 50]), &11)?;
+        same(&limit(1000, &[10]), &16)?;
+        // Extreme rates neither divide by zero nor overflow.
+        same(&limit(1, &[0, 0]), &8)?;
+        same(&limit(u64::MAX, &[0]), &16)?;
+        same(&limit(u64::MAX, &[u64::MAX, u64::MAX]), &8)
+    }
+
+    // One datagram splits a long confirmed span into request-sized entries, so an
+    // origin lease that straddles two entries is still fully covered.
+    #[test]
+    fn split_window_entries_still_race_the_last_origin_lease()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let peer = supply(vec![0..256, 256..300], 300)?;
+        let gaps = make_gaps(&[(150, 300)], 150..300, 300);
+        let origin = [flight(None, 150, 150)];
+        same(&gaps.for_peer(&peer, &origin, 256, false), &Some(150..300))?;
+        let hole = supply(vec![0..256, 257..300], 300)?;
+        same(&gaps.for_peer(&hole, &origin, 256, false), &None)
+    }
+
+    #[test]
+    fn timed_out_request_is_retried_at_a_size_the_peer_can_finish()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let full = 256 * CHUNK_GROUP_SIZE_BYTES;
+        let gaps = make_gaps(&[(0, 256)], 0..0, 256);
+        let mut peer = supply(std::iter::once(0..256).collect(), 256)?;
+        same(&gaps.for_peer(&peer, &[], 256, false), &Some(0..256))?;
+        peer.failed(&StreamError::Timeout, full, Duration::from_secs(30));
+        peer.refresh(
+            Availability {
+                sequence: 1,
+                ranges: std::iter::once(0..256).collect(),
+            },
+            256,
+        )?;
+        same(&gaps.for_peer(&peer, &[], 256, false), &Some(0..16))?;
+        // Failures that say nothing about throughput keep the measured size.
+        let mut busy = supply(Vec::new(), 256)?;
+        busy.failed(&StreamError::Busy, full, Duration::from_secs(30));
+        same(&busy.rate, &None)
+    }
+
+    #[test]
+    fn failing_source_yields_its_range_until_it_delivers() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let healthy = Supply::new();
+        let mut flaky = Supply::new();
+        let mut worse = Supply::new();
+        same(&(flaky.rank(true) < healthy.rank(false)), &true)?;
+        flaky.failed(&StreamError::Timeout, 1, Duration::ZERO);
+        worse.failed(&StreamError::Timeout, 1, Duration::ZERO);
+        worse.failed(&StreamError::Timeout, 1, Duration::ZERO);
+        same(&(healthy.rank(false) < flaky.rank(true)), &true)?;
+        same(&(flaky.rank(false) < worse.rank(true)), &true)?;
+        worse.measured(1, 0, Instant::now(), Duration::from_millis(1));
+        same(&(worse.rank(true) < flaky.rank(true)), &true)
+    }
+
+    fn rated(bytes_per_second: u64) -> Supply {
+        let mut supply = Supply::new();
+        supply.measured(bytes_per_second, 0, Instant::now(), Duration::from_secs(1));
+        supply
+    }
+
+    #[test]
+    fn rank_prefers_the_clearly_faster_source_then_a_direct_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (slow, fast) = (rated(100_000), rated(10_000_000));
+        same(&(fast.rank(false) < slow.rank(true)), &true)?;
+        // Less than a power of two apart, the relay does not displace a direct path.
+        same(
+            &(rated(5_000_000).rank(true) < rated(8_000_000).rank(false)),
+            &true,
+        )?;
+        same(&(slow.rank(true) < Supply::new().rank(true)), &true)?;
+        let mut flaky = rated(10_000_000);
+        flaky.failed(&StreamError::Timeout, u64::MAX, Duration::ZERO);
+        same(&(slow.rank(false) < flaky.rank(true)), &true)
+    }
+
+    #[test]
+    fn waiting_in_a_serial_queue_does_not_lower_the_rate() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut supply = Supply::new();
+        let start = Instant::now();
+        // Four requests opened together and answered one after another, one per second.
+        for turn in 1..=4 {
+            supply.measured(1_000_000, 0, start, Duration::from_secs(turn));
+        }
+        same(&supply.rate, &Some(1_000_000))
+    }
+
+    /// Payload rate of the simulated uploader, 25 groups per second.
+    const UPLINK: u64 = 25 * CHUNK_GROUP_SIZE_BYTES;
+
+    /// Keep four requests open at a peer that always sends at [`UPLINK`], either in
+    /// turn or all at once. Return the estimated rate after each commit.
+    fn upload(
+        supply: &mut Supply,
+        in_turn: bool,
+        commits: usize,
+        mut groups: impl FnMut(usize, u64) -> u64,
+    ) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
+        const TICK: Duration = Duration::from_millis(10);
+        struct Open {
+            start: Instant,
+            since: u64,
+            bytes: u64,
+            left: u64,
+        }
+        let mut now = Instant::now();
+        let mut opened = 0;
+        let mut rates = Vec::new();
+        let mut queue: Vec<Open> = Vec::new();
+        while rates.len() < commits {
+            while queue.len() < MAX_PIPELINE {
+                let size = groups(opened, adaptive_groups(supply.rate, 256));
+                let bytes = size * CHUNK_GROUP_SIZE_BYTES;
+                queue.push(Open {
+                    start: now,
+                    since: supply.delivered(),
+                    bytes,
+                    left: bytes,
+                });
+                opened += 1;
+            }
+            now = now.checked_add(TICK).ok_or("no later instant")?;
+            let mut budget = UPLINK / 100;
+            let mut sharing = if in_turn { 1 } else { queue.len() as u64 };
+            for open in &mut queue {
+                let sent = open.left.min(budget / sharing.max(1));
+                open.left -= sent;
+                budget -= sent;
+                sharing = sharing.saturating_sub(1).max(1);
+            }
+            // As the coordinator does, refill after every single commit.
+            if let Some(index) = queue.iter().position(|open| open.left == 0) {
+                let open = queue.remove(index);
+                let elapsed = now.saturating_duration_since(open.start);
+                supply.measured(open.bytes, open.since, open.start, elapsed);
+                rates.extend(supply.rate);
+            }
+        }
+        Ok(rates)
+    }
+
+    #[test]
+    fn a_small_request_does_not_claim_bytes_that_arrived_before_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Four requests of 34 groups arrive side by side. The first is replaced by one
+        // of a single group, which is answered 182 ms later, after the other three.
+        let batch = 34 * CHUNK_GROUP_SIZE_BYTES;
+        let start = Instant::now();
+        let refill = Duration::from_millis(6_006);
+        let small = start.checked_add(refill).ok_or("no later instant")?;
+        let mut supply = Supply::new();
+        supply.rate = Some(371_000);
+        supply.delivered = 4 * batch;
+        same(&adaptive_groups(supply.rate, 256), &34)?;
+        for turn in 1..=4 {
+            supply.measured(batch, turn * batch, start, refill);
+        }
+        same(&adaptive_groups(supply.rate, 256), &34)?;
+        let elapsed = Duration::from_millis(182);
+        supply.measured(CHUNK_GROUP_SIZE_BYTES, 5 * batch, small, elapsed);
+        same(&adaptive_groups(supply.rate, 256), &34)?;
+
+        let mut supply = Supply::new();
+        supply.rate = Some(371_000);
+        // Every ninth request is one group, opened while the other replies complete.
+        let mut largest = 0;
+        let rates = upload(&mut supply, false, 64, |index, size| {
+            largest = largest.max(size);
+            if index % 9 == 4 { 1 } else { size }
+        })?;
+        let peak = rates.iter().copied().max();
+        same(&(peak <= Some(UPLINK)), &true)
+            .map_err(|_| format!("{peak:?} B/s, {largest} groups"))?;
+        same(&(largest <= 38), &true)
+    }
+
+    #[test]
+    fn a_low_first_sample_recovers_within_a_few_commits() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for in_turn in [true, false] {
+            let mut supply = Supply::new();
+            supply.rate = Some(UPLINK / 10);
+            let rates = upload(&mut supply, in_turn, 64, |_, size| size)?;
+            let early = rates.get(..12).and_then(|early| early.iter().max());
+            let settled = rates.get(12..).and_then(|settled| settled.iter().min());
+            let peak = rates.iter().max();
+            let enough = Some(&(UPLINK / 4 * 3));
+            if early < enough || settled < enough || peak > Some(&UPLINK) {
+                return Err(format!("in turn {in_turn}: {early:?} {settled:?} {peak:?}").into());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_prompt_refusal_means_no_free_upload_slot() -> Result<(), Box<dyn std::error::Error>> {
+        let start = Instant::now();
+        let second = Duration::from_secs(1);
+        let at = |seconds: u32| {
+            start
+                .checked_add(second * seconds)
+                .ok_or("no later instant")
+        };
+        // One MiB per second, and each request takes one second to send.
+        let queued = |opened: Instant, first| Flight {
+            start: opened,
+            behind: true,
+            ..flight(Some(1), first, 64)
+        };
+        let mebibyte = 1_048_576;
+        let mut peer = Supply::new();
+        peer.rate = Some(mebibyte);
+        let one = queued(start, 64);
+        let prompt = Duration::from_millis(100);
+        same(&peer.lacks_slots(&one, &[], prompt), &true)?;
+        // Kept waiting although nothing was sent before it.
+        same(&peer.lacks_slots(&one, &[], 8 * second), &false)?;
+        same(
+            &peer.lacks_slots(&one, &[queued(start, 0)], 8 * second),
+            &false,
+        )?;
+        // A request on its own says nothing about slots, however fast the answer is.
+        let alone = flight(Some(1), 64, 64);
+        same(&peer.lacks_slots(&alone, &[], prompt), &false)?;
+        same(
+            &peer.lacks_slots(&alone, &[flight(Some(2), 0, 64)], prompt),
+            &false,
+        )?;
+
+        // The peer answers in turn. It sent four requests in 8 s and then refuses.
+        for turn in 1..=4 {
+            peer.measured(mebibyte, 0, start, 2 * turn * second);
+        }
+        let last = queued(start, 256);
+        same(&peer.lacks_slots(&last, &[], 8 * second + prompt), &true)?;
+        // The refusal may overtake a reply that the peer has just begun to send.
+        let sending = [queued(start, 192)];
+        same(&peer.lacks_slots(&last, &sending, 11 * second), &true)?;
+        same(&peer.lacks_slots(&last, &sending, 16 * second), &false)?;
+
+        // Answering later requests does not excuse holding an earlier one.
+        let mut held = Supply::new();
+        held.rate = Some(mebibyte);
+        held.measured(mebibyte, 0, at(1)?, 7 * second);
+        same(&held.lacks_slots(&one, &[], 8 * second), &false)
+    }
+
+    #[test]
+    fn a_timeout_bound_counts_every_request_that_may_have_arrived()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let group = CHUNK_GROUP_SIZE_BYTES;
+        let mut peer = Supply::new();
+        peer.delivered = 10 * group;
+        let failed = Flight {
+            delivered: 7 * group,
+            ..flight(Some(1), 0, 4)
+        };
+        let open = [
+            flight(Some(1), 4, 16),
+            flight(Some(2), 20, 64),
+            flight(Some(1), 84, 32),
+        ];
+        // Three groups were committed meanwhile, and 48 more may be partly here.
+        same(&peer.sent_at_most(&failed, &open), &((3 + 4 + 48) * group))
+    }
+
+    #[test]
+    fn a_refusal_restarts_the_count_towards_a_deeper_pipeline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let commit = |peer: &mut Supply| {
+            let since = peer.delivered();
+            peer.measured(1_000_000, since, Instant::now(), Duration::from_millis(100));
+            peer.admits(1, 0, 256)
+        };
+        let mut peer = rated(10_000_000);
+        for _ in 2..REGROW_AFTER {
+            commit(&mut peer);
+        }
+        peer.refused(1);
+        for turn in 1..=REGROW_AFTER {
+            same(&commit(&mut peer), &(turn == REGROW_AFTER))?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pipeline_depth_follows_evidence_and_the_request_deadline()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let full = 256 * CHUNK_GROUP_SIZE_BYTES;
+        same(&Supply::new().admits(0, 0, 256), &true)?;
+        same(&Supply::new().admits(1, full, 256), &false)?;
+        let mut fast = rated(10_000_000);
+        same(&fast.admits(3, 3 * full, 256), &true)?;
+        same(&fast.admits(4, 4 * full, 256), &false)?;
+        // The smallest request already takes this peer 26 s. A second would time out.
+        let smallest = ADAPTIVE_MIN_GROUPS * CHUNK_GROUP_SIZE_BYTES;
+        same(&rated(10_000).admits(1, smallest, 256), &false)?;
+        same(&rated(80_000).admits(1, smallest, 256), &true)?;
+        same(&rated(80_000).admits(2, 2 * smallest, 256), &false)?;
+
+        fast.refused(2);
+        same(&fast.admits(1, full, 256), &true)?;
+        same(&fast.admits(2, 2 * full, 256), &false)?;
+        for _ in 0..REGROW_AFTER {
+            fast.measured(
+                full,
+                fast.delivered,
+                Instant::now(),
+                Duration::from_millis(100),
+            );
+        }
+        same(&fast.admits(2, 2 * full, 256), &true)?;
+        fast.failed(&StreamError::Timeout, u64::MAX, Duration::ZERO);
+        same(&fast.admits(1, 0, 256), &false)
+    }
+
+    #[test]
+    fn hedge_picks_the_last_range_a_faster_source_can_win() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mebibyte = 1_048_576;
+        let opened = |peer, first, seconds| {
+            let start = Instant::now().checked_sub(Duration::from_secs(seconds));
+            start.ok_or("no earlier instant").map(|start| Flight {
+                start,
+                ..flight(Some(peer), first, 64)
+            })
+        };
+        let slow = rated(mebibyte / 4);
+        let after = Duration::from_secs(1);
+        let whole = |rate| -> Result<Supply, SwarmError> {
+            let mut supply = supply(std::iter::once(0..128).collect(), 128)?;
+            supply.rate = rate;
+            Ok(supply)
+        };
+        // One peer sends 1 MiB in 4 s and holds two requests, so 2 s and 6 s remain.
+        let queue = [opened(1, 0, 2)?, opened(1, 64, 2)?];
+        let race = |rate| -> Result<_, SwarmError> {
+            Ok(whole(rate)?.overtakes(stragglers(&queue, after, |_| Some(&slow))))
+        };
+        same(&race(Some(mebibyte))?, &Some(64..128))?;
+        // Taking 8 s, or an unknown time, does not beat a request that is on schedule.
+        same(&race(Some(mebibyte / 8))?, &None)?;
+        same(&race(None)?, &None)?;
+        // Past its schedule, even an unmeasured source may try.
+        let overdue = [opened(1, 0, 5)?];
+        let late = stragglers(&overdue, after, |_| Some(&slow));
+        same(&whole(None)?.overtakes(late), &Some(0..64))?;
+        // Neither a third copy nor a race against a request that just started.
+        let doubled = [opened(1, 0, 5)?, opened(2, 0, 5)?];
+        same(&stragglers(&doubled, after, |_| Some(&slow)).count(), &0)?;
+        let recent = [flight(Some(1), 0, 64)];
+        same(&stragglers(&recent, after, |_| Some(&slow)).count(), &0)
+    }
+
+    #[test]
+    fn far_end_selection_does_not_skip_free_work_above_a_flight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let gaps = make_gaps(&[(0, 1000)], 0..0, 1000);
+        let options = Options {
+            participants: 2,
+            ..Options::default()
+        };
+        let mut flights = vec![flight(Some(1), 700, 50)];
+        same(&gaps.for_origin(&flights, options, false), &Some(750..1000))?;
+        flights.push(flight(Some(2), 750, 250));
+        same(&gaps.for_origin(&flights, options, false), &Some(444..700))?;
+        flights.push(flight(Some(3), 0, 256));
+        flights.push(flight(Some(4), 256, 200));
+        same(&gaps.for_origin(&flights, options, false), &Some(456..700))
     }
 
     #[test]

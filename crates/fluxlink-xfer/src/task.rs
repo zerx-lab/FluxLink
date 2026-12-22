@@ -312,12 +312,9 @@ impl<'a> DownloadTask<'a> {
             .into());
         }
         // Later publication and cleanup must not follow a change of working directory.
-        let (staging_path, destination_path) = if staging_path.is_relative() {
-            let cwd = std::env::current_dir()?;
-            (cwd.join(staging_path), cwd.join(destination_path))
-        } else {
-            (staging_path, destination_path)
-        };
+        // Joining the current directory would leave a Windows path like `C:file` relative.
+        let staging_path = std::path::absolute(staging_path)?;
+        let destination_path = std::path::absolute(destination_path)?;
         let len = snapshot.binding.content_id.total_bytes;
         content_tree(len)?;
         enforce_download_policy(guard, &snapshot.binding)?;
@@ -863,8 +860,7 @@ impl PartialReader {
         let id = &self.snapshot.binding.content_id;
         check_stage(&self.file, &self.path, id, &self.status)?;
         if !matches_outboard(self.outboard.as_ref(), id) {
-            stop_epoch(&self.status, Stop::LocalDataChanged);
-            return Err(XferError::LocalDataChanged);
+            return Err(stop_changed(&self.status));
         }
         self.status.borrow().check_upload()
     }
@@ -889,10 +885,7 @@ impl PartialReader {
         self.check_source()?;
         let response = match encode_staged(&self.file, self.outboard.as_ref(), request, range) {
             Ok(response) => response,
-            Err(StagedError::LocalDataChanged) => {
-                stop_epoch(&self.status, Stop::LocalDataChanged);
-                return Err(XferError::LocalDataChanged);
-            }
+            Err(StagedError::LocalDataChanged) => return Err(stop_changed(&self.status)),
             Err(StagedError::Retired(error)) => {
                 self.retired.store(true, Ordering::Release);
                 return Err(error);
@@ -903,6 +896,14 @@ impl PartialReader {
     }
 }
 
+// Publication and removal also take the stage away from a reader. Whatever ended
+// the epoch first is the cause to report, not the change it left behind.
+fn stop_changed(status: &watch::Sender<Status>) -> XferError {
+    stop_epoch(status, Stop::LocalDataChanged);
+    let checked = status.borrow().check_upload();
+    checked.err().unwrap_or(XferError::LocalDataChanged)
+}
+
 fn check_stage(
     staged: &File,
     path: &Path,
@@ -910,8 +911,7 @@ fn check_stage(
     status: &watch::Sender<Status>,
 ) -> Result<(), XferError> {
     if !stage_metadata(staged, path).is_ok_and(|meta| meta.len() == id.total_bytes) {
-        stop_epoch(status, Stop::LocalDataChanged);
-        return Err(XferError::LocalDataChanged);
+        return Err(stop_changed(status));
     }
     Ok(())
 }
@@ -966,9 +966,79 @@ fn partial_policy_revocation_wins_at_the_rename_boundary() -> Result<(), Box<dyn
     Ok(())
 }
 
+#[test]
+fn a_reader_that_loses_the_stage_reports_why_the_epoch_ended()
+-> Result<(), Box<dyn std::error::Error>> {
+    // A seed passed its status check, then the task published or was discarded
+    // before the seed looked at the path. The bytes never changed.
+    let file = File::open(std::env::current_exe()?)?;
+    let id = ContentId {
+        blake3_root_hash: [0; 32],
+        total_bytes: file.metadata()?.len(),
+    };
+    for (stop, expected) in [
+        (None, XferError::Unavailable),
+        (Some(Stop::Published), XferError::Published),
+        (Some(Stop::Abandoned), XferError::StaleRange),
+    ] {
+        let status = watch::Sender::new(Status {
+            finalizing: true,
+            stop,
+        });
+        assert_eq!(
+            check_stage(&file, Path::new(""), &id, &status),
+            Err(expected)
+        );
+    }
+    let live = watch::Sender::new(Status::default());
+    assert_eq!(
+        check_stage(&file, Path::new(""), &id, &live),
+        Err(XferError::LocalDataChanged)
+    );
+    Ok(())
+}
+
+#[cfg(any(test, not(unix)))]
+type Stamp = (u64, std::time::SystemTime);
+
+// Without a stable file identity, compare length and modification time. A seed checks
+// the stage while the task commits to it, so the time can advance between two samples.
+// Sampling the open handle on both sides of the entry bounds what the same file can show.
+#[cfg(any(test, not(unix)))]
+fn same_stage(before: Stamp, entry: Stamp, after: Stamp) -> bool {
+    // A wall clock stepping back during the commit reverses the order of the samples.
+    let times = before.1.min(after.1)..=before.1.max(after.1);
+    entry.0 == before.0 && entry.0 == after.0 && times.contains(&entry.1)
+}
+
+#[test]
+fn a_commit_during_the_identity_check_is_not_a_replaced_stage()
+-> Result<(), Box<dyn std::error::Error>> {
+    let at = |seconds| {
+        std::time::UNIX_EPOCH
+            .checked_add(std::time::Duration::from_secs(seconds))
+            .ok_or("time out of range")
+    };
+    let (before, during, after) = ((9, at(10)?), (9, at(20)?), (9, at(30)?));
+    assert!(same_stage(before, before, before));
+    // The commit lands before the entry, after it, or on both sides of it.
+    assert!(same_stage(before, after, after));
+    assert!(same_stage(before, before, after));
+    assert!(same_stage(before, during, after));
+    assert!(!same_stage(before, (9, at(31)?), after));
+    assert!(!same_stage(before, (9, at(9)?), after));
+    assert!(!same_stage(before, (8, during.1), after));
+    assert!(!same_stage(before, during, (10, after.1)));
+    Ok(())
+}
+
 // The host owns the private directory. Reject observable changes of the staging
 // entry, including a symlink substituted for the path we are about to rename.
 fn stage_metadata(staged: &File, path: &Path) -> Result<Metadata, XferError> {
+    #[cfg(not(unix))]
+    let stamp = |meta: &Metadata| Ok::<Stamp, io::Error>((meta.len(), meta.modified()?));
+    #[cfg(not(unix))]
+    let before = stamp(&staged.metadata()?)?;
     let entry = path.symlink_metadata()?;
     if !entry.is_file() {
         return Err(XferError::FinalRootMismatch);
@@ -983,7 +1053,7 @@ fn stage_metadata(staged: &File, path: &Path) -> Result<Metadata, XferError> {
         }
     }
     #[cfg(not(unix))]
-    if entry.len() != handle.len() || entry.modified()? != handle.modified()? {
+    if !same_stage(before, stamp(&entry)?, stamp(&handle)?) {
         return Err(XferError::FinalRootMismatch);
     }
     Ok(handle)

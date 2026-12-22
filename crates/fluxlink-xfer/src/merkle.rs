@@ -83,6 +83,9 @@ pub(crate) fn matches_outboard(outboard: &dyn Outboard, id: &ContentId) -> bool 
 struct BoundIndex<'a> {
     id: &'a ContentId,
     source: &'a dyn Outboard,
+    // Reported when the index itself ends early. The encoder merges index and data
+    // errors, and only a short data file proves that the staged bytes changed.
+    short_index: io::ErrorKind,
 }
 
 impl Outboard for BoundIndex<'_> {
@@ -95,7 +98,13 @@ impl Outboard for BoundIndex<'_> {
     }
 
     fn load(&self, node: TreeNode) -> io::Result<Option<(Hash, Hash)>> {
-        self.source.load(node)
+        self.source.load(node).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                io::Error::new(self.short_index, error)
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -114,6 +123,7 @@ pub(crate) fn encode_staged(
     let index = BoundIndex {
         id: &request.content_id,
         source,
+        short_index: io::ErrorKind::InvalidData,
     };
     encode_response_staged(file, &index, range, capacity)
 }
@@ -246,10 +256,14 @@ fn verify_response(
     if received != len {
         return Err(XferError::TruncatedResponse);
     }
-    if input.read(&mut [0u8; 1])? != 0 {
-        return Err(XferError::TrailingResponse);
+    loop {
+        match input.read(&mut [0u8; 1]) {
+            Ok(0) => return Ok(()),
+            Ok(_) => return Err(XferError::TrailingResponse),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error.into()),
+        }
     }
-    Ok(())
 }
 
 fn decode_error(error: DecodeError) -> XferError {
@@ -282,6 +296,7 @@ pub(crate) fn verify_raw_range(
     let index = BoundIndex {
         id: &req.content_id,
         source: outboard,
+        short_index: io::ErrorKind::UnexpectedEof,
     };
     match encode_ranges_validated(data, index, &chunk_ranges, io::sink()) {
         Ok(()) => Ok(()),
@@ -312,6 +327,49 @@ impl ReadAt for RangeData<'_> {
 mod tests {
     use super::{compute_outboard, decode_and_verify_range, encode_validated_range};
     use crate::{RangeRequest, XferError};
+
+    #[test]
+    fn damage_anywhere_in_a_response_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let data: Vec<u8> = (0..=250).cycle().take(100_000).collect();
+        let (content_id, outboard) = compute_outboard(&data)?;
+        let req = RangeRequest {
+            content_id,
+            start_group: 2,
+            group_count: 3,
+            omit_proof: false,
+        };
+        let wire = encode_validated_range(&data, &outboard, &req)?;
+        decode_and_verify_range(&wire, &req)?;
+        // Every proof byte before the first leaf, then a sample of the rest.
+        for at in (0..192).chain((192..wire.len()).step_by(211)) {
+            let mut flipped = wire.to_vec();
+            *flipped.get_mut(at).ok_or("offset")? ^= 1;
+            let mut shortened = wire.to_vec();
+            shortened.remove(at);
+            let mut lengthened = wire.to_vec();
+            lengthened.insert(at, 0);
+            let truncated = wire.get(..at).ok_or("prefix")?;
+            for damaged in [&flipped, &shortened, &lengthened, truncated] {
+                assert!(
+                    decode_and_verify_range(damaged, &req).is_err(),
+                    "damage at byte {at} was accepted"
+                );
+            }
+        }
+
+        // An accepted request must mean exactly the bytes that were sent.
+        let request = req.encode();
+        for at in 0..request.len() {
+            for value in 0..=u8::MAX {
+                let mut bytes = request;
+                *bytes.get_mut(at).ok_or("offset")? = value;
+                if let Ok(decoded) = RangeRequest::decode(&bytes) {
+                    assert_eq!(decoded.encode(), bytes);
+                }
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn trailing_range_rejects_mutation_bad_proof_and_inexact_framing()

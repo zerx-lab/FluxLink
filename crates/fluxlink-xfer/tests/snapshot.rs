@@ -201,6 +201,56 @@ fn peer_and_origin_publish_once_with_cancellation_and_overlapping_hedges()
     Ok(())
 }
 
+// Interrupts the first read after the payload, where only the end-of-input check remains.
+struct InterruptedAtEnd<'a> {
+    data: &'a [u8],
+    interrupted: bool,
+}
+
+impl Read for InterruptedAtEnd<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.data.is_empty() && !self.interrupted {
+            self.interrupted = true;
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        self.data.read(buffer)
+    }
+}
+
+#[test]
+fn an_interrupted_end_check_keeps_a_verified_range() -> Result<(), Box<dyn std::error::Error>> {
+    let scratch = Scratch::new()?;
+    let data = vec![0x2A; GROUP + 3];
+    let (id, outboard) = compute_outboard(&data)?;
+    let snapshot = snapshot(id, 1);
+    let policy = MappingPolicy::new(snapshot.binding.mapping_id);
+    let mut task = DownloadTask::create(
+        snapshot,
+        RootTrust::AuthenticatedRoot,
+        &policy,
+        scratch.file("stage"),
+        scratch.file("published"),
+    )?;
+    let lease = task.begin_range(0, 2)?;
+    let wire = encode_validated_range(&data, &outboard, lease.request())?;
+    let mut trailing = wire.to_vec();
+    trailing.push(0);
+    let extra = task.begin_range(0, 2)?;
+    let reader = |data| InterruptedAtEnd {
+        data,
+        interrupted: false,
+    };
+    assert_eq!(
+        task.commit_peer_reader(&extra, &snapshot.binding, reader(&trailing)),
+        Err(XferError::TrailingResponse)
+    );
+    let committed = task.commit_peer_reader(&lease, &snapshot.binding, reader(&wire))?;
+    assert_eq!((committed.start_group, committed.group_count), (0, 2));
+    task.publish()?;
+    assert_eq!(fs::read(scratch.file("published"))?, data);
+    Ok(())
+}
+
 #[test]
 fn dropped_and_cancelled_leases_release_exactly_one_slot() -> Result<(), Box<dyn std::error::Error>>
 {

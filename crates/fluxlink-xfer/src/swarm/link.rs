@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use fluxlink_path::native::NativeSession;
@@ -23,6 +23,7 @@ pub struct Exchange<'s> {
     pub(super) direct: bool,
     received: AtomicU64,
     sent: AtomicU64,
+    changed: AtomicBool,
     receipt: TransferReceipt,
 }
 
@@ -59,6 +60,7 @@ impl<'s> Exchange<'s> {
             direct: session.route()? == ConnectionPath::Direct,
             received: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            changed: AtomicBool::new(false),
             receipt: TransferReceipt {
                 audit_trace_id: p.audit_trace_id,
                 ticket_id: p.ticket_id,
@@ -79,8 +81,19 @@ impl<'s> Exchange<'s> {
     }
 
     /// Serve one verified local range. This never counts proof or framing bytes.
+    /// A staged file that no longer matches its proof is reported to the sink once.
     pub async fn serve(&self, seed: Arc<PartialSeed<'_>>) -> Result<RangeRequest, StreamError> {
-        let request = serve_partial_range(self.session, seed).await?;
+        let request = serve_partial_range(self.session, seed)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, StreamError::Xfer(XferError::LocalDataChanged))
+                    && !self.changed.swap(true, Ordering::Relaxed)
+                {
+                    self.emit(ObservabilityEventKind::LocalDataChanged {
+                        content_id: self.binding.content_id,
+                    });
+                }
+            })?;
         let range = request.byte_range()?;
         add_bytes(&self.sent, range.end.saturating_sub(range.start));
         Ok(request)
