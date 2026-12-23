@@ -1,0 +1,83 @@
+name: Fuzz
+
+on:
+  pull_request:
+    paths:
+      - "fuzz/**"
+      - ".github/workflows/fuzz.yml"
+      - "crates/fluxlink-proto/**"
+      - "crates/fluxlink-relay/**"
+      - "crates/fluxlink-sock/src/demux.rs"
+      - "crates/fluxlink-path/src/ports.rs"
+      - "crates/fluxlink-xfer/src/merkle.rs"
+      - "crates/fluxlink-xfer/src/range.rs"
+  schedule:
+    - cron: "17 2 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # libFuzzer needs nightly. Pinned like the tools, so that upgrades are explicit.
+  RUST_TOOLCHAIN: nightly-2026-12-13
+  CARGO_FUZZ_VERSION: "0.13.2"
+  # Ten targets share 24 hours. A pull request only gets a smoke run.
+  FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && 60 || 8640 }}
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        # `max_len` is in bytes: the largest valid input, or enough for every structure.
+        include:
+          - { target: wire_frames, max_len: 1300 }
+          - { target: signed_ticket, max_len: 1024 }
+          - { target: policy_envelope, max_len: 4096 }
+          - { target: signed_receipt, max_len: 512 }
+          - { target: classification, max_len: 40960 }
+          - { target: range_request, max_len: 64 }
+          - { target: range_response, max_len: 256 }
+          - { target: relay_table, max_len: 520 }
+          - { target: replay_window, max_len: 512 }
+          - { target: ssdp_location, max_len: 256 }
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    # The long run takes 144 minutes plus the build, within GitHub's six-hour job limit.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 30 || 180 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - name: Generate the seed corpus
+        run: cargo run --locked --manifest-path fuzz/Cargo.toml --example seeds
+      - name: Fuzz
+        env:
+          TARGET: ${{ matrix.target }}
+          MAX_LEN: ${{ matrix.max_len }}
+        run: >
+          cargo fuzz run "$TARGET" --
+          -max_total_time="$FUZZ_SECONDS"
+          -max_len="$MAX_LEN"
+          -rss_limit_mb=2048
+          -malloc_limit_mb=256
+          -timeout=10
+          -print_final_stats=1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure()
+        with:
+          name: fuzz-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore

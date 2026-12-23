@@ -1,0 +1,108 @@
+[package]
+name = "fluxlink-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "cargo-fuzz targets for the FluxLink parsers. Development only, never shipped."
+
+[package.metadata]
+cargo-fuzz = true
+
+# An independent workspace with its own lock file. The root workspace, its licence whitelist
+# and `cargo deny check` never see this crate or its dependencies.
+[workspace]
+
+[dependencies]
+# Licence: (MIT OR Apache-2.0) AND NCSA, because it bundles LLVM's libFuzzer. NCSA is not in the
+# whitelist of the root deny.toml and must stay out of every crate that ships.
+libfuzzer-sys = "0.4.13"
+# Same version and features as the root workspace.
+ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "zeroize"] }
+fluxlink-path = { path = "../crates/fluxlink-path" }
+fluxlink-proto = { path = "../crates/fluxlink-proto" }
+fluxlink-relay = { path = "../crates/fluxlink-relay" }
+fluxlink-sock = { path = "../crates/fluxlink-sock" }
+fluxlink-xfer = { path = "../crates/fluxlink-xfer" }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+
+[lib]
+test = false
+doctest = false
+
+[profile.release]
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+
+[[bin]]
+name = "wire_frames"
+path = "fuzz_targets/wire_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed_ticket"
+path = "fuzz_targets/signed_ticket.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "policy_envelope"
+path = "fuzz_targets/policy_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "signed_receipt"
+path = "fuzz_targets/signed_receipt.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "classification"
+path = "fuzz_targets/classification.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "range_request"
+path = "fuzz_targets/range_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "range_response"
+path = "fuzz_targets/range_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_table"
+path = "fuzz_targets/relay_table.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_window"
+path = "fuzz_targets/replay_window.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ssdp_location"
+path = "fuzz_targets/ssdp_location.rs"
+test = false
+doc = false
+bench = false
