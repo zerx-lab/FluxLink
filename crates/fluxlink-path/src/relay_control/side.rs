@@ -24,6 +24,29 @@ struct Lane {
     socket: Box<dyn AsyncUdpSocket>,
     /// The peer, in the address family of `socket`.
     remote: SocketAddr,
+    /// A QUIC path uses the socket and closes it at its own end.
+    claimed: bool,
+}
+
+/// Closes the socket when dropped, unless a path has [claimed](Side::claim) it.
+pub(crate) struct Attached<'a> {
+    side: &'a Side,
+    peer: SocketAddr,
+}
+
+impl Attached<'_> {
+    /// The peer's new address within the session's endpoint. It is never used again, so
+    /// packets of an old path cannot reach a new socket.
+    pub(crate) const fn peer(&self) -> SocketAddr {
+        self.peer
+    }
+}
+
+impl Drop for Attached<'_> {
+    fn drop(&mut self) {
+        self.side
+            .close(|lane| address(lane.slot) == self.peer && !lane.claimed);
+    }
 }
 
 #[derive(Default)]
@@ -57,9 +80,12 @@ impl Side {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Replaces the current socket. Returns the peer's new address within the session's
-    /// endpoint. It is never used again, so packets of an old path cannot reach a new socket.
-    pub(crate) fn attach(&self, socket: Box<dyn AsyncUdpSocket>, remote: SocketAddr) -> SocketAddr {
+    /// Replaces the current socket.
+    pub(crate) fn attach(
+        &self,
+        socket: Box<dyn AsyncUdpSocket>,
+        remote: SocketAddr,
+    ) -> Attached<'_> {
         let slot = self
             .attached
             .fetch_add(1, Ordering::Relaxed)
@@ -69,29 +95,38 @@ impl Side {
             slot,
             socket,
             remote,
+            claimed: false,
         });
         self.current.store(slot, Ordering::Release);
         if let Some(waker) = state.waker.take() {
             waker.wake();
         }
-        address(slot)
+        Attached {
+            side: self,
+            peer: address(slot),
+        }
     }
 
     /// Closes the socket of `peer`, unless another one has replaced it.
     pub(crate) fn detach(&self, peer: SocketAddr) {
+        self.close(|lane| address(lane.slot) == peer);
+    }
+
+    fn close(&self, which: impl Fn(&Lane) -> bool) {
         let mut state = self.lock();
-        if state
-            .lane
-            .take_if(|lane| address(lane.slot) == peer)
-            .is_some()
-        {
+        if state.lane.take_if(|lane| which(lane)).is_some() {
             self.current.store(0, Ordering::Release);
         }
     }
 
-    pub(crate) fn is_current(&self, peer: SocketAddr) -> bool {
-        let slot = self.current.load(Ordering::Acquire);
-        slot != 0 && address(slot) == peer
+    /// Leaves the socket of `peer` to the caller, who has to [detach](Self::detach) it.
+    /// `false` if it is closed or belongs to another address.
+    pub(crate) fn claim(&self, peer: SocketAddr) -> bool {
+        let mut state = self.lock();
+        let lane = state.lane.as_mut();
+        lane.filter(|lane| address(lane.slot) == peer)
+            .map(|lane| lane.claimed = true)
+            .is_some()
     }
 
     /// Like [`AsyncUdpSocket::poll_recv`], with the virtual source address. `keep` filters one
@@ -193,5 +228,49 @@ impl SideSender {
             }
             _ => Poll::Ready(Ok(())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    use super::*;
+
+    type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn socket() -> Test<(Box<dyn AsyncUdpSocket>, SocketAddr)> {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let address = socket.local_addr()?;
+        let runtime = noq::default_runtime().ok_or("no runtime")?;
+        Ok((runtime.wrap_udp_socket(socket)?, address))
+    }
+
+    #[tokio::test]
+    async fn a_socket_without_a_path_closes_with_its_guard() -> Test {
+        let side = Side::default();
+        let (unused, address) = socket()?;
+        let attached = side.attach(unused, "192.0.2.1:9".parse()?);
+        let peer = attached.peer();
+        assert!(UdpSocket::bind(address).is_err());
+        drop(attached);
+        assert!(UdpSocket::bind(address).is_ok());
+        // The path may be reported only now.
+        assert!(!side.claim(peer));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_claimed_socket_stays_until_it_is_detached() -> Test {
+        let side = Side::default();
+        let (used, address) = socket()?;
+        let attached = side.attach(used, "192.0.2.1:9".parse()?);
+        let peer = attached.peer();
+        assert!(side.claim(peer));
+        drop(attached);
+        assert!(UdpSocket::bind(address).is_err());
+        side.detach(peer);
+        assert!(UdpSocket::bind(address).is_ok());
+        Ok(())
     }
 }

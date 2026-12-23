@@ -17,6 +17,7 @@ pub mod events;
 pub mod mux;
 pub mod nat64;
 pub mod nat_probe;
+pub mod nat_traversal;
 pub mod native;
 #[cfg(feature = "portmap")]
 pub mod portmap;
@@ -40,11 +41,12 @@ pub use fluxlink_proto::{PolicyDecision, PolicyGuard};
 pub use nat_probe::{
     NatProbeConfig, NatProbeError, NatProbeObserver, collect_nat_profile, observe_external_address,
 };
+pub use nat_traversal::{LocalBinding, NatTraversal, NatTraversalConfig};
 pub use nat64::{
     Ipv4Route, Nat64Error, Nat64Resolver, SystemResolver, add_nat64_candidates,
     discover_nat64_prefixes,
 };
-pub use native::{ExternalPorts, Pairing, Traversal, TraversalPlan};
+pub use native::{ExternalPorts, Pairing, Traversal, TraversalPlan, TraversalState};
 #[cfg(feature = "portmap")]
 pub use portmap::{ActiveLeases, GatewayPortMapper, PortMapDiscoveryConfig, PortMapError};
 pub use ports::{

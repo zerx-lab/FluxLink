@@ -129,7 +129,7 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 
 在面向多宿主的 FluxLink P2P 社区中，必须诚实、清晰地划分两类信息边界（完整五张台账与审计模型见 [`docs/07 §3`](07-community-governance-and-protocol-extensibility.md)）：
 
-1. **面向陌生对端（P2P 数据面）最小暴露**：对端间始终采用端到端 TLS 1.3 RPK 加密，只交互授权后的 `content_id` 与字节区间，不向陌生对端暴露私密 URL、本地路径或账号信息（直连必然向持票对端暴露公网 IP，与 BitTorrent 相同）。
+1. **面向陌生对端（P2P 数据面）最小暴露**：对端间始终采用端到端 TLS 1.3 RPK 加密，只交互授权后的 `content_id` 与字节区间，不向陌生对端暴露私密 URL、本地路径或账号信息（直连必然向持票对端暴露公网 IP，与 BitTorrent 相同）。宿主设置 `PeerConnConfig::traversal` 后，持票对端还能得知本机 NAT 的映射、过滤和端口分配类型、最新外部端口，以及本机是否正与他人打洞。其中的端口块可能长期不变，可用于关联同一用户。此项默认关闭，详见 [08](08-relay-coordinated-traversal.md)。
 2. **面向社区控制与治理面全量可管可查**：为了实现内容可控、可观与合规追责，加入公共社区加速池的客户端（含 FluxDown 作为首个旗舰宿主）必须与社区控制面交换以下可审计信息：
    - 做种节点宣告其持有的 `content_id`、NAT 画像与宿主 `app_id`；
    - 下载节点查询多协议 `ResourceKey` 并获取带 `audit_trace_id` 的 `SignedTicket`；

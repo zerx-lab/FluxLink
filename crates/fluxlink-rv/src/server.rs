@@ -11,7 +11,9 @@ use fluxlink_path::PathError;
 use fluxlink_path::mux::multiplex;
 use fluxlink_path::nat_probe::{PROBE, ProbeMode};
 use fluxlink_path::native::{NativeError, SessionGuards};
-use fluxlink_path::relay_control::{ATTACH, AddressChallenge, HopKeys, MAX_ATTACH, MOVED, RENEW};
+use fluxlink_path::relay_control::{
+    ATTACH, AddressChallenge, HopKeys, MAX_ATTACH, MOVED, PEER, PeerAddress, RENEW,
+};
 use fluxlink_path::rendezvous::{OBSERVER_TIMEOUT, REGISTER};
 use fluxlink_path::rpk::{Identity, authenticated_peer};
 use fluxlink_path::{ConnectionPath, build_endpoint_config, build_transport_config};
@@ -21,8 +23,8 @@ use fluxlink_proto::wire::FRAME_NAT_PROBE;
 use fluxlink_relay::{AuditSink, RelayError, RelaySessionId};
 use fluxlink_sock::MappedAddr;
 use noq::{
-    AsyncUdpSocket, Connection, Endpoint, Incoming, PathId, RecvStream, SendStream, VarInt,
-    WriteError,
+    AsyncUdpSocket, Connection, Endpoint, Incoming, PathId, ReadError, ReadExactError,
+    ReadToEndError, RecvStream, SendStream, VarInt, WriteError,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
@@ -675,6 +677,7 @@ async fn relay(
     ticket: SignedTicket,
 ) -> Result<(), ServiceError> {
     let mut key = [0; 32];
+    let may_punch = ticket.payload.punch_budget != 0;
     let (registration, grant) =
         Registration::begin(&shared.registry, peer, addr, ticket, now, |ticket| {
             let keys = HopKeys::derive(connection, ticket)?;
@@ -715,6 +718,7 @@ async fn relay(
         id: grant.id,
         peer,
         key,
+        may_punch,
         generation: 0,
     };
     loop {
@@ -739,6 +743,18 @@ async fn relay(
     }
 }
 
+/// The remaining bytes of a request, or `None` if the peer has reset it.
+async fn rest(receive: &mut RecvStream, limit: usize) -> Result<Option<Vec<u8>>, ServiceError> {
+    match timeout(HANDSHAKE_TIMEOUT, receive.read_to_end(limit))
+        .await
+        .map_err(|_| ServiceError::Timeout)?
+    {
+        Ok(message) => Ok(Some(message)),
+        Err(ReadToEndError::Read(ReadError::Reset(_))) => Ok(None),
+        Err(_) => Err(ServiceError::InvalidCommand),
+    }
+}
+
 /// One peer of a running session.
 struct Attached<'a> {
     connection: &'a Connection,
@@ -747,44 +763,69 @@ struct Attached<'a> {
     id: RelaySessionId,
     peer: PeerId,
     key: [u8; 32],
+    /// Whether the ticket of the attach has a punch budget. A renewal does not change this.
+    may_punch: bool,
     /// Counts the addresses of this peer's hop.
     generation: u64,
 }
 
 impl Attached<'_> {
-    /// Serve one request. Only a malformed one is an error that ends the session.
+    /// Serve one request. Only a malformed one is an error that ends the session. One that
+    /// the peer resets has been given up.
     async fn serve(
         &mut self,
         mut send: SendStream,
         mut receive: RecvStream,
     ) -> Result<(), ServiceError> {
         let mut kind = [0];
-        timeout(HANDSHAKE_TIMEOUT, receive.read_exact(&mut kind))
+        match timeout(HANDSHAKE_TIMEOUT, receive.read_exact(&mut kind))
             .await
             .map_err(|_| ServiceError::Timeout)?
-            .map_err(|_| ServiceError::InvalidCommand)?;
+        {
+            Ok(()) => {}
+            Err(ReadExactError::ReadError(ReadError::Reset(_))) => return Ok(()),
+            Err(_) => return Err(ServiceError::InvalidCommand),
+        }
         let result = match kind {
             [RENEW] => {
-                let ticket = timeout(HANDSHAKE_TIMEOUT, receive.read_to_end(MAX_ATTACH))
-                    .await
-                    .map_err(|_| ServiceError::Timeout)?
-                    .map_err(|_| ServiceError::InvalidCommand)?;
+                let Some(ticket) = rest(&mut receive, MAX_ATTACH).await? else {
+                    return Ok(());
+                };
                 let ticket = SignedTicket::decode(&ticket)?;
                 if permits(&ticket, self.address()?) {
-                    self.registration.renew(self.id, self.peer, &ticket, now)
+                    self.registration
+                        .renew(self.id, self.peer, &ticket, now)
+                        .map(|()| None)
                 } else {
                     Err(ServiceError::Rejected)
                 }
             }
-            [MOVED] => self.confirm_address(&mut receive).await,
+            [MOVED] => self.confirm_address(&mut receive).await.map(|()| None),
+            [PEER] => {
+                if rest(&mut receive, 0).await?.is_none() {
+                    return Ok(());
+                }
+                self.peer_address()
+                    .map(|address| Some(PeerAddress(address).encode()))
+            }
             _ => return Err(ServiceError::Rejected),
         };
-        let refusal = result.err().map(|error| close_code(&error));
+        let refusal = result
+            .as_ref()
+            .err()
+            .map(|error| close_code(error).to_be_bytes());
+        let response = match (&refusal, &result) {
+            (Some(code), _) => code.as_slice(),
+            (None, Ok(Some(address))) => address.as_slice(),
+            (None, _) => &[0; 4],
+        };
         let answered = timeout(HANDSHAKE_TIMEOUT, async {
-            send.write_all(&refusal.unwrap_or(0).to_be_bytes())
-                .await
-                .map_err(|_| ServiceError::Transport)?;
-            send.finish().map_err(|_| ServiceError::Transport)
+            match send.write_all(response).await {
+                Ok(()) => send.finish().map_err(|_| ServiceError::Transport),
+                // The peer dropped this request, not its session.
+                Err(WriteError::Stopped(_)) => Ok(()),
+                Err(_) => Err(ServiceError::Transport),
+            }
         })
         .await
         .map_err(|_| ServiceError::Timeout)?;
@@ -802,6 +843,19 @@ impl Attached<'_> {
             .path(PathId::ZERO)
             .and_then(|path| path.remote_address().ok())
             .ok_or(ServiceError::Unavailable)
+    }
+
+    /// The validated address of the other peer, for a direct path.
+    fn peer_address(&self) -> Result<SocketAddr, ServiceError> {
+        if !self.may_punch {
+            return Err(ServiceError::Rejected);
+        }
+        let addr = self.registration.peer_address(self.id, self.peer, now)?;
+        // A tunnel's address means nothing outside this process.
+        if MappedAddr::is_in_mapped_prefix(addr) {
+            return Err(ServiceError::Rejected);
+        }
+        Ok(addr)
     }
 
     /// Sends relayed data to the connection's current address once the peer has shown that

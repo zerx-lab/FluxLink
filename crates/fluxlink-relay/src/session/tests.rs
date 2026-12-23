@@ -128,6 +128,42 @@ fn direct_grants_cannot_activate_or_attach_to_a_relay() -> Result<(), Box<dyn st
 }
 
 #[test]
+fn each_hop_learns_only_the_confirmed_address_of_the_other()
+-> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let mut table = table(&signer, 1)?;
+    let (a, b) = table.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
+    assert_eq!(table.other_hop_address(a, A)?, ADDRESS_B);
+    assert_eq!(table.other_hop_address(b, B)?, ADDRESS_A);
+    for (id, peer) in [(a, B), (b, A), (a, PeerId([9; 32]))] {
+        assert_eq!(
+            table.other_hop_address(id, peer),
+            Err(RelayError::Unauthorized)
+        );
+    }
+
+    // An authentic frame from a new address proves nothing about that address.
+    let rebound = "127.0.0.1:20002".parse()?;
+    let packet = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[192; 1200])?;
+    assert_eq!(
+        table.route_datagram(&packet, rebound, 1500),
+        Err(RelayError::UnconfirmedAddress)
+    );
+    assert_eq!(table.other_hop_address(b, B)?, ADDRESS_A);
+    table.confirm_control_path(a, A, rebound, 1, 1500)?;
+    assert_eq!(table.other_hop_address(b, B)?, rebound);
+    assert_eq!(table.other_hop_address(a, A)?, ADDRESS_B);
+
+    table.close(a);
+    assert_eq!(
+        table.other_hop_address(b, B),
+        Err(RelayError::UnknownSession { session_id: b.0 })
+    );
+    Ok(())
+}
+
+#[test]
 fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
 -> Result<(), Box<dyn std::error::Error>> {
     let signer = SigningKey::from_bytes(&[7; 32]);

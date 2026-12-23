@@ -12,12 +12,13 @@ use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEventKind, SessionCloseReason, SessionPath};
 use fluxlink_proto::ticket::{SignedTicket, TicketId};
 use noq::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt};
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep_until, timeout};
 
+use super::coordinate::{self, Signal, TraversalState};
 use super::{
-    NativeError, RelayLink, SessionGuards, StreamPair, TICKET_LIMIT, application_code,
+    Message, NativeError, RelayLink, SessionGuards, StreamPair, TICKET_LIMIT, application_code,
     close_denied, denial_code, relay_end, unix_time, upgrade,
 };
 use crate::authorization::deny;
@@ -30,7 +31,7 @@ const RENEW: u8 = 1;
 /// Prefix of the answer: ticket ID, then a big-endian `u32` with zero or the refusal code.
 const RENEWED: u8 = 2;
 const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
-/// Pause after a refusal. It bounds the signature checks that a peer can cause.
+/// From a refusal to the next renewal. It bounds the signature checks that a peer can cause.
 const RENEW_BACKOFF: Duration = Duration::from_secs(1);
 
 pub(super) struct Live {
@@ -48,8 +49,20 @@ pub(super) struct Live {
     unanswered: Mutex<Option<(TicketId, oneshot::Sender<u32>)>>,
     pub(super) network_changed: Notify,
     pub(super) path_changed: Notify,
-    /// Admits one traversal at a time.
+    /// Admits one traversal of the host at a time.
     pub(super) traversing: tokio::sync::Mutex<()>,
+    /// The automatic search leaves the NAT alone during a coordinated one.
+    pub(super) paused: AtomicBool,
+    pub(super) moves: watch::Sender<Moves>,
+    signals: mpsc::Sender<Signal>,
+    pub(super) traversal: watch::Sender<TraversalState>,
+}
+
+/// Counts the network changes of both sides since the session began.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct Moves {
+    pub(super) own: u32,
+    pub(super) peer: u32,
 }
 
 impl Live {
@@ -247,17 +260,17 @@ impl Live {
         self.install(&current, &next)
     }
 
-    async fn send_control(&self, kind: u8, body: Bytes) -> Result<(), NativeError> {
-        let mut send = self.connection.open_uni().await?;
+    pub(super) async fn send_control(&self, kind: u8, body: Bytes) -> Result<(), NativeError> {
+        let mut send = Message::new(self.connection.open_uni().await?);
         send.write_all(&[kind]).await?;
         send.write_chunk(body).await?;
-        send.finish()?;
-        Ok(())
+        send.finish()
     }
 
     /// Serves the peer's control streams until the connection closes. An error is a protocol
     /// violation. A refused renewal is not: the session stays on its ticket.
     async fn serve_control(&self) -> Result<(), NativeError> {
+        let mut refused_until: Option<Instant> = None;
         loop {
             let Ok(mut recv) = self.connection.accept_uni().await else {
                 self.connection.closed().await;
@@ -271,6 +284,9 @@ impl Live {
             };
             match message.split_first() {
                 Some((&RENEW, body)) => {
+                    if let Some(until) = refused_until.take() {
+                        sleep_until(until).await;
+                    }
                     let ticket = SignedTicket::decode(body)?;
                     let id = ticket.payload.ticket_id;
                     let refusal = self
@@ -280,13 +296,20 @@ impl Live {
                     let mut answer = Vec::with_capacity(20);
                     answer.extend_from_slice(&id.0);
                     answer.extend_from_slice(&refusal.unwrap_or(0).to_be_bytes());
-                    if self.send_control(RENEWED, answer.into()).await.is_ok() && refusal.is_some()
-                    {
-                        sleep(RENEW_BACKOFF).await;
+                    let _closed = self.send_control(RENEWED, answer.into()).await;
+                    if refusal.is_some() {
+                        refused_until = Instant::now().checked_add(RENEW_BACKOFF);
                     }
                 }
                 Some((&RENEWED, body)) => self.answered(body)?,
-                _ => return Err(NativeError::Quarantine),
+                Some((&kind, body)) => {
+                    let signal = Signal::decode(kind, body).ok_or(NativeError::Quarantine)?;
+                    // The coordinator always listens. Only a flood fills its queue.
+                    self.signals
+                        .try_send(signal)
+                        .map_err(|_| NativeError::Quarantine)?;
+                }
+                None => return Err(NativeError::Quarantine),
             }
         }
     }
@@ -310,7 +333,7 @@ impl Live {
 
     // No per-read timers. Closing the QUIC connection wakes every blocked stream and
     // DATAGRAM operation, and also stops outstanding retransmissions for idle callers.
-    async fn monitor(self: Arc<Self>) {
+    async fn monitor(self: Arc<Self>, signals: mpsc::Receiver<Signal>) {
         let mut changes = self.peer.subscribe();
         let mut serving = pin!(async {
             let switching = async {
@@ -321,6 +344,7 @@ impl Live {
             };
             tokio::select! {
                 result = self.serve_control() => result,
+                result = coordinate::run(&self, signals) => result,
                 () = switching => Ok(()),
             }
         });
@@ -422,6 +446,7 @@ impl NativeSession {
         relay: Option<RelayLink>,
         first: Option<StreamPair>,
     ) -> Self {
+        let (signals, inbox) = mpsc::channel(coordinate::INBOX);
         let live = Arc::new(Live {
             endpoint: endpoint.clone(),
             connection,
@@ -435,10 +460,14 @@ impl NativeSession {
             network_changed: Notify::new(),
             path_changed: Notify::new(),
             traversing: tokio::sync::Mutex::new(()),
+            paused: AtomicBool::new(false),
+            moves: watch::Sender::new(Moves::default()),
+            signals,
+            traversal: watch::Sender::new(TraversalState::Working),
         });
         // Before the monitor starts, which may report the end at once.
         live.report(|path| ObservabilityEventKind::SessionEstablished { path });
-        let monitor = tokio::spawn(Arc::clone(&live).monitor());
+        let monitor = tokio::spawn(Arc::clone(&live).monitor(inbox));
         Self {
             live,
             first: Mutex::new(first),
@@ -492,6 +521,15 @@ impl NativeSession {
         active
             .map(|active| active.route)
             .ok_or_else(|| PathError::StaleConnection.into())
+    }
+
+    /// What the search for a direct path by [port prediction](crate::PeerConnConfig::traversal) is
+    /// doing. With `Stopped`, a host that has other peers for the same purpose should prefer
+    /// them.
+    ///
+    /// [`PeerConnConfig::traversal`]: crate::PeerConnConfig::traversal
+    pub fn traversal(&self) -> TraversalState {
+        coordinate::state(&self.live)
     }
 
     /// Bind queued work to this session without keeping the connection alive.

@@ -447,6 +447,32 @@ pub enum SessionCloseReason {
     TransportLost,
 }
 
+/// Result of a coordinated attempt to leave the relay by predicting ports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TraversalOutcome {
+    /// The session is on a direct path.
+    Direct,
+    /// A search would hardly succeed, so none was started.
+    LowChance,
+    /// The evidence does not tell how one of the NATs assigns ports.
+    UnknownNat,
+    /// Neither side's port depends on the destination, so the automatic search has already
+    /// tried all there is.
+    NothingToGuess,
+    /// The relay does not confirm the address of one side.
+    Unattested,
+    /// The peer does not take part.
+    PeerDisabled,
+    /// The punch budget of the ticket is used up.
+    BudgetSpent,
+    /// The peer did not answer in time, or the search found no path.
+    TimedOut,
+    /// One side is occupied with other attempts.
+    Busy,
+    /// A step failed for another reason, which may pass.
+    Unavailable,
+}
+
 /// Structured lifecycle event category emitted through `ObservabilitySink`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservabilityEventKind {
@@ -478,6 +504,18 @@ pub enum ObservabilityEventKind {
         /// Name of the winning traversal strategy or ladder rung.
         strategy: String,
         /// Elapsed milliseconds until selection.
+        elapsed_ms: u32,
+    },
+    /// A coordinated attempt to leave the relay by predicting ports has ended. Reported by the
+    /// initiator of the ticket. Of successive `Busy` ends, only the first is reported.
+    TraversalFinished {
+        /// How it ended.
+        outcome: TraversalOutcome,
+        /// Modelled chance of a search in thousandths, if both NATs are known.
+        chance_permille: Option<u16>,
+        /// Searches that were started.
+        rounds: u8,
+        /// Elapsed milliseconds since the start of the attempt.
         elapsed_ms: u32,
     },
     /// The local handle of a business stream was released. May follow the `SessionClosed` of

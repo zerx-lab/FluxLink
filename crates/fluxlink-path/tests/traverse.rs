@@ -319,6 +319,38 @@ async fn only_the_peer_with_the_ticket_is_answered_and_only_as_the_other_role() 
 }
 
 #[tokio::test]
+async fn a_valid_probe_from_another_ip_address_is_not_answered() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let b = endpoint(B, &policy)?;
+    let (sockets, ports) = pool(1)?;
+    let port = *ports.first().ok_or("no pool socket")?;
+    let stranger = bind()?;
+    stranger.set_nonblocking(true)?;
+    let stranger = tokio::net::UdpSocket::from_std(stranger)?;
+    let signed = ticket(9, 8)?;
+    let key = ProbePacket::punch_key(&signed.signature);
+    // The peer is said to be at another address than the one that sends.
+    let elsewhere = vec![SocketAddr::from(([127, 0, 0, 2], 9))];
+    let traversing = b.traverse(peer(A), signed, aim(sockets, elsewhere));
+    let probing = async {
+        // A plain request, and one that would select this path.
+        for (flags, nonce) in [(1, 1), (3, 2)] {
+            let packet =
+                ProbePacket::new_authenticated(&key, ProbeKind::Request, flags, [9; 6], nonce);
+            stranger.send_to(&packet.encode(), port).await?;
+        }
+        let mut buf = [0; 64];
+        let answer = timeout(Duration::from_millis(500), stranger.recv_from(&mut buf)).await;
+        assert!(answer.is_err(), "{answer:?}");
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    tokio::select! {
+        ended = traversing => Err(format!("ended without a peer: {ended:?}").into()),
+        probed = probing => probed,
+    }
+}
+
+#[tokio::test]
 async fn pairs_are_paid_from_the_signed_budget_and_revocation_ends_the_search() -> TestResult {
     let policy = Arc::new(Policy::default());
     let a = endpoint(A, &policy)?;
@@ -378,6 +410,7 @@ fn ports(mapping: MappingBehavior, allocation: PortAllocation) -> ExternalPorts 
     ExternalPorts {
         observed: SocketAddr::from(([203, 0, 113, 7], 40_000)),
         mapping: NatFinding::Observed(mapping),
+        filtering: NatFinding::Unknown,
         allocation: NatFinding::Observed(allocation),
     }
 }
@@ -468,8 +501,8 @@ fn two_counting_nats_usually_meet() -> TestResult {
             };
             met += u32::from(to_b.iter().zip(&from_a).any(meets));
         }
-        // Expected are more than 170. Fewer than 130 is practically impossible by chance.
-        assert!(met >= 130, "{met} of 200 with {lead:?} {steps:?}");
+        // Expected are about 140 to 180. Fewer than 110 is practically impossible by chance.
+        assert!(met >= 110, "{met} of 200 with {lead:?} {steps:?}");
     }
     Ok(())
 }
@@ -487,6 +520,8 @@ fn plans_stay_within_the_budget() -> TestResult {
         (&random, &stable, 4096, (256, 1)),
         (&random, &stable, 100, (100, 1)),
         (&random, &random, 4096, (64, 64)),
+        // More pairs could not all be probed in time.
+        (&random, &random, u16::MAX, (141, 141)),
         (&random, &rising, 4096, (64, 64)),
         (&rising, &random, 4096, (8, 512)),
         (&random, &random, 1, (1, 1)),

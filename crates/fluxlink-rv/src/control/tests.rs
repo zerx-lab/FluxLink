@@ -3,14 +3,18 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
+use fluxlink_path::mux::multiplex;
 use fluxlink_path::native::{NativeEndpoint, NativeError, SessionGuards};
-use fluxlink_path::relay_control::{ATTACH, HopKeys};
+use fluxlink_path::relay_control::{
+    ATTACH, AddressChallenge, HopKeys, MOVED, PEER, PeerAddress, RENEW,
+};
 use fluxlink_path::rendezvous::{RendezvousError, rendezvous};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, ConnectionPath, PeerConnConfig, PolicyDecision, PolicyGuard, SessionAuthorizer,
-    build_endpoint_config, build_transport_config, rpk_sni_for_peer,
+    AuthDecision, ConnectionPath, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
+    SessionAuthorizer, build_endpoint_config, build_transport_config, rpk_sni_for_peer,
 };
+use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{
     ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
 };
@@ -20,8 +24,8 @@ use fluxlink_proto::ticket::{
 };
 use fluxlink_proto::wire::RelayHeader;
 use fluxlink_relay::NoopAuditSink;
-use fluxlink_sock::DefaultNetworkPolicy;
-use tokio::sync::oneshot;
+use fluxlink_sock::{DefaultNetworkPolicy, MappedAddr};
+use tokio::sync::{mpsc, oneshot};
 
 use super::{
     Activation, Command, Controller, KeyRegistration, MAX_COMMAND, RelayStatus, ServiceError,
@@ -516,10 +520,7 @@ fn replacing_an_expired_pair_wakes_only_its_controls() -> Test {
     let (_new_b, mut second) = park(&registry, 4, 2, 149, 125)?;
     for grant in retired {
         assert!(grant.ended.has_changed().is_err());
-        assert_eq!(
-            *grant.ended.borrow(),
-            Some(fluxlink_proto::AppErrorCode::PolicyDenied)
-        );
+        assert_eq!(*grant.ended.borrow(), Some(AppErrorCode::PolicyDenied));
     }
     let (_new_a, mut replacement) = park(&registry, 3, 2, 149, 125)?;
     let (to_a, to_b) = (replacement.try_recv()??, second.try_recv()??);
@@ -1012,13 +1013,12 @@ async fn abandoned_reply_keeps_the_controller_connection_usable() -> Test {
     }
 }
 
-/// Attaches like a peer, but accepts at most `window` bytes of the reply until it reads.
-async fn attach(
+/// Accepts at most `window` bytes of a reply until it is read.
+async fn connect(
     addr: SocketAddr,
     local: u8,
-    ticket: &SignedTicket,
     window: u32,
-) -> Test<(noq::Connection, noq::RecvStream)> {
+) -> Test<(noq::Endpoint, noq::Connection)> {
     let mut transport = build_transport_config(false, ConnectionPath::Direct)?;
     transport.stream_receive_window(noq::VarInt::from_u32(window));
     let tls = Identity::from_seed([local; 32])?.client_config(peer(6), transport)?;
@@ -1030,11 +1030,19 @@ async fn attach(
     )?;
     let sni = rpk_sni_for_peer(peer(6))?;
     let connection = endpoint.connect_with(tls, addr, &sni.to_str())?.await?;
+    Ok((endpoint, connection))
+}
+
+async fn send_ticket(
+    connection: &noq::Connection,
+    kind: u8,
+    ticket: &SignedTicket,
+) -> Test<noq::RecvStream> {
     let (mut send, recv) = connection.open_bi().await?;
-    send.write_all(&[ATTACH]).await?;
+    send.write_all(&[kind]).await?;
     send.write_chunk(ticket.encode()).await?;
     send.finish()?;
-    Ok((connection, recv))
+    Ok(recv)
 }
 
 #[tokio::test]
@@ -1073,11 +1081,13 @@ async fn a_departing_peer_is_not_a_refusal() -> Test {
         for id in 1..=8 {
             let ticket = ticket(id, active.instance, now, now.saturating_add(60));
             // The relay cannot finish its four-byte reply to this peer.
-            let (slow, _unread) = attach(addr, 3, &ticket, 2).await?;
+            let (_, slow) = connect(addr, 3, 2).await?;
+            let _unread = send_ticket(&slow, ATTACH, &ticket).await?;
             while admin.status().await?.pending_peers != 1 {
                 tokio::task::yield_now().await;
             }
-            let (gone, mut reply) = attach(addr, 4, &ticket, 1024).await?;
+            let (_, gone) = connect(addr, 4, 1024).await?;
+            let mut reply = send_ticket(&gone, ATTACH, &ticket).await?;
             assert_eq!(reply.read_to_end(4).await?.len(), 4);
             gone.close(noq::VarInt::from_u32(0), b"");
             let end = slow.closed().await;
@@ -1100,6 +1110,230 @@ async fn a_departing_peer_is_not_a_refusal() -> Test {
         }
         result = tokio::time::timeout(Duration::from_secs(5), exercise) => result?,
     }
+}
+
+/// Runs `exercise` against an activated relay.
+async fn relaying(exercise: impl AsyncFnOnce(SocketAddr, &Shared, i64) -> Test) -> Test {
+    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = socket.local_addr()?;
+    let server = RelayServer::new(
+        RvConfig {
+            udp_listen: addr,
+            ws_listen: None,
+            controller: Some(peer(5)),
+            ..RvConfig::default()
+        },
+        socket,
+        &Identity::from_seed([6; 32])?,
+        Box::new(NoopAuditSink),
+    )?;
+    let now = crate::server::now()?;
+    let request = Command::Activate(Box::new(current_activation(now)));
+    let registry = Arc::clone(&server.registry);
+    registry
+        .lock()
+        .map_err(|_| "registry lock")?
+        .command(request, Some(INSTANCE), now)?;
+    tokio::select! {
+        result = server.run(std::future::pending()) => {
+            result?;
+            Err("the relay stopped".into())
+        }
+        result = tokio::time::timeout(
+            Duration::from_secs(10),
+            exercise(addr, &registry, now),
+        ) => result?,
+    }
+}
+
+fn punching(id: u8, budget: u16, issued_at: i64, expires_at: i64) -> SignedTicket {
+    let mut payload = ticket(id, INSTANCE, issued_at, expires_at).payload;
+    payload.flags = payload.flags.union(TicketFlags::ALLOW_REFRESH);
+    payload.punch_budget = budget;
+    SignedTicket::sign("ticket".into(), payload, &SigningKey::from_bytes(&[1; 32]))
+}
+
+/// Attaches both peers of `ticket`.
+async fn pair(addr: SocketAddr, ticket: &SignedTicket) -> Test<[Attached; 2]> {
+    let (mut a, mut b) = (
+        Attached::start(addr, 3, ticket).await?,
+        Attached::start(addr, 4, ticket).await?,
+    );
+    for peer in [&mut a, &mut b] {
+        let id = peer.reply.read_to_end(4).await?;
+        assert_eq!(id.len(), 4);
+        assert_ne!(id, [0; 4]);
+    }
+    Ok([a, b])
+}
+
+/// One peer of a relay session, without a session of its own on top.
+struct Attached {
+    endpoint: noq::Endpoint,
+    control: noq::Connection,
+    reply: noq::RecvStream,
+}
+
+impl Attached {
+    async fn start(addr: SocketAddr, local: u8, ticket: &SignedTicket) -> Test<Self> {
+        let (endpoint, control) = connect(addr, local, 1024).await?;
+        let reply = send_ticket(&control, ATTACH, ticket).await?;
+        Ok(Self {
+            endpoint,
+            control,
+            reply,
+        })
+    }
+
+    /// Asks for the address of the other peer.
+    async fn ask(&self) -> Test<Result<SocketAddr, NativeError>> {
+        let (mut send, mut recv) = self.control.open_bi().await?;
+        send.write_all(&[PEER]).await?;
+        send.finish()?;
+        let answer = recv.read_to_end(PeerAddress::LEN).await?;
+        Ok(PeerAddress::decode(&answer).map(|PeerAddress(address)| address))
+    }
+
+    async fn is_refused(&self) -> Test {
+        let answer = self.ask().await?;
+        assert!(
+            matches!(
+                &answer,
+                Err(NativeError::Path(PathError::AuthorizationDenied {
+                    code: AppErrorCode::PolicyDenied,
+                    ..
+                }))
+            ),
+            "{answer:?}"
+        );
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn each_peer_learns_the_confirmed_address_of_the_other() -> Test {
+    relaying(async |addr, _, now| {
+        let ticket = punching(1, 1, now, now.saturating_add(60));
+        let [a, b] = pair(addr, &ticket).await?;
+        let (old, other) = (a.endpoint.local_addr()?, b.endpoint.local_addr()?);
+        assert_eq!(a.ask().await??, other);
+        assert_eq!(b.ask().await??, old);
+
+        let (challenge, mut challenges) = mpsc::unbounded_channel();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        socket.set_nonblocking(true)?;
+        let runtime = noq::default_runtime().ok_or("no runtime")?;
+        let (socket, _egress) = multiplex(runtime.wrap_udp_socket(socket)?, move |_, frame| {
+            let nonce = RelayHeader::decode_frame(frame)
+                .ok()
+                .and_then(|(_, inner)| inner.last_chunk::<{ AddressChallenge::LEN }>().copied());
+            let _closed = nonce.map(|nonce| challenge.send(nonce));
+        });
+        a.endpoint.rebind_abstract(socket)?;
+        let new = a.endpoint.local_addr()?;
+        assert_ne!(new, old);
+        let (mut send, mut recv) = a.control.open_bi().await?;
+        send.write_all(&[MOVED]).await?;
+        let nonce = challenges.recv().await.ok_or("no challenge")?;
+        // The control connection already uses the new address, which is not confirmed yet.
+        assert_eq!(b.ask().await??, old);
+        send.write_all(&nonce).await?;
+        send.finish()?;
+        assert_eq!(recv.read_to_end(4).await?, [0; 4]);
+        assert_eq!(b.ask().await??, new);
+        assert_eq!(a.ask().await??, other);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_renewal_cannot_buy_the_address_of_the_other_peer() -> Test {
+    relaying(async |addr, _, now| {
+        let first = punching(1, 0, now, now.saturating_add(50));
+        let [a, b] = pair(addr, &first).await?;
+        a.is_refused().await?;
+        let next = punching(2, 8, now, now.saturating_add(60));
+        let mut renewed = send_ticket(&b.control, RENEW, &next).await?;
+        assert_eq!(renewed.read_to_end(4).await?, [0; 4]);
+        a.is_refused().await?;
+        b.is_refused().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn the_address_of_a_tunnel_stays_inside_the_relay() -> Test {
+    relaying(async |addr, registry, now| {
+        let ticket = punching(1, 1, now, now.saturating_add(60));
+        // Stands for a peer that has attached through a tunnel.
+        let (_tunnelled, _grant) = Registration::begin(
+            registry,
+            peer(4),
+            MappedAddr::from_slot(1).as_socket_addr(),
+            ticket.clone(),
+            || Ok(now),
+            |_| {
+                Ok(HopKeys {
+                    to_relay: [4; 32],
+                    from_relay: [14; 32],
+                })
+            },
+        )?;
+        let mut a = Attached::start(addr, 3, &ticket).await?;
+        assert_eq!(a.reply.read_to_end(4).await?.len(), 4);
+        a.is_refused().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn an_abandoned_request_keeps_the_relay_session() -> Test {
+    relaying(async |addr, _, now| {
+        let ticket = punching(1, 1, now, now.saturating_add(60));
+        let [a, b] = pair(addr, &ticket).await?;
+        // The stop goes ahead of FIN, so the relay always sees it before it answers.
+        let (mut send, mut recv) = a.control.open_bi().await?;
+        recv.stop(noq::VarInt::from_u32(0))?;
+        send.write_all(&[PEER]).await?;
+        send.finish()?;
+        assert_eq!(a.ask().await??, b.endpoint.local_addr()?);
+        // Given up before the end of the request.
+        let mut cut = vec![RENEW];
+        cut.extend_from_slice(ticket.encode().get(..40).ok_or("ticket")?);
+        for part in [&[][..], &[PEER], &[RENEW], &cut] {
+            let (mut send, _recv) = a.control.open_bi().await?;
+            send.write_all(part).await?;
+            send.reset(noq::VarInt::from_u32(0))?;
+            assert_eq!(a.ask().await??, b.endpoint.local_addr()?);
+        }
+        assert_eq!(b.ask().await??, a.endpoint.local_addr()?);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_peer_request_has_no_content() -> Test {
+    relaying(async |addr, _, now| {
+        let ticket = punching(1, 1, now, now.saturating_add(60));
+        let [a, _b] = pair(addr, &ticket).await?;
+        let (mut send, _recv) = a.control.open_bi().await?;
+        send.write_all(&[PEER, 0]).await?;
+        send.finish()?;
+        let end = a.control.closed().await;
+        assert!(
+            matches!(
+                &end,
+                noq::ConnectionError::ApplicationClosed(close)
+                    if close.error_code
+                        == noq::VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32())
+            ),
+            "{end:?}"
+        );
+        Ok(())
+    })
+    .await
 }
 
 struct AllowAll;

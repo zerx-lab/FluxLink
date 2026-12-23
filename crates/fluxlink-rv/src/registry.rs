@@ -309,6 +309,24 @@ impl Registration {
             .table
             .confirm_control_path(id, peer, addr, generation, now)?)
     }
+
+    /// The address at which the other peer of the session receives its data.
+    pub(crate) fn peer_address(
+        &self,
+        id: RelaySessionId,
+        peer: PeerId,
+        clock: impl FnOnce() -> Result<i64, ServiceError>,
+    ) -> Result<SocketAddr, ServiceError> {
+        let mut state = self
+            .registry
+            .lock()
+            .map_err(|_| ServiceError::Unavailable)?;
+        let active = state.active.as_mut().ok_or(ServiceError::Unavailable)?;
+        active.table.prune(clock()?)?;
+        // Observing the clock may have retired sessions.
+        active.reconcile_controls();
+        Ok(active.table.other_hop_address(id, peer)?)
+    }
 }
 
 impl Drop for Registration {

@@ -33,14 +33,16 @@ pub(crate) struct DirectGate {
     /// The relayed peer's address within the session's endpoint.
     relay: SocketAddr,
     budget: usize,
-    /// Rest of the ticket's punch budget, for an explicit traversal.
+    /// Whether the ticket has paid for more than the automatic search.
+    can_traverse: bool,
+    /// Rest of the ticket's punch budget, for a traversal.
     spare: AtomicUsize,
     targets: Mutex<HashMap<SocketAddr, Target>>,
 }
 
 impl DirectGate {
     /// `punch_budget` counts destinations, as it does for a punch.
-    pub(super) fn new(local: SocketAddr, relay: SocketAddr, punch_budget: usize) -> Self {
+    pub(crate) fn new(local: SocketAddr, relay: SocketAddr, punch_budget: usize) -> Self {
         let budget = punch_budget.min(MAX_TARGETS);
         Self {
             open: AtomicBool::new(false),
@@ -48,6 +50,7 @@ impl DirectGate {
             local,
             relay,
             budget,
+            can_traverse: punch_budget > budget,
             spare: AtomicUsize::new(punch_budget.saturating_sub(budget)),
             targets: Mutex::new(HashMap::new()),
         }
@@ -74,12 +77,21 @@ impl DirectGate {
         self.budget
     }
 
+    pub(crate) const fn can_traverse(&self) -> bool {
+        self.can_traverse
+    }
+
     pub(crate) const fn relay(&self) -> SocketAddr {
         self.relay
     }
 
     pub(crate) const fn local(&self) -> SocketAddr {
         self.local
+    }
+
+    /// What is left of the ticket's budget for traversals.
+    pub(crate) fn spare(&self) -> usize {
+        self.spare.load(Ordering::Acquire)
     }
 
     /// Takes up to `wanted` attempts for a traversal. They are never given back.

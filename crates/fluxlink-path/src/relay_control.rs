@@ -6,7 +6,7 @@ use std::net::{SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::ticket::{
     PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketPayload,
@@ -20,8 +20,9 @@ use crate::events::EventKeys;
 use crate::nat_probe::random;
 use crate::native::socket::Guarded;
 use crate::native::{
-    NativeEndpoint, NativeError, NativeSession, RelayLink, SessionGuards, unix_time,
+    Message, NativeEndpoint, NativeError, NativeSession, RelayLink, SessionGuards, unix_time,
 };
+use crate::rendezvous::{ADDRESS_LEN, decode_address, encode_address};
 use crate::rpk::{Identity, authenticated_peer};
 use crate::{
     AuthDecision, ConnectionPath, PathError, PeerConnConfig, PeerPair, ProtocolVersion,
@@ -47,6 +48,10 @@ pub const RENEW: u8 = 3;
 /// as a data frame. The peer returns its nonce on the stream, then FIN. The relay answers
 /// as for [`RENEW`].
 pub const MOVED: u8 = 4;
+/// The whole of a later stream, then FIN: asks for the address to which the relay sends the
+/// other peer's data. The relay has validated it. The relay answers with a [`PeerAddress`],
+/// or with the code of a refusal as for [`RENEW`].
+pub const PEER: u8 = 5;
 pub const MAX_ATTACH: usize = 16 * 1024 + 1;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// A lost challenge needs a new request.
@@ -330,6 +335,7 @@ async fn establish(
             authorized,
             verifier: guards.authorizer,
         });
+        let shared = Arc::new(identity.share());
         let endpoint = NativeEndpoint::new(
             Box::new(link),
             identity,
@@ -346,6 +352,7 @@ async fn establish(
             gate,
             side,
             port,
+            identity: shared,
         });
         let joined = if initiator {
             endpoint.connect(addr, remote, auth.into_ticket()).await
@@ -401,7 +408,8 @@ pub(crate) async fn confirm_address(relay: &RelayLink) -> Result<(), NativeError
         let mut challenges = relay.challenges.clone();
         challenges.mark_unchanged();
         let request = async {
-            let (mut send, mut recv) = relay.control.open_bi().await?;
+            let (send, mut recv) = relay.control.open_bi().await?;
+            let mut send = Message::new(send);
             send.write_all(&[MOVED]).await?;
             challenges
                 .changed()
@@ -431,13 +439,56 @@ fn answer(response: &[u8]) -> Result<u32, NativeError> {
     Ok(u32::from_be_bytes(code))
 }
 
+/// The relay's answer to [`PEER`]: a zero `u32`, then the address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerAddress(pub SocketAddr);
+
+impl PeerAddress {
+    pub const LEN: usize = 4 + ADDRESS_LEN;
+
+    pub fn encode(self) -> [u8; Self::LEN] {
+        let mut wire = [0; Self::LEN];
+        let mut dst = wire.as_mut_slice();
+        dst.put_u32(0);
+        dst.put_slice(&encode_address(self.0));
+        wire
+    }
+
+    /// Accepts only the canonical encoding. A refusal is [`PathError::AuthorizationDenied`].
+    pub fn decode(wire: &[u8]) -> Result<Self, NativeError> {
+        let (code, address) = wire
+            .split_at_checked(4)
+            .ok_or(PathError::RelayControlUnavailable)?;
+        match (answer(code)?, address) {
+            (0, address) => decode_address(address).map(Self),
+            (code, []) => Err(PathError::AuthorizationDenied {
+                code: AppErrorCode::from_u32(code).unwrap_or(AppErrorCode::PolicyDenied),
+                reason: "peer address refused by the relay".into(),
+            }
+            .into()),
+            _ => Err(PathError::RelayControlUnavailable.into()),
+        }
+    }
+}
+
+/// Asks the relay for the validated address of the other peer. The caller sets the deadline.
+pub(crate) async fn peer_address(relay: &RelayLink) -> Result<SocketAddr, NativeError> {
+    let (send, mut recv) = relay.control.open_bi().await?;
+    let mut send = Message::new(send);
+    send.write_all(&[PEER]).await?;
+    send.finish()?;
+    let PeerAddress(address) = PeerAddress::decode(&recv.read_to_end(PeerAddress::LEN).await?)?;
+    Ok(address)
+}
+
 /// Continues the allocation behind `control` on `ticket`. Returns zero or the refusal code.
 pub(crate) async fn renew(control: &Connection, ticket: &SignedTicket) -> Result<u32, NativeError> {
     let encoded = ticket.encode();
     if encoded.len() >= MAX_ATTACH {
         return Err(NativeError::TooLong);
     }
-    let (mut send, mut recv) = control.open_bi().await?;
+    let (send, mut recv) = control.open_bi().await?;
+    let mut send = Message::new(send);
     send.write_all(&[RENEW]).await?;
     send.write_chunk(encoded).await?;
     send.finish()?;
@@ -533,4 +584,69 @@ async fn attach(
         _ => usize::from(ticket.payload.punch_budget),
     };
     Ok(socket::RelaySocket::new(endpoint, hop, attachment, budget)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type Test = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn a_peer_address_has_one_encoding() -> Test {
+        for (address, decoded) in [
+            ("192.0.2.1:443", "192.0.2.1:443"),
+            ("[::ffff:192.0.2.1]:443", "192.0.2.1:443"),
+            ("[2001:db8::1]:65535", "[2001:db8::1]:65535"),
+        ] {
+            let wire = PeerAddress(address.parse()?).encode();
+            assert_eq!(PeerAddress::decode(&wire)?, PeerAddress(decoded.parse()?));
+            assert_eq!(PeerAddress(decoded.parse()?).encode(), wire);
+            for len in 0..wire.len() {
+                let part = wire.get(..len).ok_or("length")?;
+                assert!(PeerAddress::decode(part).is_err(), "{len} bytes");
+            }
+            let mut padded = wire.to_vec();
+            padded.push(0);
+            assert!(PeerAddress::decode(&padded).is_err());
+        }
+        // No peer can be reached there.
+        for address in ["0.0.0.0:443", "192.0.2.1:0", "224.0.0.1:443"] {
+            let wire = PeerAddress(address.parse()?).encode();
+            assert!(PeerAddress::decode(&wire).is_err(), "{address}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_refused_peer_address_is_only_a_code() -> Test {
+        for (code, expected) in [
+            (
+                AppErrorCode::Unavailable.as_u32(),
+                AppErrorCode::Unavailable,
+            ),
+            (u32::MAX, AppErrorCode::PolicyDenied),
+        ] {
+            let refusal = PeerAddress::decode(&code.to_be_bytes());
+            assert!(
+                matches!(
+                    &refusal,
+                    Err(NativeError::Path(PathError::AuthorizationDenied { code, .. }))
+                        if *code == expected
+                ),
+                "{refusal:?}"
+            );
+            let mut wire = PeerAddress("192.0.2.1:443".parse()?).encode();
+            wire.as_mut_slice().put_u32(code);
+            let padded = PeerAddress::decode(&wire);
+            assert!(
+                matches!(
+                    padded,
+                    Err(NativeError::Path(PathError::RelayControlUnavailable))
+                ),
+                "{padded:?}"
+            );
+        }
+        Ok(())
+    }
 }

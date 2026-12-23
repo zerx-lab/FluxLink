@@ -567,6 +567,29 @@ impl RelaySessionTable {
         Ok(())
     }
 
+    /// The address to which data for the other hop goes: the one of its attach, or the last
+    /// one that `confirm_control_path` accepted. `peer` is the identity that the control
+    /// adapter authenticated for hop `id`. Call `prune` first to retire expired sessions.
+    pub fn other_hop_address(
+        &self,
+        id: RelaySessionId,
+        peer: PeerId,
+    ) -> Result<SocketAddr, RelayError> {
+        let session = self
+            .sessions
+            .get(&id.primary())
+            .ok_or(RelayError::UnknownSession { session_id: id.0 })?;
+        let (hop, other) = if id == session.a.id {
+            (&session.a, &session.b)
+        } else {
+            (&session.b, &session.a)
+        };
+        if hop.peer != peer {
+            return Err(RelayError::Unauthorized);
+        }
+        Ok(other.addr)
+    }
+
     /// Returns the destination and a freshly authenticated frame for its hop.
     pub fn route_datagram(
         &mut self,

@@ -94,6 +94,7 @@ flowchart TB
 | [`docs/05-fluxdown-and-fluxcloud-integration.md`](docs/05-fluxdown-and-fluxcloud-integration.md) | FluxDown（首个旗舰宿主）与 FluxCloud（社区控制面早期共部署载体）现有代码精确坐标、完整依赖审计、单文件多协议（HTTP/FTP）与 BT（`rqbit` 外部源）接入位、`PolicyGuard`/`ObservabilitySink` 挂载与硬不变式核对 |
 | [`docs/06-roadmap-and-decisions.md`](docs/06-roadmap-and-decisions.md) | Phase 0–7 实施计划与量化门禁（含多协议扩展与开放社区生态）、已定案 ADR（D1–D5、D12–D13）与待拍板项（D6–D11）、多协议与跨协议互助收益校准及未来组网演进基线 |
 | [`docs/07-community-governance-and-protocol-extensibility.md`](docs/07-community-governance-and-protocol-extensibility.md) | **P2P 社区四层边界、多协议 `ResourceKey` 扩展模型、跨协议互助规范、五大可管可查资产台账、三道内容可控技术闭环、核心库治理/审计原语与开放多宿主接入契约** |
+| [`docs/08-relay-coordinated-traversal.md`](docs/08-relay-coordinated-traversal.md) | **经中继协调的困难 NAT 打洞：宿主接口、协议、安全约束与资源上限** |
 
 ---
 
@@ -106,7 +107,7 @@ flowchart TB
 ### 会话连续性、穿透与兜底
 
 - **路径切换**：UDP 中继会话自动尝试直连，成功后在同一 QUIC 连接内切换。`Persistent` 保留备用中继，直连失效时切回。`NativeSession::network_changed` 处理换网，`NativeSession::renew` 原地续票。
-- **困难 NAT**：`collect_nat_profile` 采集画像，`TraversalPlan` 与 `NativeSession::traverse` 做端口预测和多 socket 打洞。双侧全端口随机时通常留在中继。
+- **困难 NAT**：`collect_nat_profile` 采集画像，`TraversalPlan` 与 `NativeSession::traverse` 做端口预测和多 socket 打洞。双侧全端口随机时通常留在中继，宿主可按计划给出的预计命中率跳过尝试。为 RV 中继会话设置 `PeerConnConfig::traversal` 后，库自动完成测量、协调和打洞，默认关闭。
 - **UDP 不可用**：`relay_control::join_hosted` 经宿主提供的隧道使用中继。feature `ws-relay` 提供 TLS 与 WebSocket 承载，默认关闭。
 - **让路与限速**：`CongestionControl::Yielding` 按排队延迟让出带宽，并支持热调限速。
 

@@ -1,6 +1,5 @@
 //! Build with `cargo build -p fluxlink-lab --example fluxlink-netns-probe`.
 //! The netns runner supplies the controller activation to both peers out of band.
-mod ports;
 mod trust;
 mod tunnel;
 
@@ -8,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fluxlink_lab::PHASE0_MATRIX;
@@ -17,12 +16,14 @@ use fluxlink_path::relay_control::{HostedRelay, RelayEndpoint, RelayRole, join, 
 use fluxlink_path::rendezvous::{RendezvousError, rendezvous};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    ConnectionPath, ExternalPorts, Ipv4Route, NatProbeConfig, NatProbeObserver, Pairing,
-    PeerConnConfig, SystemResolver, Traversal, TraversalPlan, add_nat64_candidates,
-    collect_nat_profile, discover_nat64_prefixes, observe_external_address,
+    ConnectionPath, Ipv4Route, LocalBinding, NatProbeObserver, NatTraversal, NatTraversalConfig,
+    ObservabilitySink, PeerConnConfig, SessionEvents, SystemResolver, TraversalState,
+    add_nat64_candidates, discover_nat64_prefixes,
 };
-use fluxlink_proto::nat::{CandidateKind, NatObservationScope};
-use fluxlink_proto::ticket::SignedTicket;
+use fluxlink_proto::control::{
+    ObservabilityEvent, ObservabilityEventKind, TransferReceipt, TraversalOutcome,
+};
+use fluxlink_proto::nat::CandidateKind;
 use fluxlink_sock::{TransportMode, bind_udp_socket};
 use tokio::time::timeout;
 use trust::{ADMIN, ALICE, BOB, RV, SERVER, guards, peer, ticket};
@@ -32,15 +33,43 @@ const SIZE: usize = 64 * 1024;
 
 const BLOCK: usize = 1024;
 
-/// Pairs of socket and target that one negotiated traversal may try.
-const TRAVERSAL_BUDGET: u16 = 4096;
-/// What a relayed session spends on its own search before that.
-const AUTOMATIC_BUDGET: u16 = 8;
-const PROFILE_BUDGET: Duration = Duration::from_secs(8);
-/// Searches of two counting NATs, each with new guesses.
-const ROUNDS: u8 = 3;
-const MAX_LINE: usize = 256;
+/// Eight attempts of the automatic search, and one coordinated search of the largest size.
+const PUNCH_BUDGET: u16 = 8 + 4096;
+/// For the coordinated search to come to a result.
+const TRAVERSAL_LIMIT: Duration = Duration::from_secs(45);
 const HTTPS: u16 = 443;
+
+/// The result of the last coordinated search.
+#[derive(Default)]
+struct Searches(Mutex<Option<Searched>>);
+
+#[derive(Clone, Copy)]
+struct Searched {
+    outcome: TraversalOutcome,
+    chance_permille: Option<u16>,
+    rounds: u8,
+}
+
+impl ObservabilitySink for Searches {
+    fn emit(&self, event: &ObservabilityEvent) {
+        if let ObservabilityEventKind::TraversalFinished {
+            outcome,
+            chance_permille,
+            rounds,
+            ..
+        } = event.kind
+            && let Ok(mut last) = self.0.lock()
+        {
+            *last = Some(Searched {
+                outcome,
+                chance_permille,
+                rounds,
+            });
+        }
+    }
+
+    fn emit_receipt(&self, _: &TransferReceipt) {}
+}
 
 fn fill(block: &mut [u8; BLOCK], sequence: usize, seed: u8) {
     let header = sequence.to_le_bytes();
@@ -96,12 +125,10 @@ struct Report {
     punch_ms: u128,
     relay_ms: u128,
     traverse_ms: u128,
-    rounds: u8,
     candidate: Option<SocketAddr>,
     fallback: Option<NativeError>,
-    /// This side's external ports, and why the traversal has failed.
-    ports: String,
-    traversal: Option<NativeError>,
+    /// Only the initiator reports searches.
+    searched: Option<Searched>,
     denial: Option<&'static str>,
     completed: Option<Instant>,
 }
@@ -219,12 +246,16 @@ impl Peer {
             return Ok(session);
         }
         report.stage = "join";
-        let budget = if self.relay_only {
-            0
-        } else {
-            TRAVERSAL_BUDGET.saturating_add(AUTOMATIC_BUDGET)
-        };
+        let budget = if self.relay_only { 0 } else { PUNCH_BUDGET };
         let grant = ticket(self.issued_at, Some((self.instance, budget)));
+        let searches = Arc::new(Searches::default());
+        let sink = Arc::clone(&searches);
+        let mut guards = guards(&grant);
+        guards.events = Some(SessionEvents::new(sink));
+        let config = PeerConnConfig {
+            traversal: self.traversal()?,
+            ..PeerConnConfig::default()
+        };
         let route = RelayEndpoint {
             address: self.rv,
             public_key: peer(SERVER),
@@ -237,10 +268,10 @@ impl Peer {
             bind_udp_socket(SocketAddr::new(self.bind.ip(), 0), None)?,
             route,
             Identity::from_seed([self.local; 32])?,
-            guards(&grant),
-            PeerConnConfig::default(),
+            guards,
+            config,
             peer(self.remote),
-            grant.clone(),
+            grant,
         )
         .await;
         report.relay_ms = start.elapsed().as_millis();
@@ -248,125 +279,51 @@ impl Peer {
         if !self.relay_only {
             report.stage = "traverse";
             let start = Instant::now();
-            self.leave_relay(&session, &grant, report).await?;
+            timeout(TRAVERSAL_LIMIT, self.leave_relay(&session)).await??;
             report.traverse_ms = start.elapsed().as_millis();
+            report.searched = searches.0.lock().map_err(|_| "event lock")?.take();
         }
         Ok(session)
     }
 
-    /// Both sides measure their NAT, tell each other the result over the relayed session, and
-    /// search at the same time. The session stays on the relay if that finds nothing.
-    async fn leave_relay(
-        &self,
-        session: &NativeSession,
-        grant: &SignedTicket,
-        report: &mut Report,
-    ) -> Result<()> {
-        // The IPv6 and NAT64 topologies have no alternate observer address.
-        let mut measured = if self.bind.is_ipv4() {
-            Some(self.measure_ports(session, grant).await?)
-        } else {
-            None
-        };
-        loop {
-            // A counting NAT moves on during the measurement, which takes each side its own
-            // time. Look at its newest port only when both are ready.
-            self.swap(session, "ready").await?;
-            if let Some((ports, config)) = &mut measured
-                && ports.moves()
-            {
-                let identity = Identity::from_seed([self.local; 32])?;
-                let trust = guards(grant);
-                let newest =
-                    observe_external_address(&identity, &trust, self.observer(), config).await?;
-                ports.observed = newest.unwrap_or(ports.observed);
-            }
-            report.ports = measured
-                .as_ref()
-                .map_or_else(|| "none".to_owned(), |(ports, _)| ports::encode(ports));
-            let remote = self.swap(session, &report.ports).await?;
-            let Some((local, _)) = &measured else {
-                return Ok(());
-            };
-            if remote == "none" {
-                return Ok(());
-            }
-            report.rounds = report.rounds.saturating_add(1);
-            let plan = TraversalPlan::new(local, &ports::decode(&remote)?, TRAVERSAL_BUDGET)?;
-            let repeatable = plan.pairing == Pairing::Aligned && report.rounds < ROUNDS;
-            let sockets = (0..plan.sockets)
-                .map(|_| bind_udp_socket(SocketAddr::new(self.bind.ip(), 0), None))
-                .collect::<Result<_, _>>()?;
-            let traversal = Traversal {
-                sockets,
-                targets: plan.targets,
-                pairing: plan.pairing,
-                warmup_ttl: None,
-            };
-            report.traversal = match session.traverse(traversal).await {
-                Ok(()) => None,
-                Err(error @ (NativeError::PunchTimeout | NativeError::HandshakeTimeout)) => {
-                    Some(error)
-                }
-                Err(error) => return Err(error.into()),
-            };
-            // Neither side reads the route while the other one still searches.
-            let again = repeatable && report.traversal.is_some();
-            let wish = if again { "again" } else { "done" };
-            if self.swap(session, wish).await? != "again" || !again {
-                return Ok(());
-            }
+    /// The IPv6 and NAT64 topologies have no alternate observer address.
+    fn traversal(&self) -> Result<Option<NatTraversal>> {
+        if self.relay_only || !self.bind.is_ipv4() {
+            return Ok(None);
         }
-    }
-
-    fn observer(&self) -> NatProbeObserver {
-        NatProbeObserver {
+        let observer = NatProbeObserver {
             address: self.rv,
             public_key: peer(SERVER),
-        }
-    }
-
-    async fn measure_ports(
-        &self,
-        session: &NativeSession,
-        grant: &SignedTicket,
-    ) -> Result<(ExternalPorts, NatProbeConfig)> {
-        let config = NatProbeConfig {
+        };
+        let binding = LocalBinding {
             local_ip: self.bind.ip(),
             interface_index: None,
-            scope: NatObservationScope {
-                network_generation: 1,
-                socket_generation: 1,
-            },
-            origin: Instant::now(),
-            validity: Duration::from_secs(60),
-            budget: PROFILE_BUDGET,
         };
-        let identity = Identity::from_seed([self.local; 32])?;
-        let profile =
-            collect_nat_profile(&identity, &guards(grant), &[self.observer()], &config).await?;
-        let observed = session
-            .external_address()
-            .ok_or("the relay has not reported an address")?;
-        let now = config.origin.elapsed();
-        let ports = ExternalPorts::from_profile(observed, &profile, config.scope, now);
-        Ok((ports, config))
+        let config = NatTraversalConfig::new(vec![observer], binding);
+        Ok(Some(NatTraversal::new(config)?))
     }
 
-    /// Exchanges one short message. Returns once both sides have sent theirs.
-    async fn swap(&self, session: &NativeSession, message: &str) -> Result<String> {
-        let exchange = async {
-            let mut stream = if self.local == ALICE {
-                session.open_bi().await?
-            } else {
-                session.accept_bi().await?
-            };
-            stream.write_all(message.as_bytes()).await?;
-            stream.finish()?;
-            Ok::<_, Box<dyn std::error::Error>>(stream.read_to_end(MAX_LINE).await?)
+    /// The library looks for a direct path by itself. Wait for the result on the side that
+    /// knows it, and then for the other side: neither reads its route in the middle.
+    async fn leave_relay(&self, session: &NativeSession) -> Result<()> {
+        if session.traversal() == TraversalState::Off {
+            return Ok(());
+        }
+        let initiator = self.local == ALICE;
+        let mut stream = if initiator {
+            while session.traversal() == TraversalState::Working {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            session.open_bi().await?
+        } else {
+            session.accept_bi().await?
         };
-        let limit = PROFILE_BUDGET.saturating_mul(2);
-        Ok(String::from_utf8(timeout(limit, exchange).await??)?)
+        stream.write_all(b"done").await?;
+        stream.finish()?;
+        if stream.read_to_end(4).await? != b"done" {
+            return Err("the peer has not finished".into());
+        }
+        Ok(())
     }
 
     async fn transfer(&self, session: &NativeSession) -> Result<()> {
@@ -462,16 +419,19 @@ impl Peer {
         let fallback = report
             .fallback
             .map_or_else(String::new, |error| error.to_string());
-        let traversal = report
-            .traversal
-            .map_or_else(String::new, |error| error.to_string());
+        let searched = report.searched;
+        let traversal = searched.map_or_else(String::new, |last| format!("{:?}", last.outcome));
+        let chance = searched
+            .and_then(|last| last.chance_permille)
+            .map_or_else(|| "null".to_owned(), |chance| chance.to_string());
         writeln!(
             io::stdout().lock(),
             concat!(
                 "{{\"actual\":\"{}\",\"stage\":\"{}\",\"elapsed_ms\":{},\"attempts\":{},",
                 "\"rendezvous_ms\":{},\"punch_ms\":{},\"relay_ms\":{},\"traverse_ms\":{},\"rounds\":{},",
-                "\"verified_bytes\":{},\"candidate\":\"{}\",\"ports\":\"{}\",",
-                "\"fallback_reason\":\"{}\",\"traversal_reason\":\"{}\",\"reason\":\"{}\"}}"
+                "\"chance_permille\":{},\"traversal\":\"{}\",",
+                "\"verified_bytes\":{},\"candidate\":\"{}\",",
+                "\"fallback_reason\":\"{}\",\"reason\":\"{}\"}}"
             ),
             actual,
             report.stage,
@@ -481,12 +441,12 @@ impl Peer {
             report.punch_ms,
             report.relay_ms,
             report.traverse_ms,
-            report.rounds,
+            searched.map_or(0, |last| last.rounds),
+            chance,
+            traversal,
             verified,
             candidate,
-            report.ports,
             escape(&fallback)?,
-            escape(&traversal)?,
             escape(&reason)?
         )?;
         Ok(code)

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant as Clock};
 use bytes::BufMut;
 use fluxlink_proto::nat::{
     HairpinState, MappingBehavior, NatFinding, NatObservation, NatObservationScope, NatProfile,
+    PortAllocation,
 };
 use fluxlink_proto::ticket::PeerId;
 use fluxlink_proto::wire::{NatProbeKind, NatProbePacket};
@@ -59,6 +60,8 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(250);
 /// Repetitions before silence means anything.
 const ROUNDS: usize = 3;
 const ALLOCATION_SAMPLES: usize = 5;
+/// Limit if the first ones do not show a pattern: random ports can rise by chance.
+const MAX_ALLOCATION_SAMPLES: usize = 8;
 const INBOX: usize = 64;
 
 /// What a client wants from its probe connection.
@@ -194,24 +197,8 @@ pub async fn collect_nat_profile(
     config: &NatProbeConfig,
 ) -> Result<NatProfile, NatProbeError> {
     guards.require_udp().map_err(NativeError::from)?;
-    let (primary, second) = match observers {
-        [one] => (canonical(*one)?, None),
-        [one, two] => (canonical(*one)?, Some(canonical(*two)?)),
-        _ => return Err(NatProbeError::Configuration("one or two observers")),
-    };
+    let (primary, second) = check_observers(observers, config.local_ip)?;
     let local_ip = config.local_ip.to_canonical();
-    if local_ip.is_unspecified() || local_ip.is_multicast() {
-        return Err(NatProbeError::Configuration("a specific local address"));
-    }
-    if primary.address.is_ipv4() != local_ip.is_ipv4()
-        || second.is_some_and(|other| {
-            other.address == primary.address || other.address.is_ipv4() != local_ip.is_ipv4()
-        })
-    {
-        return Err(NatProbeError::Configuration(
-            "distinct observers of the local address family",
-        ));
-    }
     let begun = Clock::now();
     if config.validity.is_zero()
         || begun
@@ -270,6 +257,32 @@ pub async fn observe_external_address(
             Ok(Ok(exchange.await.map(|exchange| exchange.offer.observed)))
         })
         .await?
+}
+
+/// The canonical observers, if a profile can be measured with them from `local_ip`.
+pub(crate) fn check_observers(
+    observers: &[NatProbeObserver],
+    local_ip: IpAddr,
+) -> Result<(NatProbeObserver, Option<NatProbeObserver>), NatProbeError> {
+    let (primary, second) = match observers {
+        [one] => (canonical(*one)?, None),
+        [one, two] => (canonical(*one)?, Some(canonical(*two)?)),
+        _ => return Err(NatProbeError::Configuration("one or two observers")),
+    };
+    let local_ip = local_ip.to_canonical();
+    if local_ip.is_unspecified() || local_ip.is_multicast() {
+        return Err(NatProbeError::Configuration("a specific local address"));
+    }
+    if primary.address.is_ipv4() != local_ip.is_ipv4()
+        || second.is_some_and(|other| {
+            other.address == primary.address || other.address.is_ipv4() != local_ip.is_ipv4()
+        })
+    {
+        return Err(NatProbeError::Configuration(
+            "distinct observers of the local address family",
+        ));
+    }
+    Ok((primary, second))
 }
 
 fn canonical(observer: NatProbeObserver) -> Result<NatProbeObserver, NativeError> {
@@ -335,13 +348,9 @@ impl Collector<'_> {
         };
 
         let allocation_since = Clock::now();
-        let mut samples = self.allocate(primary).await?;
+        let (mut samples, allocation) = self.allocate(primary).await?;
         reached |= !seen.is_empty() || !samples.is_empty();
-        let ports = samples
-            .iter()
-            .map(|(sample, external)| (sample.port, *external))
-            .collect::<Vec<_>>();
-        profile.port_alloc = self.record(allocation_since, classify::allocation(&ports));
+        profile.port_alloc = self.record(allocation_since, allocation);
         // One failed handshake says nothing about UDP in general.
         profile.udp_ok = self.record(
             filtering_since,
@@ -569,17 +578,23 @@ impl Collector<'_> {
     async fn allocate(
         &self,
         primary: NatProbeObserver,
-    ) -> Result<Vec<(Sample, SocketAddr)>, NatProbeError> {
-        let mut samples = Vec::with_capacity(ALLOCATION_SAMPLES);
-        while samples.len() < ALLOCATION_SAMPLES {
+    ) -> Result<(Vec<(Sample, SocketAddr)>, NatFinding<PortAllocation>), NatProbeError> {
+        let mut samples = Vec::with_capacity(MAX_ALLOCATION_SAMPLES);
+        let mut ports = Vec::with_capacity(MAX_ALLOCATION_SAMPLES);
+        let mut finding = NatFinding::Unknown;
+        while samples.len() < ALLOCATION_SAMPLES
+            || (samples.len() < MAX_ALLOCATION_SAMPLES && finding == NatFinding::Unknown)
+        {
             let sample = self.open(None)?;
             // A gap would hide how many ports the NAT has handed out in between.
             let Some(exchange) = self.exchange(&sample, primary, ProbeMode::Observe).await else {
                 break;
             };
+            ports.push((sample.port, exchange.offer.observed));
             samples.push((sample, exchange.offer.observed));
+            finding = classify::allocation(&ports);
         }
-        Ok(samples)
+        Ok((samples, finding))
     }
 
     /// Two sockets send to each other's external address. Both directions open their own

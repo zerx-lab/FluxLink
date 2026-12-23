@@ -5,7 +5,10 @@ use fluxlink_proto::ticket::{SignedTicket, TicketFlags};
 use fluxlink_proto::wire::MAX_RELAY_INNER_PAYLOAD;
 use fluxlink_sock::{NetworkPolicy, TransportMode};
 
-use crate::{CongestionControl, PathError, PolicyGuard, SessionAuthorization, SessionAuthorizer};
+use crate::{
+    CongestionControl, NatTraversal, PathError, PolicyGuard, SessionAuthorization,
+    SessionAuthorizer,
+};
 
 /// Relay/direct lifecycle strategy for a `PeerConn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -208,6 +211,10 @@ impl PeerConn {
 
     pub(crate) const fn session_policy(&self) -> SessionPolicy {
         self.config.session_policy
+    }
+
+    pub(crate) const fn traversal(&self) -> Option<&NatTraversal> {
+        self.config.traversal.as_ref()
     }
 
     /// Records the path that QUIC now uses in the same connection. Does not call the host.
@@ -556,6 +563,11 @@ pub struct PeerConnConfig {
     pub quarantine: QuarantineConfig,
     /// Congestion controller for the data that this side sends.
     pub congestion: CongestionControl,
+    /// Lets a session on an RV look for a direct path by predicting ports, if its ticket has
+    /// punch budget beyond the eight attempts of the automatic search. An authorized peer can
+    /// then learn the type of this host's NAT and how it assigns ports. `None` turns this off.
+    /// Direct endpoints, member relays and tunnels do not use it.
+    pub traversal: Option<NatTraversal>,
 }
 
 impl Default for PeerConnConfig {
@@ -564,6 +576,7 @@ impl Default for PeerConnConfig {
             session_policy: SessionPolicy::Ephemeral,
             quarantine: QuarantineConfig::default(),
             congestion: CongestionControl::Standard,
+            traversal: None,
         }
     }
 }

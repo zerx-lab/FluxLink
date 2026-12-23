@@ -146,13 +146,15 @@ pub(super) fn allocation(samples: &[(u16, SocketAddr)]) -> NatFinding<PortAlloca
     let narrow = blocks
         .iter()
         .all(|(low, high, _)| high.saturating_sub(*low) <= BLOCK_SPAN);
-    // A sequence that has wrapped around also shows two blocks, but takes small steps.
-    let several = blocks.len() == 2 && samples.len() > MIN_ALLOCATIONS && small <= 1;
+    // A sequence that has wrapped around also shows two blocks, but takes mostly small steps.
+    let jumps = small.saturating_mul(2) < samples.len();
+    let several = blocks.len() == 2 && samples.len() > MIN_ALLOCATIONS && jumps;
     if narrow && turns && (blocks.len() == 1 || several) {
         NatFinding::Observed(PortAllocation::BlockRandom {
             blocks: blocks.into_iter().map(widen).collect(),
         })
-    } else if span >= WIDE_SPAN && small == 0 {
+    // Ports from two distant blocks can rise by chance, which is not full randomness.
+    } else if blocks.len() > 2 && span >= WIDE_SPAN && jumps {
         NatFinding::Observed(PortAllocation::FullRandom)
     } else {
         NatFinding::Unknown
@@ -418,10 +420,12 @@ mod tests {
         use NatFinding::{Conflicting, Observed, Unknown};
         use PortAllocation::{BlockRandom, FullRandom, Preserve, Sequential};
         const LOCAL: [u16; 5] = [50_000, 61_234, 52_111, 49_999, 58_000];
+        const MORE: [u16; 3] = [51_515, 60_606, 50_505];
         let classify = |ports: &[u16]| {
             let ip = "203.0.113.5".parse()?;
             let samples = LOCAL
                 .iter()
+                .chain(&MORE)
                 .zip(ports)
                 .map(|(local, port)| (*local, SocketAddr::new(ip, *port)))
                 .collect::<Vec<_>>();
@@ -455,6 +459,14 @@ mod tests {
             // The sequence wrapped around.
             ([65_534, 65_535, 1024, 1025, 1026], Unknown),
             ([1024, 60_000, 9_000, 33_000, 20_000], Observed(FullRandom)),
+            ([9_000, 9_040, 60_000, 33_000, 20_000], Observed(FullRandom)),
+            ([20_100, 20_300, 20_900, 40_100, 40_700], Unknown),
+            (
+                [20_300, 20_340, 40_100, 40_150, 20_900],
+                Observed(BlockRandom {
+                    blocks: vec![20_000..=21_200, 40_050..=40_200],
+                }),
+            ),
             (
                 [5000, 6100, 5300, 7048, 5900],
                 Observed(BlockRandom {
@@ -479,6 +491,15 @@ mod tests {
         ] {
             assert_eq!(classify(&ports)?, expected, "{ports:?}");
         }
+        // One more sample shows that the ports do not only rise.
+        assert_eq!(
+            classify(&[20_100, 20_300, 20_900, 40_100, 40_700, 20_500])?,
+            Observed(BlockRandom {
+                blocks: vec![19_834..=21_166, 39_500..=41_300],
+            })
+        );
+        let wrapped = [65_533, 65_534, 65_535, 1024, 1025, 1026, 1027, 1028];
+        assert_eq!(classify(&wrapped)?, Unknown);
         assert_eq!(classify(&[50_000, 61_234, 52_111])?, Unknown);
         assert_eq!(classify(&[])?, Unknown);
 

@@ -16,6 +16,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use bytes::Bytes;
 use fluxlink_proto::control::ObservabilityEventKind;
 use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket};
 use fluxlink_proto::{AppErrorCode, ProtoError};
@@ -40,6 +41,7 @@ use crate::{
     build_transport_config, configure_congestion, rpk_sni_for_peer,
 };
 
+mod coordinate;
 mod punch;
 mod session;
 pub(crate) mod socket;
@@ -49,6 +51,7 @@ mod upgrade;
 use punch::Inbound;
 pub(crate) use punch::{canonical, reachable};
 
+pub use coordinate::TraversalState;
 pub use session::{NativeSession, NativeStream, SessionCheck, SessionTicket};
 pub use traverse::{
     ExternalPorts, MAX_TRAVERSAL_SOCKETS, MAX_TRAVERSAL_TARGETS, Pairing, Traversal, TraversalPlan,
@@ -61,13 +64,52 @@ const TICKET_LIMIT: usize = 16 * 1024;
 const INCOMING_BUFFER: u64 = 16 * 1024;
 const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
 const BUSINESS_STREAMS: u32 = 32;
-/// One request and one answer. Neither has to wait for the other to be read.
-const CONTROL_STREAMS: u32 = 2;
+/// A request and an answer for a renewal, and one signal of the traversal. None of them has to
+/// wait for another one to be read.
+const CONTROL_STREAMS: u32 = 3;
 const BUSINESS_WINDOW: u32 = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLICY_INTERVAL: Duration = Duration::from_millis(50);
 
 type StreamPair = (SendStream, RecvStream);
+
+/// One control message. noq finishes a stream that is dropped, so the remote side would take
+/// the part written before a cancellation for the whole message. This resets it instead.
+pub(crate) struct Message {
+    send: SendStream,
+    finished: bool,
+}
+
+impl Message {
+    pub(crate) const fn new(send: SendStream) -> Self {
+        Self {
+            send,
+            finished: false,
+        }
+    }
+
+    pub(crate) async fn write_all(&mut self, data: &[u8]) -> Result<(), NativeError> {
+        Ok(self.send.write_all(data).await?)
+    }
+
+    pub(crate) async fn write_chunk(&mut self, data: Bytes) -> Result<(), NativeError> {
+        Ok(self.send.write_chunk(data).await?)
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), NativeError> {
+        self.send.finish()?;
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for Message {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _closed = self.send.reset(VarInt::from_u32(0));
+        }
+    }
+}
 
 /// Host-injected trust and live policy. The authorizer must verify issuer, signature and claims.
 pub struct SessionGuards {
@@ -258,6 +300,15 @@ pub(crate) struct RelayLink {
     pub(crate) side: Arc<Side>,
     /// The socket that control and relayed data share.
     pub(crate) port: Arc<socket::ProbePort>,
+    /// For NAT probes. This side's end of the session proves the same one.
+    pub(crate) identity: Arc<Identity>,
+}
+
+impl RelayLink {
+    /// Address that the relay observes for the shared socket.
+    fn external_address(&self) -> Option<SocketAddr> {
+        self.control.observed_external_addr().get().map(canonical)
+    }
 }
 
 /// The error and code with which a relay ended a session on its `control` connection.

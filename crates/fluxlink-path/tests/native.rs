@@ -393,6 +393,30 @@ async fn renewal_from_both_ends_at_once_carries_streams_past_the_old_deadline() 
 }
 
 #[tokio::test]
+async fn a_renewal_cancelled_by_flow_control_does_not_end_the_session() -> TestResult {
+    let client = direct(CLIENT, &Trust::new(ISSUER))?;
+    let server = direct(SERVER, &Trust::new(ISSUER))?;
+    let deadline = now()?.saturating_add(60);
+    let later = deadline.saturating_add(20);
+    let (a, b) = sessions(&client, &server, refreshable(1, deadline)).await?;
+    // Nobody reads, so these take the whole window of the connection.
+    let data = vec![0; 4 * 1024 * 1024];
+    let mut unread = Vec::new();
+    for _ in 0..5 {
+        let mut stream = a.open_bi().await?;
+        let _blocked = timeout(Duration::from_millis(500), stream.write_all(&data)).await;
+        unread.push(stream);
+    }
+    let blocked = timeout(Duration::from_millis(300), a.renew(refreshable(2, later)));
+    assert!(blocked.await.is_err());
+    // Resets the streams, which returns the window.
+    drop(unread);
+    timeout(LIMIT, a.renew(refreshable(2, later))).await??;
+    assert_eq!(b.ticket()?.payload.ticket_id, TicketId([2; 16]));
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_refused_renewal_keeps_the_ticket_and_can_be_retried() -> TestResult {
     let trust = Trust::new(ISSUER);
     let client = direct(CLIENT, &Trust::new(ISSUER))?;

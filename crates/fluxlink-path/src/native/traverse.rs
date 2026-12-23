@@ -6,32 +6,38 @@
 
 use std::collections::HashSet;
 use std::future::poll_fn;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
 use fluxlink_proto::control::ObservabilityEventKind;
 use fluxlink_proto::nat::{
-    Candidate, CandidateKind, MappingBehavior, NatFinding, NatProfile, PortAllocation,
+    Candidate, CandidateKind, FilteringBehavior, MappingBehavior, NatFinding, NatProfile,
+    PortAllocation,
 };
 use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket};
 use fluxlink_proto::wire::{ProbeKind, ProbePacket};
 use fluxlink_sock::LowTtlGuard;
 use fluxlink_sock::socket::is_ipv6_only;
-use noq::PathStatus;
+use noq::{Connection, PathStatus};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 
+use self::estimate::Side;
 use super::punch::{State, canonical, reachable, send_raw};
+use super::session::Live;
 use super::socket::{Guarded, ProbePort, Tap};
 use super::{NativeEndpoint, NativeError, NativeSession, RelayLink, bounded, unix_time};
 use crate::events::EventKeys;
 use crate::nat_probe::random;
+use crate::nat_traversal::MIN_ENTRY;
 use crate::relay_control::to_ipv6;
 use crate::{ConnectionPath, PathError, ProtocolVersion, SessionAuthorization};
+
+mod estimate;
 
 /// Most sockets that one traversal may use.
 pub const MAX_TRAVERSAL_SOCKETS: usize = 256;
@@ -45,8 +51,11 @@ const BATCH: usize = 8;
 /// Between two passes over all pairs, the first of which often finds the other side closed.
 const PASS_GAP: Duration = Duration::from_millis(300);
 const PASSES: u32 = 6;
-/// Wait for a later peer after the last pass of [`Pairing::Aligned`].
-const ALIGNED_WAIT: Duration = Duration::from_secs(2);
+/// Most pairs of one plan. Probing each of them once takes 12.5 seconds, which leaves the rest
+/// of [`LIMIT`] to select a path.
+pub(super) const MAX_PAIRS: usize = 20_000;
+/// Wait for a later peer after the last pass, unless the search lasts until [`LIMIT`].
+const LAST_WAIT: Duration = Duration::from_secs(2);
 const SELECT_INTERVAL: Duration = Duration::from_millis(100);
 const SELECT_TRIES: u32 = 10;
 /// For QUIC to validate the path that the probes have found.
@@ -61,6 +70,9 @@ const INBOX: usize = 64;
 const FROM_INITIATOR: u8 = 1;
 /// The initiator has chosen this path.
 const SELECT: u8 = 2;
+/// Exporter context of a search that the host has arranged. Its probes cannot be mistaken for
+/// those of a search that the library arranges, which count from one.
+const MANUAL_ATTEMPT: u32 = 0;
 
 const SEQUENTIAL_SOCKETS: usize = 8;
 const SEQUENTIAL_WINDOW: usize = 64;
@@ -68,7 +80,8 @@ const BLOCK_SOCKETS: usize = 64;
 const BLOCK_TARGETS: usize = 128;
 const FIRST_DYNAMIC_PORT: u16 = 1024;
 const ALIGNED_TARGETS: usize = 512;
-/// Uncertainty about the peer's first port in [`Pairing::Aligned`], in steps.
+/// Uncertainty about the peer's first port in [`Pairing::Aligned`], in steps. The estimated
+/// success is fitted to it.
 const ALIGNED_SPREAD: usize = 8;
 
 /// What one side knows about its external ports. The peers exchange this through the host.
@@ -79,7 +92,18 @@ pub struct ExternalPorts {
     /// see [`crate::observe_external_address`].
     pub observed: SocketAddr,
     pub mapping: NatFinding<MappingBehavior>,
+    /// Only for [`TraversalPlan::estimated_success`]. Without a conclusion, the NAT counts as
+    /// one that admits only the addresses to which this side has sent.
+    pub filtering: NatFinding<FilteringBehavior>,
     pub allocation: NatFinding<PortAllocation>,
+}
+
+fn owned<T: Clone>(finding: NatFinding<&T>) -> NatFinding<T> {
+    match finding {
+        NatFinding::Observed(value) => NatFinding::Observed(value.clone()),
+        NatFinding::Conflicting => NatFinding::Conflicting,
+        NatFinding::Unknown => NatFinding::Unknown,
+    }
 }
 
 impl ExternalPorts {
@@ -90,20 +114,11 @@ impl ExternalPorts {
         scope: fluxlink_proto::nat::NatObservationScope,
         now: Duration,
     ) -> Self {
-        let mapping = match profile.mapping.finding_at(scope, now) {
-            NatFinding::Observed(mapping) => NatFinding::Observed(*mapping),
-            NatFinding::Conflicting => NatFinding::Conflicting,
-            NatFinding::Unknown => NatFinding::Unknown,
-        };
-        let allocation = match profile.port_alloc.finding_at(scope, now) {
-            NatFinding::Observed(allocation) => NatFinding::Observed(allocation.clone()),
-            NatFinding::Conflicting => NatFinding::Conflicting,
-            NatFinding::Unknown => NatFinding::Unknown,
-        };
         Self {
             observed,
-            mapping,
-            allocation,
+            mapping: owned(profile.mapping.finding_at(scope, now)),
+            filtering: owned(profile.filtering.finding_at(scope, now)),
+            allocation: owned(profile.port_alloc.finding_at(scope, now)),
         }
     }
 
@@ -156,34 +171,44 @@ pub enum Pairing {
     Aligned,
 }
 
-/// What this side should do. The peer derives its own part from the same two inputs.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TraversalPlan {
-    /// Extra sockets to bind. Zero means the endpoint's own socket.
-    pub sockets: usize,
-    /// Addresses of the peer, most likely first.
-    pub targets: Vec<SocketAddr>,
-    pub pairing: Pairing,
+/// Size of one side's part of the search.
+pub(super) struct Layout {
+    pub(super) sockets: usize,
+    targets: usize,
+    pub(super) pairing: Pairing,
 }
 
-impl TraversalPlan {
-    /// Keeps the number of pairs within `budget`, the ticket's punch budget.
-    pub fn new(
+impl Layout {
+    /// The part of `local`, and the modelled chance of the whole search. `budget` is not zero.
+    pub(super) fn estimate(
         local: &ExternalPorts,
         remote: &ExternalPorts,
-        budget: u16,
-    ) -> Result<Self, NativeError> {
-        let budget = usize::from(budget);
-        if budget == 0 {
-            return Err(NativeError::PunchBudget);
+        budget: usize,
+    ) -> (Self, Option<f64>) {
+        let budget = budget.min(MAX_PAIRS);
+        let ours = Self::new(local, remote, budget);
+        let sides =
+            Side::new(local, &ours).zip(Side::new(remote, &Self::new(remote, local, budget)));
+        let chance = sides.map(|(local, remote)| estimate::success(local, remote));
+        (ours, chance)
+    }
+
+    pub(super) fn pairs(&self) -> usize {
+        match self.pairing {
+            Pairing::Grid => self.sockets.max(1).saturating_mul(self.targets),
+            Pairing::Aligned => self.targets,
         }
+    }
+
+    /// `budget` is not zero.
+    fn new(local: &ExternalPorts, remote: &ExternalPorts, budget: usize) -> Self {
         if local.counts_pairs() && remote.counts_pairs() {
-            let count = budget.min(ALIGNED_TARGETS);
-            return Ok(Self {
-                sockets: SEQUENTIAL_SOCKETS.min(count),
-                targets: remote.predict_aligned(count)?,
+            let targets = budget.min(ALIGNED_TARGETS);
+            return Self {
+                sockets: SEQUENTIAL_SOCKETS.min(targets),
+                targets,
                 pairing: Pairing::Aligned,
-            });
+            };
         }
         let mut sockets = local.sockets();
         let wanted = match remote.moving() {
@@ -201,19 +226,128 @@ impl TraversalPlan {
                 sockets = side;
             }
         }
-        let count = budget
+        let targets = budget
             .checked_div(sockets.max(1))
             .unwrap_or(1)
             .clamp(1, wanted);
-        Ok(Self {
+        Self {
             sockets,
-            targets: remote.predict(count)?,
+            targets,
             pairing: Pairing::Grid,
+        }
+    }
+}
+
+/// What this side should do. The peer derives its own part from the same two inputs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraversalPlan {
+    /// Extra sockets to bind. Zero means the endpoint's own socket.
+    pub sockets: usize,
+    /// Addresses of the peer, most likely first.
+    pub targets: Vec<SocketAddr>,
+    pub pairing: Pairing,
+    /// Modelled chance from 0 to 1 that one search with this plan finds a path. `None` if the
+    /// evidence does not tell how one of the NATs chooses its ports, or contradicts itself:
+    /// that is not a low chance.
+    ///
+    /// Use it to skip a search that is hardly worth its time and packets, and stay on the
+    /// relay or choose another peer. From the same two inputs and budget, both peers get the
+    /// same value up to rounding, which differs between platforms. A search needs both, so let
+    /// one of them decide and tell the other.
+    ///
+    /// This is no measured rate. The model takes the findings as correct, both sides as
+    /// starting together, the delay as at most 40 milliseconds one way, and the network as free
+    /// of loss and other traffic. Such traffic matters most for ports that are taken in
+    /// sequence.
+    pub estimated_success: Option<f64>,
+}
+
+impl TraversalPlan {
+    /// Keeps the number of pairs within `budget`, the ticket's punch budget, and within what
+    /// one search can probe in its time.
+    pub fn new(
+        local: &ExternalPorts,
+        remote: &ExternalPorts,
+        budget: u16,
+    ) -> Result<Self, NativeError> {
+        if budget == 0 {
+            return Err(NativeError::PunchBudget);
+        }
+        let (ours, estimated_success) = Layout::estimate(local, remote, usize::from(budget));
+        Ok(Self {
+            sockets: ours.sockets,
+            targets: match ours.pairing {
+                Pairing::Grid => remote.predict(ours.targets)?,
+                Pairing::Aligned => remote.predict_aligned(ours.targets)?,
+            },
+            pairing: ours.pairing,
+            estimated_success,
         })
+    }
+
+    /// Pairs of socket and target that this side tries.
+    pub(super) fn pairs(&self) -> usize {
+        Layout {
+            sockets: self.sockets,
+            targets: self.targets.len(),
+            pairing: self.pairing,
+        }
+        .pairs()
     }
 }
 
 impl ExternalPorts {
+    /// The ports from which a NAT with a random `allocation` chooses, without the observed one,
+    /// which is taken.
+    fn random_ports(&self, allocation: &PortAllocation) -> impl Iterator<Item = u16> {
+        let range = match allocation {
+            PortAllocation::BlockRandom { blocks } => {
+                let low = blocks.iter().map(|block| *block.start()).min();
+                let high = blocks.iter().map(|block| *block.end()).max();
+                low.unwrap_or(1).max(1)..=high.unwrap_or(0)
+            }
+            _ => FIRST_DYNAMIC_PORT..=u16::MAX,
+        };
+        range.filter(move |port| {
+            *port != self.observed.port()
+                && match allocation {
+                    // The peer supplies the blocks. They may overlap, in any number.
+                    PortAllocation::BlockRandom { blocks } => {
+                        blocks.iter().any(|block| block.contains(port))
+                    }
+                    _ => true,
+                }
+        })
+    }
+
+    /// How many [`Self::random_ports`] there are. Does not walk over them, because a peer can
+    /// have them counted at any rate.
+    fn count_random_ports(&self, allocation: &PortAllocation) -> usize {
+        let mut ranges: Vec<(u16, u16)> = match allocation {
+            PortAllocation::BlockRandom { blocks } => blocks
+                .iter()
+                .map(|block| (*block.start(), *block.end()))
+                .collect(),
+            _ => vec![(FIRST_DYNAMIC_PORT, u16::MAX)],
+        };
+        ranges.sort_unstable();
+        let observed = usize::from(self.observed.port());
+        let mut count = 0_usize;
+        // The lowest port that no earlier range has covered.
+        let mut next = 1_usize;
+        for (low, high) in ranges {
+            let new = usize::from(low).max(next)..usize::from(high).saturating_add(1);
+            if new.is_empty() {
+                continue;
+            }
+            count = count
+                .saturating_add(new.len())
+                .saturating_sub(usize::from(new.contains(&observed)));
+            next = new.end;
+        }
+        count
+    }
+
     /// The port that the NAT will probably have reached at each step. The guess for step `n`
     /// spreads with `n`: other traffic of the peer takes ports as well, so its NAT runs ahead.
     fn predict_aligned(&self, count: usize) -> Result<Vec<SocketAddr>, NativeError> {
@@ -266,15 +400,10 @@ impl ExternalPorts {
                     ports.push(port);
                 }
             }
-            Some(PortAllocation::BlockRandom { blocks }) => {
-                // The peer supplies the blocks. They may overlap, in any number.
-                let candidates: Vec<u16> = (1..=u16::MAX)
-                    .filter(|port| blocks.iter().any(|block| block.contains(port)))
-                    .collect();
-                sample(&candidates, count, &mut ports)?;
-            }
-            Some(PortAllocation::FullRandom) => {
-                let candidates: Vec<u16> = (FIRST_DYNAMIC_PORT..=u16::MAX).collect();
+            Some(
+                allocation @ (PortAllocation::BlockRandom { .. } | PortAllocation::FullRandom),
+            ) => {
+                let candidates: Vec<u16> = self.random_ports(allocation).collect();
                 sample(&candidates, count, &mut ports)?;
             }
         }
@@ -291,14 +420,11 @@ fn below(end: usize) -> Result<usize, NativeError> {
     Ok(random.checked_rem(end).unwrap_or(0))
 }
 
-/// Adds random entries of the distinct `candidates` until `chosen` has `count` or none is left.
+/// Adds random entries of the distinct `candidates`, none of which is in `chosen` yet, until
+/// that has `count` or none is left.
 fn sample(candidates: &[u16], count: usize, chosen: &mut Vec<u16>) -> Result<(), NativeError> {
-    let mut seen: HashSet<u16> = chosen.iter().copied().collect();
-    let known = candidates.iter().filter(|port| seen.contains(port)).count();
-    let available = candidates
-        .len()
-        .saturating_sub(known)
-        .saturating_add(chosen.len());
+    let mut seen = HashSet::new();
+    let available = candidates.len().saturating_add(chosen.len());
     while chosen.len() < count.min(available) {
         let Some(port) = candidates.get(below(candidates.len())?) else {
             break;
@@ -318,7 +444,8 @@ pub struct Traversal {
     /// probes: the peer knows only the external address of that one.
     pub sockets: Vec<std::net::UdpSocket>,
     /// See [`TraversalPlan::targets`]. Only addresses that the trusted rendezvous has
-    /// authorized for this peer, with other ports at most.
+    /// authorized for this peer, with other ports at most. Probes from other IP addresses
+    /// are ignored.
     pub targets: Vec<SocketAddr>,
     /// See [`TraversalPlan::pairing`].
     pub pairing: Pairing,
@@ -328,7 +455,7 @@ pub struct Traversal {
     pub warmup_ttl: Option<u32>,
 }
 
-/// Seals and opens the probes of one ticket.
+/// Seals and opens the probes of one search.
 struct Codec {
     key: [u8; 32],
     tag: [u8; 6],
@@ -336,13 +463,36 @@ struct Codec {
 }
 
 impl Codec {
-    fn new(ticket: &SignedTicket, initiator: bool) -> Self {
+    /// For peers that have no session yet.
+    fn of_ticket(ticket: &SignedTicket, initiator: bool) -> Self {
         let [t0, t1, t2, t3, t4, t5, ..] = ticket.payload.ticket_id.0;
         Self {
             key: ProbePacket::punch_key(&ticket.signature),
             tag: [t0, t1, t2, t3, t4, t5],
             role: if initiator { FROM_INITIATOR } else { 0 },
         }
+    }
+
+    /// Unlike the ticket, which it also holds, the relay cannot know this key. A renewal
+    /// does not change it.
+    fn of_session(connection: &Connection, attempt: u32) -> Result<Self, PathError> {
+        let export = |out: &mut [u8], label: &[u8]| {
+            connection
+                .export_keying_material(out, label, &attempt.to_be_bytes())
+                .map_err(|_| PathError::StaleConnection)
+        };
+        let (mut key, mut tag) = ([0; 32], [0; 6]);
+        export(&mut key, b"EXPORTER-FluxLink-v2-traverse-key")?;
+        export(&mut tag, b"EXPORTER-FluxLink-v2-traverse-tag")?;
+        Ok(Self {
+            key,
+            tag,
+            role: if connection.side().is_client() {
+                FROM_INITIATOR
+            } else {
+                0
+            },
+        })
     }
 
     fn frame(&self, kind: ProbeKind, select: bool, nonce: u32) -> [u8; 20] {
@@ -358,6 +508,30 @@ impl Codec {
             && packet.flags == expected
             && packet.verify_e2e_mac(&self.key))
         .then_some(select)
+    }
+}
+
+/// The peer can seal a probe with any source address, and each answer may take a NAT mapping.
+struct Sources {
+    allowed: HashSet<IpAddr>,
+    seen: HashSet<Hit>,
+    limit: usize,
+}
+
+impl Sources {
+    fn new(pairs: &[(usize, SocketAddr)]) -> Self {
+        Self {
+            allowed: pairs.iter().map(|(_, target)| target.ip()).collect(),
+            seen: HashSet::new(),
+            limit: pairs.len().max(MIN_ENTRY),
+        }
+    }
+
+    /// Whether `from` may be answered. Its address must be canonical, as those of the pairs.
+    fn admit(&mut self, from: Hit) -> bool {
+        self.allowed.contains(&from.remote.ip())
+            && (self.seen.contains(&from)
+                || (self.seen.len() < self.limit && self.seen.insert(from)))
     }
 }
 
@@ -432,7 +606,7 @@ async fn receive_any(sockets: &[UdpSocket]) -> Probe {
     .await
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Hit {
     lane: usize,
     remote: SocketAddr,
@@ -448,8 +622,10 @@ struct Selecting {
 struct Search<'a> {
     lanes: Lanes<'a>,
     codec: Codec,
+    sources: Sources,
     pairs: Vec<(usize, SocketAddr)>,
-    pairing: Pairing,
+    /// Ends soon after the last pass. Otherwise the peer may start late.
+    prompt: bool,
     first_nonce: u32,
     issued: u32,
 }
@@ -458,14 +634,12 @@ impl<'a> Search<'a> {
     /// `port` and `local` are those of the shared socket, which probes if `sockets` is empty.
     /// Sends the warm-up, so the pairs must be paid for.
     fn new(
-        ticket: &SignedTicket,
-        initiator: bool,
+        codec: Codec,
         (port, local): (&'a ProbePort, SocketAddr),
         sockets: Vec<std::net::UdpSocket>,
         (pairs, pairing): (Vec<(usize, SocketAddr)>, Pairing),
         warmup_ttl: Option<u32>,
     ) -> Result<Self, NativeError> {
-        let codec = Codec::new(ticket, initiator);
         let lanes = if sockets.is_empty() {
             // Listens before the first packet leaves, to hear every answer.
             let (inbox, tap) = port.taps().listen(codec.tag, INBOX);
@@ -489,8 +663,9 @@ impl<'a> Search<'a> {
         Ok(Self {
             lanes,
             codec,
+            sources: Sources::new(&pairs),
             pairs,
-            pairing,
+            prompt: pairing == Pairing::Aligned,
             first_nonce: u32::from_be_bytes(random()?),
             issued: 0,
         })
@@ -508,7 +683,7 @@ impl<'a> Search<'a> {
         let socket = pool.swap_remove(hit.lane);
         pool.clear();
         if self.codec.role != FROM_INITIATOR {
-            linger(&socket, &self.codec).await;
+            linger(&socket, hit.lane, &self.codec, &mut self.sources).await;
         }
         Ok(Some(socket))
     }
@@ -535,7 +710,7 @@ impl<'a> Search<'a> {
     }
 
     /// Runs until both sides agree on a path. The caller sets the deadline, before which only
-    /// an aligned search gives up.
+    /// a prompt search gives up.
     async fn run(&mut self) -> Result<Hit, NativeError> {
         let initiator = self.codec.role == FROM_INITIATOR;
         let mut ticks = interval(TICK);
@@ -550,6 +725,9 @@ impl<'a> Search<'a> {
                     let (lane, from, packet) = received?;
                     let Some(select) = self.codec.open(&packet) else {continue};
                     let hit = Hit { lane, remote: from };
+                    if !self.sources.admit(hit) {
+                        continue;
+                    }
                     match packet.kind {
                         ProbeKind::Request => {
                             self.respond(hit, select, packet.seq_nonce).await;
@@ -600,9 +778,7 @@ impl<'a> Search<'a> {
                         selecting = None;
                     }
                     if passes >= PASSES {
-                        if self.pairing == Pairing::Aligned
-                            && now.saturating_duration_since(resume) >= ALIGNED_WAIT
-                        {
+                        if self.prompt && now.saturating_duration_since(resume) >= LAST_WAIT {
                             return Err(NativeError::PunchTimeout);
                         }
                         continue;
@@ -629,18 +805,19 @@ impl<'a> Search<'a> {
     async fn answer(&mut self) -> Result<(), NativeError> {
         loop {
             let (lane, remote, packet) = self.lanes.receive().await?;
+            let hit = Hit { lane, remote };
             if packet.kind == ProbeKind::Request
                 && let Some(select) = self.codec.open(&packet)
+                && self.sources.admit(hit)
             {
-                self.respond(Hit { lane, remote }, select, packet.seq_nonce)
-                    .await;
+                self.respond(hit, select, packet.seq_nonce).await;
             }
         }
     }
 }
 
 /// Repeats the confirmation until QUIC arrives, which stays in the socket's queue.
-async fn linger(socket: &UdpSocket, codec: &Codec) {
+async fn linger(socket: &UdpSocket, lane: usize, codec: &Codec, sources: &mut Sources) {
     let answering = async {
         loop {
             let mut buf = [0; 21];
@@ -655,8 +832,10 @@ async fn linger(socket: &UdpSocket, codec: &Codec) {
                 return;
             };
             let _read = socket.try_recv_from(&mut buf);
+            let remote = canonical(from);
             if packet.kind == ProbeKind::Request
                 && let Some(select) = codec.open(&packet)
+                && sources.admit(Hit { lane, remote })
             {
                 let frame = codec.frame(ProbeKind::Response, select, packet.seq_nonce);
                 let _lost = socket.send_to(&frame, from).await;
@@ -735,9 +914,10 @@ impl NativeEndpoint {
         pairs.truncate(state.reserve(ticket, peers.remote, pairs.len())?);
         self.guards.require_udp()?;
         let initiator = peers.initiator != peers.remote;
+        let codec = Codec::of_ticket(ticket, initiator);
         let shared = (&state.port, local);
         let pairs = (pairs, pairing);
-        let mut search = Search::new(ticket, initiator, shared, sockets, pairs, warmup_ttl)?;
+        let mut search = Search::new(codec, shared, sockets, pairs, warmup_ttl)?;
         let route = ConnectionPath::Direct;
         let searching = self
             .guards
@@ -830,8 +1010,7 @@ impl NativeSession {
     /// Address that the relay observes for the socket which this session shares with its
     /// relay connection. This is the socket that a [`Traversal`] without `sockets` uses.
     pub fn external_address(&self) -> Option<SocketAddr> {
-        let relay = self.live.relay.as_ref()?;
-        relay.control.observed_external_addr().get().map(canonical)
+        self.live.relay.as_ref()?.external_address()
     }
 
     /// As [`NativeEndpoint::traverse`], for a session that runs over a relay. The session
@@ -840,7 +1019,8 @@ impl NativeSession {
     ///
     /// A relayed session already tries the addresses that both sides observe. Use this when
     /// it stays on the relay. Both sides can agree on the time and exchange their
-    /// [`ExternalPorts`] over the session itself. Do not renew the ticket meanwhile.
+    /// [`ExternalPorts`] over the session itself. With [`crate::PeerConnConfig::traversal`]
+    /// the library does all of that, and this fails.
     ///
     /// Uses the punch budget of the session's first ticket beyond the eight attempts that
     /// belong to the automatic search. If this fails, the session stays on the relay.
@@ -848,12 +1028,23 @@ impl NativeSession {
         let started = Instant::now();
         let relay = self.live.relay.as_ref();
         let relay = relay.ok_or(PathError::InvalidPathState)?;
+        if self.live.peer.borrow().traversal().is_some() {
+            return Err(PathError::InvalidPathState.into());
+        }
         let _turn = self.live.traversing.lock().await;
         if self.route()? == ConnectionPath::Direct {
             return Ok(());
         }
+        let beside = Beside {
+            attempt: MANUAL_ATTEMPT,
+            prompt: traversal.pairing == Pairing::Aligned,
+            pay: |wanted| relay.gate.take_spare(wanted),
+        };
         // Boxed to keep the caller's future small.
-        Box::pin(self.guarded(self.traverse_beside(relay, traversal))).await?;
+        let searching = Box::pin(self.guarded(self.live.search(relay, traversal, beside)));
+        if searching.await? == Ending::Nothing {
+            return Err(NativeError::PunchTimeout);
+        }
         let keys = EventKeys::from(&self.ticket()?.payload);
         self.live
             .guards
@@ -863,12 +1054,35 @@ impl NativeSession {
             });
         Ok(())
     }
+}
 
-    async fn traverse_beside(
+/// How a search beside a relayed session differs by who has arranged it.
+pub(super) struct Beside<P> {
+    /// Number of the search within the session. Both sides must use the same one.
+    pub(super) attempt: u32,
+    pub(super) prompt: bool,
+    /// Pays for up to the given number of pairs and returns how many may be tried.
+    pub(super) pay: P,
+}
+
+/// How a search beside a relayed session has ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Ending {
+    /// The session is on the path that the search has found.
+    Found,
+    /// The session was on another direct path before any probe came through.
+    Overtaken,
+    /// No probe came through.
+    Nothing,
+}
+
+impl Live {
+    pub(super) async fn search(
         &self,
         relay: &RelayLink,
         traversal: Traversal,
-    ) -> Result<(), NativeError> {
+        beside: Beside<impl FnOnce(usize) -> usize>,
+    ) -> Result<Ending, NativeError> {
         let Traversal {
             sockets,
             targets,
@@ -879,23 +1093,31 @@ impl NativeSession {
         let deadline = deadline.ok_or(NativeError::Clock)?;
         let local = relay.gate.local();
         let mut pairs = pairs((local, false), &sockets, &targets, pairing)?;
-        pairs.truncate(relay.gate.take_spare(pairs.len()));
+        pairs.truncate((beside.pay)(pairs.len()));
         if pairs.is_empty() {
             return Err(NativeError::PunchBudget);
         }
-        let ticket = self.ticket()?;
-        let peers = self.peers();
-        let initiator = peers.initiator != peers.remote;
+        let codec = Codec::of_session(&self.connection, beside.attempt)?;
+        let initiator = codec.role == FROM_INITIATOR;
         let shared = (&*relay.port, local);
         let pairs = (pairs, pairing);
-        let mut search = Search::new(&ticket, initiator, shared, sockets, pairs, warmup_ttl)?;
-        let hit = bounded(deadline, NativeError::PunchTimeout, search.run()).await?;
+        let mut search = Search::new(codec, shared, sockets, pairs, warmup_ttl)?;
+        search.prompt = beside.prompt;
+        let searching = bounded(deadline, NativeError::PunchTimeout, search.run());
+        let hit = tokio::select! {
+            // The automatic search can still be faster.
+            () = self.on_direct_path() => return Ok(Ending::Overtaken),
+            hit = searching => match hit {
+                Err(NativeError::PunchTimeout) => return Ok(Ending::Nothing),
+                hit => hit?,
+            },
+        };
 
         let Some(socket) = search.winner(hit).await? else {
             relay.gate.grant(hit.remote);
             let opening = self.open_beside(to_ipv6(hit.remote));
             return tokio::select! {
-                opened = opening => opened,
+                opened = opening => opened.map(|()| Ending::Found),
                 stopped = search.answer(), if !initiator => {
                     stopped.and(Err(PathError::StaleConnection.into()))
                 }
@@ -910,34 +1132,96 @@ impl NativeSession {
         let socket = noq::default_runtime()
             .ok_or(NativeError::NoRuntime)?
             .wrap_udp_socket(socket)?;
-        let network = Arc::clone(&self.live.guards.network);
-        let peer = relay.side.attach(
+        let network = Arc::clone(&self.guards.network);
+        let attached = relay.side.attach(
             Box::new(Guarded::new(socket, ConnectionPath::Direct, network)),
             remote,
         );
-        self.open_beside(peer)
-            .await
-            .inspect_err(|_| relay.side.detach(peer))
+        let opened = self.open_beside(attached.peer()).await;
+        opened.map(|()| Ending::Found)
+    }
+
+    pub(super) async fn on_direct_path(&self) {
+        loop {
+            let changed = self.path_changed.notified();
+            if self.peer.borrow().route() == ConnectionPath::Direct {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// Waits until the session prefers a direct path. The dialing side opens the one to `peer`.
     async fn open_beside(&self, peer: SocketAddr) -> Result<(), NativeError> {
-        let connection = &self.live.connection;
-        if connection.side().is_client() {
+        if self.connection.side().is_client() {
             // Dropping the future does not cancel the attempt. The upgrade task takes over.
-            drop(connection.open_path(peer, PathStatus::Backup));
+            drop(self.connection.open_path(peer, PathStatus::Backup));
         }
-        let promoted = async {
-            loop {
-                let changed = self.live.path_changed.notified();
-                if self.route()? == ConnectionPath::Direct {
-                    return Ok(());
-                }
-                changed.await;
-            }
-        };
-        timeout(OPEN_LIMIT, promoted)
+        timeout(OPEN_LIMIT, self.on_direct_path())
             .await
-            .map_err(|_| NativeError::PunchTimeout)?
+            .map_err(|_| NativeError::PunchTimeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_ports_are_counted_as_they_are_listed() -> Result<(), Box<dyn std::error::Error>> {
+        #[expect(
+            clippy::reversed_empty_ranges,
+            clippy::single_range_in_vec_init,
+            reason = "a peer's word, and lists of ranges"
+        )]
+        let blocks = [
+            vec![],
+            vec![0..=0],
+            vec![9..=9],
+            vec![1..=u16::MAX],
+            vec![0..=u16::MAX, 5..=20],
+            vec![100..=199, 300..=399],
+            vec![150..=250, 100..=199],
+            vec![100..=300, 120..=130, 125..=400],
+            vec![20..=10, 5..=12],
+            vec![u16::MAX..=u16::MAX, 100..=200],
+        ];
+        let blocks = blocks.map(|blocks| PortAllocation::BlockRandom { blocks });
+        for allocation in blocks.iter().chain([&PortAllocation::FullRandom]) {
+            for port in [1, 9, 125, 150, 200, 1024, 40_000, u16::MAX] {
+                let external = ExternalPorts {
+                    observed: SocketAddr::new("192.0.2.1".parse()?, port),
+                    mapping: NatFinding::Unknown,
+                    filtering: NatFinding::Unknown,
+                    allocation: NatFinding::Unknown,
+                };
+                assert_eq!(
+                    external.count_random_ports(allocation),
+                    external.random_ports(allocation).count(),
+                    "{port} {allocation:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_search_answers_a_limited_number_of_sources() -> Result<(), Box<dyn std::error::Error>> {
+        let target: SocketAddr = "192.0.2.1:9".parse()?;
+        let mut sources = Sources::new(&[(0, target)]);
+        let from = |port| Hit {
+            lane: 0,
+            remote: SocketAddr::new(target.ip(), port),
+        };
+        assert!((1..=256).all(|port| sources.admit(from(port))));
+        assert!(!sources.admit(from(257)));
+        // A known source does not count again.
+        assert!(sources.admit(from(256)));
+        let mut fresh = Sources::new(&[(0, target)]);
+        assert!(!fresh.admit(Hit {
+            lane: 0,
+            remote: "192.0.2.2:9".parse()?,
+        }));
+        Ok(())
     }
 }

@@ -88,7 +88,7 @@
 | **多协议内容与映射上报** | `POST /catalog/report` | `UserAuth` + `dev` + `app_id` | 接收 100% 原协议纯回源样本或社区认证发布者签名样本，提交 `ResourceKey`（`HttpUrl`/`FtpUrl`/`BtFile`/`Ed2k`/`StrongDigest`/`Custom`）、`ContentMetadata` 与 `content_id`；入库 `content_registry` 与 `resource_mappings` 并按风险策略走共识或审核 |
 | **目录查询与透明日志** | `POST /catalog/lookup`、`GET /tlog/{checkpoint,tile/...}` | 登录用户 / `app_id` | 按 `ResourceKey`（或跨协议 `StrongDigest`）查询处于 `Active` 状态的 `content_id`、元数据、收录证明与见证人联署 Checkpoint（采用 `tlog_tiles` / `tlog_checkpoint` / `tlog_cosignature`） |
 | **做种者公告** | `POST /peers/announce`、`DELETE /peers/announce` | `UserAuth` + `dev` + `app_id` | 内容集合变化时推送 + 低频续期；提交 NAT 画像、归属会合节点与持有 `content_id` 列表；更新 `peer_registry` 并标注 GeoIP 运营商/省份桶 |
-| **候选匹配与审计签票** | `POST /peers/match` | `UserAuth` + `dev` + `app_id` | 实时核查内容、映射、节点信誉、用户同意与宿主配额，按有效分片、网络和出口多样性选择候选。默认签发 `Direct`；中继票另行绑定目标、激活代次和额度。同步落库 `ticket_audit` |
+| **候选匹配与审计签票** | `POST /peers/match` | `UserAuth` + `dev` + `app_id` | 实时核查内容、映射、节点信誉、用户同意与宿主配额，按有效分片、网络和出口多样性选择候选。默认签发 `Direct`；中继票另行绑定目标、激活代次和额度；允许困难 NAT 打洞时，`punch_budget` 建议为 4104（见 [08 §3.1](08-relay-coordinated-traversal.md)）。同步落库 `ticket_audit` |
 | **回执** | `POST /audit/receipts` | `UserAuth` + `dev` + `app_id` | 核对 `SignedReceipt` 与签票记录。按 `audit_trace_id` 关联中继计量，单方声明与争议分开存储 |
 | **策略** | `GET /policy/envelope` | 签名快照或连续增量 | 缺口请求全量。新鲜度不因 304 延长，支持在线推送与确认 |
 | **中继激活** | `POST /relays/activate` | 认证中继 | 登记唯一代次（原生 RV 取 `activate` 返回值）、策略水位与可信密钥表，账本丢失必须重新激活 |

@@ -7,9 +7,11 @@ use std::future::{pending, poll_fn};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fluxlink_proto::control::ObservabilityEventKind;
+use fluxlink_sock::MappedAddr;
 use fluxlink_sock::policy::collect_host_candidates;
 use futures_core::Stream;
 use noq::{FourTuple, NetworkChangeHint, Path, PathEvent, PathId, PathStatus, VarInt};
@@ -140,7 +142,10 @@ async fn switch(live: &Live, relay: &RelayLink) {
                 Ok(event) => paths.handle(&event),
                 Err(_lagged) => paths.resync(),
             },
-            _offer = next(&mut offers) => paths.try_soon(),
+            _offer = next(&mut offers) => {
+                live.moves.send_modify(|moves| moves.peer = moves.peer.wrapping_add(1));
+                paths.try_soon();
+            }
             address = async {
                 match &mut observed {
                     Some(observed) => next(observed).await,
@@ -153,6 +158,7 @@ async fn switch(live: &Live, relay: &RelayLink) {
                 paths.try_soon();
             }
             () = live.network_changed.notified() => {
+                live.moves.send_modify(|moves| moves.own = moves.own.wrapping_add(1));
                 paths.advertise(external).await;
                 paths.failures = 0;
                 paths.try_soon();
@@ -168,8 +174,13 @@ async fn switch(live: &Live, relay: &RelayLink) {
                     None => pending().await,
                 }
             } => {
-                paths.advertise(external).await;
-                paths.attempt();
+                if live.paused.load(Ordering::Acquire) {
+                    // New destinations would take ports that the search has predicted.
+                    paths.next = after(FIRST_RETRY);
+                } else {
+                    paths.advertise(external).await;
+                    paths.attempt();
+                }
             }
         }
     }
@@ -313,8 +324,12 @@ impl Paths<'_> {
             }
             return;
         }
-        if self.relay.side.is_current(remote) {
+        if self.relay.side.claim(remote) {
             self.pooled = Some((id, remote));
+        } else if MappedAddr::is_in_mapped_prefix(remote) {
+            // Its socket has been closed meanwhile, so the path would swallow all packets.
+            let _closed = path.close();
+            return;
         }
         // The first one wins, usually the shortest. The client also decides for the server.
         if self.is_client() && !self.direct.is_empty() {
