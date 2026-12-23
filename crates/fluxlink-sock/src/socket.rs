@@ -25,6 +25,27 @@ pub fn probe_udp_offload_caps(socket: &UdpSocket) -> Result<UdpOffloadCaps, Sock
     })
 }
 
+/// Turns receive coalescing (URO) on or off where the platform leaves it to the application.
+///
+/// Only Windows does: `noq-udp` keeps URO off there because some systems merge datagrams
+/// without reporting their size (quinn#2041). Check every batch with
+/// [`crate::BatchDetector`] while it is on. Returns `false` on other platforms, whose socket
+/// keeps the default of `noq-udp`.
+#[cfg(windows)]
+pub fn set_receive_coalescing(socket: &UdpSocket, enable: bool) -> std::io::Result<bool> {
+    UdpSocketState::new(UdpSockRef::from(socket))?.set_gro(UdpSockRef::from(socket), enable)?;
+    Ok(true)
+}
+
+/// Turns receive coalescing (URO) on or off where the platform leaves it to the application.
+///
+/// Only Windows does. This platform keeps the default of `noq-udp`, so nothing changes and the
+/// result is always `false`.
+#[cfg(not(windows))]
+pub fn set_receive_coalescing(_socket: &UdpSocket, _enable: bool) -> std::io::Result<bool> {
+    Ok(false)
+}
+
 /// Binds a non-blocking UDP socket with optional cross-platform non-root interface binding.
 ///
 /// - IPv6 sockets explicitly enable `IPV6_V6ONLY` so dual-stack main IPv4/IPv6 sockets remain strictly separated.
