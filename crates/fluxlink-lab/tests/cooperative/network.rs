@@ -230,6 +230,7 @@ impl Network {
             audit_trace_id: AuditTraceId([59; 16]),
             lifetime_secs: 120,
             punch_budget: 2,
+            renewable: false,
             route: Route::Direct,
         };
         let ticket = directory.issue(grant, ISSUER.into(), &issuer, now()?)?;

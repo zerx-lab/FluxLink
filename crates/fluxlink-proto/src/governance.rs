@@ -77,6 +77,9 @@ pub enum Route {
         target: RelayTarget,
         instance: [u8; 16],
         quota_bytes: u64,
+        /// Also let the holders reach an RV through its `WebSocket` tunnel, for networks
+        /// without UDP. A member relay has no tunnel.
+        tunnel: bool,
     },
 }
 
@@ -88,6 +91,9 @@ pub struct Grant {
     pub audit_trace_id: AuditTraceId,
     pub lifetime_secs: u16,
     pub punch_budget: u16,
+    /// The parties may replace this ticket by a later one of the same scope without
+    /// interrupting the session. Each replacement is a new grant and passes every check.
+    pub renewable: bool,
     pub route: Route,
 }
 
@@ -111,17 +117,25 @@ impl Grant {
                 target,
                 instance,
                 quota_bytes,
+                tunnel,
             } => {
                 if !allow_relay || quota_bytes == 0 {
                     return Err(GovernanceError::Ineligible);
                 }
                 let flags = match &target {
-                    RelayTarget::Rv { rv_id } if !rv_id.is_empty() => TicketFlags::ALLOW_RELAY_DATA,
+                    RelayTarget::Rv { rv_id } if !rv_id.is_empty() => {
+                        if tunnel {
+                            TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_TCP_FALLBACK)
+                        } else {
+                            TicketFlags::ALLOW_RELAY_DATA
+                        }
+                    }
                     // A party cannot also be the independent relay between both.
                     RelayTarget::Peer {
                         relay_pk,
                         static_endpoints,
-                    } if !static_endpoints.is_empty()
+                    } if !tunnel
+                        && !static_endpoints.is_empty()
                         && *relay_pk != self.initiator.peer
                         && *relay_pk != self.responder.peer =>
                     {
@@ -131,6 +145,11 @@ impl Grant {
                 };
                 (target, instance, quota_bytes, flags)
             }
+        };
+        let flags = if self.renewable {
+            flags.union(TicketFlags::ALLOW_REFRESH)
+        } else {
+            flags
         };
         let payload = TicketPayload {
             version: PROTOCOL_VERSION,

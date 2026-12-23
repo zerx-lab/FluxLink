@@ -58,6 +58,7 @@ fn grant(binding: ContentBinding, id: u8, route: Route) -> Grant {
         audit_trace_id: AuditTraceId([id; 16]),
         lifetime_secs: 120,
         punch_budget: 8,
+        renewable: false,
         route,
     }
 }
@@ -750,6 +751,7 @@ fn lifting_a_relay_ban_does_not_revive_grants_for_receivers_running_behind()
         },
         instance: [7; 16],
         quota_bytes: 1024,
+        tunnel: false,
     };
     let ticket = host.issue(grant(host.original, 1, route))?;
     let expiry = ticket.payload.expires_at;
@@ -846,6 +848,7 @@ fn raising_the_epoch_floor_does_not_spend_the_target_budget_on_dead_tickets()
             },
             instance: [9; 16],
             quota_bytes: 1024,
+            tunnel: false,
         },
     ))?;
     // The bans and the relaying-off target use the whole receiver budget. The floor
@@ -898,6 +901,7 @@ fn turning_relaying_off_takes_one_target_for_any_number_of_grants()
             },
             instance: [9; 16],
             quota_bytes: 1024,
+            tunnel: false,
         };
         tickets.push(host.issue(grant(host.original, id, route))?);
     }
@@ -1087,6 +1091,7 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
         },
         instance: [9; 16],
         quota_bytes,
+        tunnel: false,
     };
     host.publish(1, Rules::default())?;
     assert!(matches!(
@@ -1113,6 +1118,7 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
             },
             instance: [9; 16],
             quota_bytes: 1024,
+            tunnel: false,
         };
         match host.issue(grant(binding, id, route)) {
             Ok(ticket) => {
@@ -1318,5 +1324,49 @@ fn tracker_prefers_useful_reachable_peers_on_distinct_exits_and_allows_co_downlo
         host.directory.select(&request, &offers, NOW)?,
         [member(binding, 4).peer, member(binding, 5).peer]
     );
+    Ok(())
+}
+
+#[test]
+fn issuer_alone_decides_on_renewal_and_tunnels() -> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let binding = host.original;
+    host.publish(
+        1,
+        Rules {
+            allow_relay: true,
+            ..Rules::default()
+        },
+    )?;
+    let route = |target, tunnel| Route::Relay {
+        target,
+        instance: [9; 16],
+        quota_bytes: 1024,
+        tunnel,
+    };
+    let rv = || RelayTarget::Rv {
+        rv_id: "rv-1".into(),
+    };
+
+    let plain = host.issue(grant(binding, 1, route(rv(), false)))?;
+    assert_eq!(plain.payload.flags, TicketFlags::ALLOW_RELAY_DATA);
+    let tunnelled = host.issue(grant(binding, 2, route(rv(), true)))?;
+    assert_eq!(
+        tunnelled.payload.flags,
+        TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_TCP_FALLBACK)
+    );
+    let member_relay = RelayTarget::Peer {
+        relay_pk: PeerId([3; 32]),
+        static_endpoints: vec!["203.0.113.7:443".parse()?],
+    };
+    assert!(matches!(
+        host.issue(grant(binding, 3, route(member_relay, true))),
+        Err(GovernanceError::Ineligible)
+    ));
+
+    let mut request = grant(binding, 4, Route::Direct);
+    request.renewable = true;
+    let renewable = host.issue(request)?;
+    assert_eq!(renewable.payload.flags, TicketFlags::ALLOW_REFRESH);
     Ok(())
 }
