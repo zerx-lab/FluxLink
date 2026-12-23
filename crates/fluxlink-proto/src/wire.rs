@@ -34,6 +34,7 @@ pub const RELAY_HEADER_LEN: usize = 17;
 pub const MAX_RELAY_INNER_PAYLOAD: usize = 1200;
 
 const PROBE_MAC_DOMAIN: &[u8] = b"fluxlink-probe-v1";
+const PUNCH_KEY_CONTEXT: &str = "fluxlink 2026-12 punch probe key v1";
 const RELAY_MAC_DOMAIN: &[u8] = b"fluxlink-relay-0x0c-v1";
 const NAT_PROBE_MAC_DOMAIN: &[u8] = b"fluxlink-natprobe-v1";
 
@@ -143,6 +144,14 @@ pub struct ProbePacket {
 }
 
 impl ProbePacket {
+    /// Key for probes before the peers have a session, from the signature of their ticket.
+    ///
+    /// Only the peers, the issuer and a relay that has seen the ticket know that signature.
+    /// Such a probe may therefore locate a path but must never authorize anything.
+    pub fn punch_key(ticket_signature: &[u8; 64]) -> [u8; 32] {
+        blake3::derive_key(PUNCH_KEY_CONTEXT, ticket_signature)
+    }
+
     /// Computes the 8-byte truncated keyed BLAKE3 MAC using an E2E-derived 32-byte key.
     pub fn compute_e2e_mac(
         e2e_key: &[u8; 32],
@@ -432,12 +441,81 @@ impl RelayHeader {
     }
 }
 
+/// Meaning of a `0x0D` frame, carried in [`NatProbePacket::flags`]. The tag covers the flags, so
+/// a request can never be reflected as a reply. Every reply has the length of its request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NatProbeKind {
+    /// Client to primary: answer from the primary socket with a [`Self::Report`].
+    RequestReport,
+    /// Client to primary: answer from the alternate port.
+    RequestAlternatePort,
+    /// Client to primary: answer from the alternate IP.
+    RequestAlternateIp,
+    /// Hairpin self-test between two sockets of one host. Not meant for a rendezvous.
+    Hairpin,
+    /// Reply from the primary socket. How many replies the kernel has accepted so far on each
+    /// alternate socket for this client, saturating at [`NatProbeKind::MAX_REPORTED_SENDS`].
+    Report {
+        /// Replies sent from the alternate port.
+        port_sends: u8,
+        /// Replies sent from the alternate IP.
+        ip_sends: u8,
+    },
+    /// Reply from the alternate port.
+    AlternatePort,
+    /// Reply from the alternate IP.
+    AlternateIp,
+}
+
+impl NatProbeKind {
+    /// Largest send count that a [`Self::Report`] can carry.
+    pub const MAX_REPORTED_SENDS: u8 = 3;
+    const REPORT: u8 = 0xC0;
+
+    /// Encodes the kind. Larger send counts saturate.
+    pub fn flags(self) -> u8 {
+        match self {
+            Self::RequestReport => 0x01,
+            Self::RequestAlternatePort => 0x02,
+            Self::RequestAlternateIp => 0x03,
+            Self::Hairpin => 0x04,
+            Self::AlternatePort => 0x82,
+            Self::AlternateIp => 0x83,
+            Self::Report {
+                port_sends,
+                ip_sends,
+            } => {
+                Self::REPORT
+                    | (port_sends.min(Self::MAX_REPORTED_SENDS) << 2)
+                    | ip_sends.min(Self::MAX_REPORTED_SENDS)
+            }
+        }
+    }
+
+    /// Decodes a flags byte. Unassigned values yield `None`.
+    pub const fn from_flags(flags: u8) -> Option<Self> {
+        match flags {
+            0x01 => Some(Self::RequestReport),
+            0x02 => Some(Self::RequestAlternatePort),
+            0x03 => Some(Self::RequestAlternateIp),
+            0x04 => Some(Self::Hairpin),
+            0x82 => Some(Self::AlternatePort),
+            0x83 => Some(Self::AlternateIp),
+            Self::REPORT..=0xCF => Some(Self::Report {
+                port_sends: (flags >> 2) & Self::MAX_REPORTED_SENDS,
+                ip_sends: flags & Self::MAX_REPORTED_SENDS,
+            }),
+            _ => None,
+        }
+    }
+}
+
 /// 20-byte NAT filtering probe frame (`0x0D` `NatProbe`).
 ///
 /// Layout: `[0x0D: 1B][flags: 1B][reserved: 2B][challenge: 8B][auth_tag: 8B]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct NatProbePacket {
-    /// Probe flags (e.g. alternate IP vs alternate port probe indicator).
+    /// Probe flags. See [`NatProbeKind`].
     pub flags: u8,
     /// 64-bit random challenge echoed by the rendezvous probe responder.
     pub challenge: u64,
@@ -473,6 +551,17 @@ impl NatProbePacket {
             self.auth_tag,
             Self::compute_auth_tag(key, self.flags, self.challenge),
         )
+    }
+
+    /// Builds a hairpin self-test frame. The 128-bit random `nonce` fills the challenge and tag
+    /// fields: the sender and the receiver are one host, so there is no key to authenticate with.
+    pub fn new_hairpin(nonce: [u8; 16]) -> Self {
+        let [c0, c1, c2, c3, c4, c5, c6, c7, auth_tag @ ..] = nonce;
+        Self {
+            flags: NatProbeKind::Hairpin.flags(),
+            challenge: u64::from_be_bytes([c0, c1, c2, c3, c4, c5, c6, c7]),
+            auth_tag,
+        }
     }
 
     /// Encodes the packet into its fixed 20-byte wire representation.
@@ -527,6 +616,39 @@ impl NatProbePacket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nat_probe_kinds_have_one_canonical_flags_byte() -> Result<(), Box<dyn std::error::Error>> {
+        let mut assigned = 0;
+        for flags in 0..=u8::MAX {
+            if let Some(kind) = NatProbeKind::from_flags(flags) {
+                assert_eq!(kind.flags(), flags);
+                assigned += 1;
+            }
+        }
+        // Six plain kinds and every pair of two-bit counts.
+        assert_eq!(assigned, 6 + 16);
+        let report = NatProbeKind::Report {
+            port_sends: 200,
+            ip_sends: 1,
+        };
+        assert_eq!(
+            NatProbeKind::from_flags(report.flags()),
+            Some(NatProbeKind::Report {
+                port_sends: 3,
+                ip_sends: 1
+            })
+        );
+        let nonce = std::array::from_fn(|i| u8::try_from(i).unwrap_or(u8::MAX));
+        let wire = NatProbePacket::new_hairpin(nonce).encode();
+        assert_eq!(wire.get(..4), Some([0x0D, 0x04, 0, 0].as_slice()));
+        assert_eq!(wire.get(4..), Some(nonce.as_slice()));
+        assert_eq!(
+            NatProbePacket::decode(&wire)?,
+            NatProbePacket::new_hairpin(nonce)
+        );
+        Ok(())
+    }
 
     #[test]
     fn first_byte_classification_covers_all_rfc9443_buckets()

@@ -450,8 +450,6 @@ pub enum SessionCloseReason {
 /// Structured lifecycle event category emitted through `ObservabilitySink`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ObservabilityEventKind {
-    /// Active NAT profile was updated.
-    NatProfileUpdated,
     /// One destination was debited from the signed punch budget and is being tried.
     PunchAttempted {
         /// Origin of the candidate address.
@@ -460,6 +458,12 @@ pub enum ObservabilityEventKind {
     /// Both peers accepted the ticket and the session can carry business data.
     SessionEstablished {
         /// Path that carries the session.
+        path: SessionPath,
+    },
+    /// An established session changed its path without interruption, e.g. from the relay to
+    /// a direct path or back.
+    SessionPathChanged {
+        /// Path that carries the session from now on.
         path: SessionPath,
     },
     /// An established session ended. Emitted once for each `SessionEstablished`.
@@ -476,10 +480,15 @@ pub enum ObservabilityEventKind {
         /// Elapsed milliseconds until selection.
         elapsed_ms: u32,
     },
-    /// Path upgraded, degraded, or failed over to backup relay.
-    PathTransition {
-        /// Transition summary label.
-        transition: String,
+    /// The local handle of a business stream was released. May follow the `SessionClosed` of
+    /// a session that did not end locally.
+    StreamClosed {
+        /// QUIC stream ID, unique within the session.
+        stream_id: u64,
+        /// Bytes that QUIC accepted for sending. Not evidence that the peer has read them.
+        sent_bytes: u64,
+        /// Bytes delivered to the local application.
+        received_bytes: u64,
     },
     /// Session or stream rejected by `PolicyGuard` or `SessionAuthorizer`.
     PolicyRejected {

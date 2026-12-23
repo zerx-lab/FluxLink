@@ -1,4 +1,5 @@
 use core::fmt;
+use std::net::Ipv6Addr;
 
 /// Application-level error codes carried in QUIC `RESET_STREAM` / `STOP_SENDING`
 /// or governance termination events.
@@ -124,6 +125,14 @@ pub enum ProtoError {
     UnsupportedVersion(u8),
     #[error("missing relay instance or content binding")]
     MissingBinding,
+    /// Not an RFC 6052 prefix length, nonzero bits 64 to 71, or not a unicast translation prefix.
+    #[error("invalid NAT64 prefix {address}/{length}")]
+    InvalidNat64Prefix {
+        /// Address the prefix was taken from.
+        address: Ipv6Addr,
+        /// Requested prefix length in bits.
+        length: u8,
+    },
     /// Ticket lifetime must be within 1..=300 seconds.
     #[error("invalid ticket validity window: issued_at={issued_at}, expires_at={expires_at}")]
     InvalidTicketWindow {

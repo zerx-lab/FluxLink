@@ -14,6 +14,7 @@ pub mod nat;
 pub mod policy;
 pub mod revocation;
 pub mod ticket;
+pub mod transparency;
 pub mod wire;
 
 pub use error::{AppErrorCode, ProtoError};
