@@ -5,13 +5,15 @@
 
 pub mod config;
 mod control;
+mod nat_probe;
 mod registry;
 mod server;
+mod tunnel;
 
 pub use control::{Activation, Controller, KeyRegistration, RelayStatus, ServiceError};
 pub use server::{RelayServer, ServerStats};
 
-pub use config::{CliAction, ConfigError, RvConfig, parse_args};
+pub use config::{CliAction, ConfigError, NatProbeListen, RvConfig, WsCertificate, parse_args};
 
 use fluxlink_proto::ticket::{PeerId, RelayTarget};
 

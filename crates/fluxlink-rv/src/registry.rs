@@ -261,6 +261,54 @@ impl Registration {
         }
         Ok((lease, rx))
     }
+
+    /// Continues the peer's paired session on a fresh ticket. Its end is still reported on
+    /// the original [`Grant`].
+    pub(crate) fn renew(
+        &self,
+        id: RelaySessionId,
+        peer: PeerId,
+        ticket: &SignedTicket,
+        clock: impl FnOnce() -> Result<i64, ServiceError>,
+    ) -> Result<(), ServiceError> {
+        let mut state = self
+            .registry
+            .lock()
+            .map_err(|_| ServiceError::Unavailable)?;
+        let active = state.active.as_mut().ok_or(ServiceError::Unavailable)?;
+        let now = clock()?;
+        let key = *active
+            .ticket_keys
+            .get(&ticket.key_id)
+            .ok_or(ServiceError::Rejected)?;
+        if !active.epoch_current(ticket) {
+            return Err(ServiceError::Rejected);
+        }
+        let result = active.table.renew(id, peer, ticket, &key, now);
+        // Observing the clock may have retired other sessions.
+        active.reconcile_controls();
+        Ok(result?)
+    }
+
+    /// Moves the peer's hop to an address that its control connection has validated.
+    pub(crate) fn rebind(
+        &self,
+        id: RelaySessionId,
+        peer: PeerId,
+        addr: SocketAddr,
+        generation: u64,
+        clock: impl FnOnce() -> Result<i64, ServiceError>,
+    ) -> Result<(), ServiceError> {
+        let mut state = self
+            .registry
+            .lock()
+            .map_err(|_| ServiceError::Unavailable)?;
+        let active = state.active.as_mut().ok_or(ServiceError::Unavailable)?;
+        let now = clock()?;
+        Ok(active
+            .table
+            .confirm_control_path(id, peer, addr, generation, now)?)
+    }
 }
 
 impl Drop for Registration {

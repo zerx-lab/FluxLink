@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::io::{self, IsTerminal, Read, Write};
+use std::net::TcpListener;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -49,10 +50,12 @@ async fn run(action: CliAction) -> Outcome<ExitCode> {
         CliAction::CheckConfig(cfg) => {
             writeln!(
                 io::stdout(),
-                "configuration OK: udp={} udp_alt={} ws={:?} static_endpoints={} mode={}",
+                "configuration OK: udp={} udp_alt={} nat_probe={:?} ws={:?} ws_tls={} static_endpoints={} mode={}",
                 cfg.udp_listen,
                 cfg.udp_alt_listen,
+                cfg.nat_probe,
                 cfg.ws_listen,
+                cfg.ws_tls.is_some(),
                 cfg.static_endpoints.len(),
                 if cfg.controller.is_some() {
                     "relay"
@@ -326,7 +329,21 @@ async fn serve(cfg: RvConfig) -> Outcome<ExitCode> {
     // the preceding attach burst is still draining. Explicitly cap larger deployments.
     let capacity = cfg.max_sessions.saturating_mul(2).clamp(1024, 65_536);
     let (sink, feed) = Audit::new(capacity);
-    let server = RelayServer::new(cfg, socket, &identity, Box::new(sink))?;
+    let nat_probe = cfg.nat_probe;
+    let ws_listen = cfg.ws_listen;
+    let ws_tls = cfg.ws_tls.clone();
+    let mut server = RelayServer::new(cfg, socket, &identity, Box::new(sink))?;
+    if let Some(listen) = nat_probe {
+        let port = bind_udp_socket(listen.alternate_port, None)?;
+        let ip = listen
+            .alternate_ip
+            .map(|addr| bind_udp_socket(addr, None))
+            .transpose()?;
+        server = server.with_nat_probe(&identity, port, ip)?;
+    }
+    if let Some(addr) = ws_listen {
+        server = server.with_ws_relay(TcpListener::bind(addr)?, ws_tls.as_ref())?;
+    }
     #[cfg(unix)]
     let shutdown = shutdown_signal()?;
     #[cfg(not(unix))]

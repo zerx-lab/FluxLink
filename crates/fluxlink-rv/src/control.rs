@@ -39,6 +39,13 @@ pub enum ServiceError {
     Proto(#[from] fluxlink_proto::ProtoError),
     #[error(transparent)]
     Config(#[from] crate::ConfigError),
+    #[error("cannot read PEM file {}: {source}", file.display())]
+    Pem {
+        file: std::path::PathBuf,
+        source: tokio_rustls::rustls::pki_types::pem::Error,
+    },
+    #[error("unusable WebSocket certificate: {0}")]
+    Certificate(#[source] tokio_rustls::rustls::Error),
     #[error("relay rejected request")]
     Rejected,
     #[error("invalid relay control message")]
