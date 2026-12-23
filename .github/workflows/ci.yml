@@ -60,3 +60,31 @@ jobs:
       - run: cargo nextest run --locked --workspace --profile ci
       - run: cargo nextest run --locked -p fluxlink-path --all-features --profile ci
       - run: cargo test --locked --workspace --doc
+
+  netns:
+    # Real kernel NATs, firewalls and queues between network namespaces.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Install network tools
+        # The runner's base kernel package lacks sch_netem.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iproute2 nftables conntrack ethtool jq tcpdump tayga \
+            "linux-modules-extra-$(uname -r)"
+          sudo modprobe sch_netem
+      - run: RESULTS=netns-results.jsonl bash crates/fluxlink-lab/netns/run.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: netns-results
+          path: netns-results.jsonl
+          if-no-files-found: ignore
