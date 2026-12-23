@@ -1,11 +1,16 @@
 use std::cell::Cell;
+use std::io;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use fluxlink_path::native::{NativeError, SessionGuards};
+use fluxlink_path::relay_control::{HostedRelay, join_hosted};
+use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, ConnectionPath, PathError, PathEvent, PathStatus, PeerConn, PeerConnConfig,
-    PeerPair, PolicyDecision, PolicyGuard, ProtocolVersion, RelayControl, RelayTransport,
-    SessionAuthorization, SessionAuthorizer, SessionPolicy, open_hosted_relay_control,
+    AuthDecision, ConnectionPath, OpenTunnel, PathError, PathEvent, PathStatus, PeerConn,
+    PeerConnConfig, PeerPair, PolicyDecision, PolicyGuard, ProtocolVersion, RelayTransport,
+    SessionAuthorization, SessionAuthorizer, SessionPolicy,
 };
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
@@ -355,77 +360,103 @@ impl NetworkPolicy for ProxyOnly {
     }
 }
 
-struct Control(u8);
-impl RelayControl for Control {
-    fn negotiated_version(&self) -> u8 {
-        self.0
+/// An egress that never gets through to the relay.
+struct Egress {
+    available: bool,
+    attempts: AtomicU8,
+    /// Loses its permission during the attempt, which then takes forever.
+    revoked: Option<Arc<Governance>>,
+}
+
+impl Egress {
+    const fn new(available: bool, revoked: Option<Arc<Governance>>) -> Self {
+        Self {
+            available,
+            attempts: AtomicU8::new(0),
+            revoked,
+        }
+    }
+
+    /// Why a proxy-only host fails to join on this ticket, and the number of attempts so far.
+    async fn join(
+        &self,
+        governance: &Arc<Governance>,
+        payload: TicketPayload,
+    ) -> TestResult<(NativeError, u8)> {
+        let identity = Identity::from_seed([7; 32])?;
+        let issued_at = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        let ticket = sign_ticket(TicketPayload {
+            responder_pk: identity.peer_id(),
+            issued_at,
+            expires_at: issued_at.saturating_add(100),
+            ..payload
+        })?;
+        let guards = SessionGuards {
+            network: Arc::new(ProxyOnly),
+            policy: Arc::<Governance>::clone(governance),
+            authorizer: Arc::<Governance>::clone(governance),
+            min_policy_epoch: 7,
+            events: None,
+        };
+        let relay = HostedRelay {
+            rv_id: "test",
+            instance: [1; 16],
+            public_key: PeerId([3; 32]),
+        };
+        let config = PeerConnConfig::default();
+        let joining = join_hosted(self, relay, identity, guards, config, PEERS.remote, ticket);
+        let error = tokio::time::timeout(Duration::from_secs(5), joining)
+            .await?
+            .err()
+            .ok_or("joined without a relay")?;
+        Ok((error, self.attempts.load(Ordering::Relaxed)))
     }
 }
 
-struct InjectedEgress(AtomicU8);
-impl RelayTransport for InjectedEgress {
+impl RelayTransport for Egress {
     fn name(&self) -> &'static str {
         "test proxy"
     }
     fn is_available(&self) -> bool {
-        self.0.load(Ordering::Relaxed) > 0
+        self.available
     }
-    fn open_control(
-        &self,
-        version: ProtocolVersion,
-        ticket: &SignedTicket,
-    ) -> Result<Box<dyn RelayControl>, PathError> {
-        version.require(ticket.payload.version)?;
-        if !matches!(
-            Governance::default().authorize(ticket, PEERS.remote),
-            AuthDecision::Allow
-        ) {
-            return Err(PathError::RelayControlUnavailable);
-        }
-        Ok(Box::new(Control(self.0.load(Ordering::Relaxed))))
-    }
-}
-
-struct RevokedWhileOpening<'a>(&'a Governance);
-impl RelayTransport for RevokedWhileOpening<'_> {
-    fn name(&self) -> &'static str {
-        "revoked while opening"
-    }
-    fn is_available(&self) -> bool {
-        true
-    }
-    fn open_control(
-        &self,
-        version: ProtocolVersion,
-        _ticket: &SignedTicket,
-    ) -> Result<Box<dyn RelayControl>, PathError> {
-        self.0.revoked.store(true, Ordering::Relaxed);
-        Ok(Box::new(Control(version.get())))
-    }
-}
-
-#[test]
-fn revocation_during_hosted_attach_withholds_the_control_channel() -> TestResult {
-    let governance = Governance::default();
-    assert!(matches!(
-        open_hosted_relay_control(
-            &RevokedWhileOpening(&governance),
-            &ticket(1, 1, 10, 110)?,
-            10,
-            &governance
-        ),
-        Err(PathError::AuthorizationDenied {
-            code: AppErrorCode::ContentRevoked,
-            ..
+    fn open_tunnel<'a>(&'a self, relay: &'a HostedRelay<'a>) -> OpenTunnel<'a> {
+        Box::pin(async move {
+            if relay.rv_id != "test" {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            if let Some(governance) = &self.revoked {
+                governance.revoked.store(true, Ordering::Relaxed);
+                std::future::pending::<()>().await;
+            }
+            Err(io::ErrorKind::ConnectionRefused.into())
         })
-    ));
+    }
+}
+
+#[tokio::test]
+async fn revocation_cancels_an_attempt_to_open_a_tunnel() -> TestResult {
+    let governance = Arc::new(Governance::default());
+    let egress = Egress::new(true, Some(Arc::clone(&governance)));
+    let (error, attempts) = egress.join(&governance, ticket_payload(1, 1, 0, 0)).await?;
+    assert!(
+        matches!(
+            error,
+            NativeError::Path(PathError::AuthorizationDenied {
+                code: AppErrorCode::ContentRevoked,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
     Ok(())
 }
 
 #[test]
-fn direct_grant_denies_relay_control_and_all_fallback_routes() -> TestResult {
+fn direct_grant_denies_all_relay_and_fallback_routes() -> TestResult {
     let governance = Governance::default();
-    let egress = InjectedEgress(AtomicU8::new(PROTOCOL_VERSION));
     let direct = |flags| {
         sign_ticket(TicketPayload {
             relay_target: RelayTarget::Direct,
@@ -435,15 +466,6 @@ fn direct_grant_denies_relay_control_and_all_fallback_routes() -> TestResult {
             ..ticket_payload(1, 1, 10, 110)
         })
     };
-    for flags in [TicketFlags::empty(), TicketFlags::ALLOW_TCP_FALLBACK] {
-        assert!(matches!(
-            open_hosted_relay_control(&egress, &direct(flags)?, 10, &governance),
-            Err(PathError::AuthorizationDenied {
-                code: AppErrorCode::PolicyDenied,
-                ..
-            })
-        ));
-    }
     for route in [
         ConnectionPath::UdpRelay,
         ConnectionPath::HostedRelay,
@@ -469,28 +491,78 @@ fn direct_grant_denies_relay_control_and_all_fallback_routes() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_tunnel_needs_a_full_grant_and_an_available_egress_but_no_udp() -> TestResult {
+    let governance = Arc::new(Governance::default());
+    let grant = || ticket_payload(1, 1, 0, 0);
+    let (error, attempts) = Egress::new(false, None).join(&governance, grant()).await?;
+    assert!(
+        matches!(error, NativeError::Path(PathError::RelayControlUnavailable)),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 0);
+
+    let egress = Egress::new(true, None);
+    for flags in [
+        TicketFlags::ALLOW_RELAY_DATA,
+        TicketFlags::ALLOW_TCP_FALLBACK,
+    ] {
+        let payload = TicketPayload { flags, ..grant() };
+        let (error, attempts) = egress.join(&governance, payload).await?;
+        assert!(
+            matches!(
+                error,
+                NativeError::Path(PathError::AuthorizationDenied {
+                    code: AppErrorCode::PolicyDenied,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(attempts, 0);
+    }
+    let direct = TicketPayload {
+        relay_target: RelayTarget::Direct,
+        relay_instance: [0; 16],
+        relay_quota_bytes: 0,
+        ..grant()
+    };
+    let (error, attempts) = egress.join(&governance, direct).await?;
+    assert!(
+        matches!(error, NativeError::Path(PathError::InvalidPathState)),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 0);
+    let old = TicketPayload {
+        version: 1,
+        ..grant()
+    };
+    let (error, attempts) = egress.join(&governance, old).await?;
+    assert!(
+        matches!(
+            error,
+            NativeError::Path(PathError::IncompatibleVersion { minimum: 2 })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 0);
+
+    let (error, attempts) = egress.join(&governance, grant()).await?;
+    assert!(
+        matches!(&error, NativeError::Io(error) if error.kind() == io::ErrorKind::ConnectionRefused),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
+    Ok(())
+}
+
 #[test]
-fn hosted_attach_has_no_udp_precondition_and_rejects_downgrades() -> TestResult {
+fn a_proxy_only_host_has_no_candidates_and_no_udp_relay() -> TestResult {
     let governance = Governance::default();
-    let egress = InjectedEgress(AtomicU8::new(0));
     let capability = ticket(1, 1, 10, 110)?;
     assert_eq!(
         collect_local_interfaces(&ProxyOnly),
         [] as [InterfaceInfo; 0]
-    );
-    assert!(matches!(
-        open_hosted_relay_control(&egress, &capability, 10, &governance),
-        Err(PathError::RelayControlUnavailable)
-    ));
-    egress.0.store(1, Ordering::Relaxed);
-    assert!(matches!(
-        open_hosted_relay_control(&egress, &capability, 10, &governance),
-        Err(PathError::IncompatibleVersion { minimum: 2 })
-    ));
-    egress.0.store(PROTOCOL_VERSION, Ordering::Relaxed);
-    assert_eq!(
-        open_hosted_relay_control(&egress, &capability, 10, &governance)?.negotiated_version(),
-        PROTOCOL_VERSION
     );
     let auth = authorize(capability, 10, &governance)?;
     assert!(matches!(

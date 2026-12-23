@@ -1,7 +1,7 @@
 use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ed25519_dalek::{SigningKey, VerifyingKey};
@@ -9,9 +9,9 @@ use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionG
 use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision,
-    PolicyGuard, QuarantineConfig, SessionAuthorizer, SessionEvents, build_endpoint_config,
-    build_transport_config, rpk_sni_for_peer,
+    AuthDecision, CongestionControl, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig,
+    PolicyDecision, PolicyGuard, QuarantineConfig, RateCap, SessionAuthorizer, SessionEvents,
+    YieldingConfig, build_endpoint_config, build_transport_config, rpk_sni_for_peer,
 };
 use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, TransferReceipt,
@@ -35,6 +35,8 @@ struct Trust {
     issuer: VerifyingKey,
     revoked: AtomicBool,
     forbid_udp: AtomicBool,
+    /// Affects only tickets presented from now on.
+    refuse_tickets: AtomicBool,
 }
 
 impl Trust {
@@ -43,6 +45,7 @@ impl Trust {
             issuer: SigningKey::from_bytes(&[issuer; 32]).verifying_key(),
             revoked: AtomicBool::new(false),
             forbid_udp: AtomicBool::new(false),
+            refuse_tickets: AtomicBool::new(false),
         })
     }
 
@@ -76,7 +79,8 @@ impl NetworkPolicy for Trust {
 
 impl SessionAuthorizer for Trust {
     fn authorize(&self, ticket: &SignedTicket, peer: PeerId) -> AuthDecision {
-        if ticket.key_id == "loopback"
+        if !self.refuse_tickets.load(Ordering::Acquire)
+            && ticket.key_id == "loopback"
             && ticket.verify(&self.issuer).is_ok()
             && ticket.payload.app_claims.as_slice() == b"allowed"
             && [ticket.payload.initiator_pk, ticket.payload.responder_pk].contains(&peer)
@@ -168,6 +172,16 @@ fn fresh() -> TestResult<SignedTicket> {
     Ok(ticket(now()?.saturating_add(90), TicketFlags::empty()))
 }
 
+fn refreshable(id: u8, expires_at: i64) -> SignedTicket {
+    let mut payload = ticket(expires_at, TicketFlags::ALLOW_REFRESH).payload;
+    payload.ticket_id = TicketId([id; 16]);
+    SignedTicket::sign(
+        "loopback".into(),
+        payload,
+        &SigningKey::from_bytes(&[ISSUER; 32]),
+    )
+}
+
 fn socket() -> std::io::Result<UdpSocket> {
     UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
 }
@@ -205,6 +219,93 @@ async fn sessions(
         )
     })
     .await??)
+}
+
+async fn timed_transfer(
+    from: &NativeSession,
+    to: &NativeSession,
+    size: usize,
+) -> TestResult<Duration> {
+    let started = Instant::now();
+    let send = async {
+        let mut stream = from.open_bi().await?;
+        stream.write_all(&vec![7; size]).await?;
+        stream.finish()?;
+        Ok::<_, NativeError>(stream)
+    };
+    let receive = async { to.accept_bi().await?.read_to_end(size).await };
+    let (_stream, received) = timeout(LIMIT, async { tokio::try_join!(send, receive) }).await??;
+    assert_eq!(received.len(), size);
+    Ok(started.elapsed())
+}
+
+#[tokio::test]
+async fn a_dialing_endpoint_moves_its_sessions_to_another_port() -> TestResult {
+    let trust = Trust::new(ISSUER);
+    let (client, server) = (direct(CLIENT, &trust)?, direct(SERVER, &trust)?);
+    let (near, far) = sessions(&client, &server, fresh()?).await?;
+    // A stream that is open across the move.
+    let mut asking = near.open_bi().await?;
+    asking.write_all(b"before ").await?;
+    let mut answering = timeout(LIMIT, far.accept_bi()).await??;
+
+    let replacement = socket()?;
+    let moved = replacement.local_addr()?;
+    let old = client.local_addr()?;
+    client.rebind(replacement).await?;
+    assert_ne!(old, moved);
+    assert_eq!(client.local_addr()?, moved);
+    asking.write_all(b"after").await?;
+    asking.finish()?;
+    let received = timeout(LIMIT, answering.read_to_end(64)).await??;
+    assert_eq!(received, b"before after");
+    timed_transfer(&far, &near, 256 * 1024).await?;
+
+    let v6 = UdpSocket::bind((std::net::Ipv6Addr::LOCALHOST, 0))?;
+    assert!(matches!(
+        client.rebind(v6).await,
+        Err(NativeError::Path(PathError::InvalidPathState))
+    ));
+    trust.forbid_udp.store(true, Ordering::Release);
+    assert!(matches!(
+        client.rebind(socket()?).await,
+        Err(NativeError::Path(PathError::NativeUdpForbidden))
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn yielding_sessions_transfer_and_obey_a_live_rate_cap() -> TestResult {
+    const SIZE: usize = 512 * 1024;
+    const RATE: u64 = 1024 * 1024;
+    let endpoint = |seed, rate_cap: &RateCap| {
+        NativeEndpoint::from_udp(
+            socket()?,
+            Identity::from_seed([seed; 32])?,
+            Trust::new(ISSUER).guards(),
+            PeerConnConfig {
+                congestion: CongestionControl::Yielding(YieldingConfig {
+                    rate_cap: rate_cap.clone(),
+                    ..YieldingConfig::default()
+                }),
+                ..PeerConnConfig::default()
+            },
+        )
+        .map_err(Box::<dyn std::error::Error>::from)
+    };
+    let (client_cap, server_cap) = (RateCap::default(), RateCap::default());
+    let client = endpoint(CLIENT, &client_cap)?;
+    let server = endpoint(SERVER, &server_cap)?;
+    let (a, b) = sessions(&client, &server, fresh()?).await?;
+
+    timed_transfer(&a, &b, SIZE).await?;
+    // Half a second of data at the cap. A sender that ignores it needs a fraction of that.
+    let floor = Duration::from_millis(400);
+    client_cap.set(RATE);
+    assert!(timed_transfer(&a, &b, SIZE).await? >= floor);
+    server_cap.set(RATE);
+    assert!(timed_transfer(&b, &a, SIZE).await? >= floor);
+    Ok(())
 }
 
 #[tokio::test]
@@ -257,6 +358,76 @@ async fn direct_duplex_data_limits_and_remote_reset() -> TestResult {
         timeout(LIMIT, a.read_datagram()).await??.as_ref(),
         b"server"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn renewal_from_both_ends_at_once_carries_streams_past_the_old_deadline() -> TestResult {
+    let client = direct(CLIENT, &Trust::new(ISSUER))?;
+    let server = direct(SERVER, &Trust::new(ISSUER))?;
+    let old_deadline = now()?.saturating_add(3);
+    let (a, b) = sessions(&client, &server, refreshable(1, old_deadline)).await?;
+    let mut outgoing = a.open_bi().await?;
+    outgoing.write_all(b"before").await?;
+
+    let later = now()?.saturating_add(60);
+    timeout(LIMIT, async {
+        tokio::try_join!(
+            a.renew(refreshable(2, later)),
+            b.renew(refreshable(2, later))
+        )
+    })
+    .await??;
+    assert_eq!(a.ticket()?.payload.ticket_id, TicketId([2; 16]));
+    assert_eq!(a.ticket()?, b.ticket()?);
+
+    while now()? <= old_deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    outgoing.write_all(b" and after").await?;
+    outgoing.finish()?;
+    let mut incoming = timeout(LIMIT, b.accept_bi()).await??;
+    let received = timeout(LIMIT, incoming.read_to_end(64)).await??;
+    assert_eq!(received, b"before and after");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_renewal_keeps_the_ticket_and_can_be_retried() -> TestResult {
+    let trust = Trust::new(ISSUER);
+    let client = direct(CLIENT, &Trust::new(ISSUER))?;
+    let server = direct(SERVER, &trust)?;
+    let deadline = now()?.saturating_add(60);
+    let later = deadline.saturating_add(20);
+    let (a, b) = sessions(&client, &server, refreshable(1, deadline)).await?;
+
+    // Refused here, before the peer hears of it: no later deadline.
+    assert!(matches!(
+        timeout(LIMIT, a.renew(refreshable(2, deadline))).await?,
+        Err(NativeError::Path(PathError::AuthorizationDenied { .. }))
+    ));
+    trust.refuse_tickets.store(true, Ordering::Release);
+    assert!(matches!(
+        timeout(LIMIT, a.renew(refreshable(2, later))).await?,
+        Err(NativeError::Path(PathError::AuthorizationDenied {
+            code: AppErrorCode::PolicyDenied,
+            ..
+        }))
+    ));
+    for session in [&a, &b] {
+        assert_eq!(session.ticket()?.payload.ticket_id, TicketId([1; 16]));
+    }
+    trust.refuse_tickets.store(false, Ordering::Release);
+    timeout(LIMIT, a.renew(refreshable(2, later))).await??;
+    assert_eq!(a.ticket()?, b.ticket()?);
+    assert_eq!(b.ticket()?.payload.ticket_id, TicketId([2; 16]));
+
+    // The first ticket forbids a refresh.
+    let (a, _b) = sessions(&client, &server, fresh()?).await?;
+    assert!(matches!(
+        timeout(LIMIT, a.renew(refreshable(2, later.saturating_add(20)))).await?,
+        Err(NativeError::Path(PathError::AuthorizationDenied { .. }))
+    ));
     Ok(())
 }
 

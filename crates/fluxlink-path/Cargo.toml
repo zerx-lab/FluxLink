@@ -13,6 +13,8 @@ default = []
 pq-hybrid = ["noq/ring-ml-kem"]
 # Optional UPnP IGD/IGD:2 + NAT-PMP/PCP port mapping support.
 portmap = ["dep:igd-next", "dep:crab_nat"]
+# Relay tunnel over TLS and WebSocket on a host-supplied TCP stream.
+ws-relay = ["dep:tokio-rustls", "dep:tokio-tungstenite"]
 
 [dependencies]
 bytes = { workspace = true }
@@ -20,11 +22,14 @@ crab_nat = { workspace = true, optional = true }
 ed25519-dalek = { workspace = true }
 fluxlink-proto = { workspace = true }
 fluxlink-sock = { workspace = true }
+futures-core = { workspace = true }
 igd-next = { workspace = true, optional = true }
 noq = { workspace = true }
 rustls = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [lints]
 workspace = true

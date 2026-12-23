@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use fluxlink_proto::ticket::PeerId;
@@ -5,7 +6,7 @@ use noq::{AckFrequencyConfig, EndpointConfig, IdleTimeout, TransportConfig, VarI
 use rustls::CipherSuite;
 use rustls::pki_types::ServerName;
 
-use crate::{PathError, QUIC_ALPN};
+use crate::{CongestionControl, PathError, QUIC_ALPN};
 
 /// Default maximum idle timeout for `FluxLink` QUIC connections (60 seconds).
 pub const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
@@ -68,6 +69,19 @@ pub fn build_transport_config(
         cfg.datagram_send_buffer_size(0);
     }
     Ok(cfg)
+}
+
+/// Selects the congestion controller for connections that use `transport`.
+/// [`CongestionControl::Standard`] keeps the controller that `transport` already has.
+pub fn configure_congestion(
+    transport: &mut TransportConfig,
+    congestion: &CongestionControl,
+) -> Result<(), PathError> {
+    congestion.validate()?;
+    if let CongestionControl::Yielding(config) = congestion {
+        transport.congestion_controller_factory(Arc::new(config.clone()));
+    }
+    Ok(())
 }
 
 /// Prefer hybrid key exchange in the host's TLS provider, preserving its fallback groups.

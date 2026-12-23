@@ -1,34 +1,55 @@
 use std::fmt;
-use std::future::poll_fn;
+use std::future::{pending, poll_fn};
+use std::ops::Deref;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::Poll;
+use std::time::Duration;
 
 use bytes::Bytes;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEventKind, SessionCloseReason, SessionPath};
-use fluxlink_proto::ticket::SignedTicket;
-use noq::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use fluxlink_proto::ticket::{SignedTicket, TicketId};
+use noq::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt};
+use tokio::sync::{Notify, oneshot, watch};
 use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout};
 
 use super::{
-    NativeError, SessionGuards, StreamPair, application_code, close_denied, denial_code, relay_end,
-    unix_time,
+    NativeError, RelayLink, SessionGuards, StreamPair, TICKET_LIMIT, application_code,
+    close_denied, denial_code, relay_end, unix_time, upgrade,
 };
+use crate::authorization::deny;
 use crate::events::EventKeys;
-use crate::{ConnectionPath, PathError, PeerConn, PeerPair};
+use crate::{ConnectionPath, PathError, PeerConn, PeerPair, SessionAuthorization, relay_control};
 
 const WRITE_BATCH: usize = 64 * 1024;
+/// Prefix of a control stream with one canonical ticket that is to replace the current one.
+const RENEW: u8 = 1;
+/// Prefix of the answer: ticket ID, then a big-endian `u32` with zero or the refusal code.
+const RENEWED: u8 = 2;
+const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pause after a refusal. It bounds the signature checks that a peer can cause.
+const RENEW_BACKOFF: Duration = Duration::from_secs(1);
 
-struct Live {
-    connection: Connection,
-    relay: Option<Connection>,
-    peer: PeerConn,
-    guards: Arc<SessionGuards>,
-    path: SessionPath,
+pub(super) struct Live {
+    endpoint: Endpoint,
+    pub(super) connection: Connection,
+    pub(super) relay: Option<RelayLink>,
+    // Never call the host while borrowing this: its callback may use the session again.
+    pub(super) peer: watch::Sender<PeerConn>,
+    pub(super) guards: Arc<SessionGuards>,
     retired: AtomicBool,
     ended: OnceLock<SessionCloseReason>,
+    /// Admits one local renewal at a time.
+    renewing: tokio::sync::Mutex<()>,
+    /// The renewal that waits for the peer's answer.
+    unanswered: Mutex<Option<(TicketId, oneshot::Sender<u32>)>>,
+    pub(super) network_changed: Notify,
+    pub(super) path_changed: Notify,
+    /// Admits one traversal at a time.
+    pub(super) traversing: tokio::sync::Mutex<()>,
 }
 
 impl Live {
@@ -37,7 +58,7 @@ impl Live {
     /// A withdrawn UDP permission is the exception: it also stops the close frame.
     fn end(&self, denied: Option<&NativeError>) {
         // The host's callback must not run inside the initializer, which it could re-enter.
-        let forbidden = self.guards.require_udp().map_err(NativeError::from).err();
+        let forbidden = self.require_egress().map_err(NativeError::from).err();
         let mut first = false;
         let reason = *self.ended.get_or_init(|| {
             first = true;
@@ -73,7 +94,12 @@ impl Live {
             return Some((error, SessionCloseReason::PeerClosed(code)));
         }
         // Losing the relay fails the local socket. Report the relay's own reason instead.
-        if let Some((relayed, code)) = self.relay.as_ref().and_then(relay_end) {
+        if let Some((relayed, code)) = self
+            .relay
+            .as_ref()
+            .filter(|relay| !relay.gate.carries_session())
+            .and_then(|relay| relay_end(&relay.control))
+        {
             return Some((relayed, SessionCloseReason::RelayClosed(code)));
         }
         // Only `end` closes a session locally, and it reports that itself. Any other
@@ -81,14 +107,25 @@ impl Live {
         Some((error, SessionCloseReason::TransportLost))
     }
 
-    fn report(&self, kind: impl FnOnce(SessionPath) -> ObservabilityEventKind) {
-        self.guards
-            .emit(EventKeys::from(self.peer.authorization().payload()), || {
-                kind(self.path)
-            });
+    pub(super) fn report(&self, kind: impl FnOnce(SessionPath) -> ObservabilityEventKind) {
+        let (keys, path) = {
+            let peer = self.peer.borrow();
+            let keys = EventKeys::from(peer.authorization().payload());
+            (keys, SessionPath::from(peer.route()))
+        };
+        self.guards.emit(keys, || kind(path));
     }
 
-    fn ticket(&self) -> Result<&SignedTicket, NativeError> {
+    fn lease(&self) -> Arc<SessionAuthorization> {
+        self.peer.borrow().lease()
+    }
+
+    fn require_egress(&self) -> Result<(), PathError> {
+        let route = self.peer.borrow().route();
+        self.guards.require_egress(route)
+    }
+
+    fn ticket(&self) -> Result<Arc<SessionAuthorization>, NativeError> {
         let checked = self.current_ticket();
         if let Err(error) = &checked {
             self.retire(error);
@@ -102,14 +139,12 @@ impl Live {
         }
     }
 
-    fn current_ticket(&self) -> Result<&SignedTicket, NativeError> {
-        self.guards.require_udp()?;
-        // The route, ticket and generation are immutable for this connection. Admission
-        // already checked route capabilities; only network policy, time and governance vary.
-        let ticket = self
-            .peer
-            .authorization()
-            .check(unix_time()?, self.guards.policy.as_ref())?;
+    fn current_ticket(&self) -> Result<Arc<SessionAuthorization>, NativeError> {
+        self.require_egress()?;
+        // Admission and each renewal check the route capabilities of their ticket. Here only
+        // network policy, time and governance vary.
+        let lease = self.lease();
+        lease.check(unix_time()?, self.guards.policy.as_ref())?;
         if self.retired.load(Ordering::Acquire) {
             // Operations that notice a remote close later get its reason as well.
             if let Some(SessionCloseReason::PeerClosed(_) | SessionCloseReason::RelayClosed(_)) =
@@ -123,24 +158,221 @@ impl Live {
         if let Some((error, _)) = self.closed() {
             return Err(error.into());
         }
-        Ok(ticket)
+        Ok(lease)
+    }
+
+    /// Checks `ticket` as the successor of `current`, without installing it.
+    fn successor(
+        &self,
+        current: &SessionAuthorization,
+        ticket: SignedTicket,
+    ) -> Result<Arc<SessionAuthorization>, NativeError> {
+        let verifier = self
+            .relay
+            .as_ref()
+            .map_or(&self.guards.authorizer, |relay| &relay.verifier);
+        let next = current.renewed(
+            ticket,
+            unix_time()?,
+            verifier.as_ref(),
+            self.guards.policy.as_ref(),
+        )?;
+        let (old, new) = (current.payload(), next.payload());
+        if self.relay.is_some()
+            && (old.relay_target != new.relay_target || old.relay_instance != new.relay_instance)
+        {
+            return Err(deny("replacement names another relay allocation").into());
+        }
+        let active = self.peer.borrow().active();
+        active
+            .ok_or(PathError::StaleConnection)?
+            .route
+            .check(self.guards.network.as_ref(), &next)?;
+        Ok(Arc::new(next))
+    }
+
+    /// Both ends may renew at once. Losing to the same ticket is a success.
+    fn install(
+        &self,
+        current: &Arc<SessionAuthorization>,
+        next: &Arc<SessionAuthorization>,
+    ) -> Result<(), NativeError> {
+        if self
+            .peer
+            .send_if_modified(|peer| peer.install_lease(current, Arc::clone(next)))
+            || self.lease().ticket() == next.ticket()
+        {
+            Ok(())
+        } else {
+            Err(PathError::StaleConnection.into())
+        }
+    }
+
+    /// The order is relay, peer, this side. Each step accepts a repeated ticket, so a caller
+    /// can retry the same one after a cancellation or a timeout.
+    async fn renew(&self, ticket: SignedTicket) -> Result<(), NativeError> {
+        let _turn = self.renewing.lock().await;
+        let current = self.current_ticket()?;
+        if *current.ticket() == ticket {
+            return Ok(());
+        }
+        let next = self.successor(&current, ticket)?;
+        let ticket = next.ticket();
+        let encoded = ticket.encode();
+        if encoded.len() > TICKET_LIMIT {
+            return Err(NativeError::TooLong);
+        }
+        // On a direct path the session may have outlived its relay allocation.
+        if let Some(relay) = &self.relay
+            && relay.control.close_reason().is_none()
+        {
+            accepted(relay_control::renew(&relay.control, ticket).await?)?;
+        }
+        let (reply, answer) = oneshot::channel();
+        *self
+            .unanswered
+            .lock()
+            .map_err(|_| PathError::StaleConnection)? = Some((ticket.payload.ticket_id, reply));
+        self.send_control(RENEW, encoded).await?;
+        accepted(answer.await.map_err(|_| PathError::StaleConnection)?)?;
+        self.install(&current, &next)
+    }
+
+    fn accept_renewal(&self, ticket: SignedTicket) -> Result<(), NativeError> {
+        let current = self.current_ticket()?;
+        if *current.ticket() == ticket {
+            return Ok(());
+        }
+        let next = self.successor(&current, ticket)?;
+        self.install(&current, &next)
+    }
+
+    async fn send_control(&self, kind: u8, body: Bytes) -> Result<(), NativeError> {
+        let mut send = self.connection.open_uni().await?;
+        send.write_all(&[kind]).await?;
+        send.write_chunk(body).await?;
+        send.finish()?;
+        Ok(())
+    }
+
+    /// Serves the peer's control streams until the connection closes. An error is a protocol
+    /// violation. A refused renewal is not: the session stays on its ticket.
+    async fn serve_control(&self) -> Result<(), NativeError> {
+        loop {
+            let Ok(mut recv) = self.connection.accept_uni().await else {
+                self.connection.closed().await;
+                return Ok(());
+            };
+            let message = match recv.read_to_end(TICKET_LIMIT.saturating_add(1)).await {
+                Ok(message) => message,
+                Err(noq::ReadToEndError::TooLong) => return Err(NativeError::TooLong),
+                // The peer gave up on this request, or the connection was lost.
+                Err(noq::ReadToEndError::Read(_)) => continue,
+            };
+            match message.split_first() {
+                Some((&RENEW, body)) => {
+                    let ticket = SignedTicket::decode(body)?;
+                    let id = ticket.payload.ticket_id;
+                    let refusal = self
+                        .accept_renewal(ticket)
+                        .err()
+                        .map(|error| denial_code(&error).as_u32());
+                    let mut answer = Vec::with_capacity(20);
+                    answer.extend_from_slice(&id.0);
+                    answer.extend_from_slice(&refusal.unwrap_or(0).to_be_bytes());
+                    if self.send_control(RENEWED, answer.into()).await.is_ok() && refusal.is_some()
+                    {
+                        sleep(RENEW_BACKOFF).await;
+                    }
+                }
+                Some((&RENEWED, body)) => self.answered(body)?,
+                _ => return Err(NativeError::Quarantine),
+            }
+        }
+    }
+
+    /// Ignores a late answer to a renewal that the caller has given up.
+    fn answered(&self, body: &[u8]) -> Result<(), NativeError> {
+        let (id, code) = body
+            .split_first_chunk::<16>()
+            .and_then(|(id, code)| Some((id, u32::from_be_bytes(code.try_into().ok()?))))
+            .ok_or(NativeError::Quarantine)?;
+        let mut unanswered = self
+            .unanswered
+            .lock()
+            .map_err(|_| PathError::StaleConnection)?;
+        if let Some((_, reply)) = unanswered.take_if(|(pending, _)| pending.0 == *id) {
+            // The caller may have been cancelled just now.
+            let _cancelled = reply.send(code);
+        }
+        Ok(())
     }
 
     // No per-read timers. Closing the QUIC connection wakes every blocked stream and
     // DATAGRAM operation, and also stops outstanding retransmissions for idle callers.
     async fn monitor(self: Arc<Self>) {
-        let closed = async {
-            self.connection.closed().await;
-            Ok(())
+        let mut changes = self.peer.subscribe();
+        let mut serving = pin!(async {
+            let switching = async {
+                if let Some(relay) = &self.relay {
+                    upgrade::run(&self, relay).await;
+                }
+                pending::<()>().await;
+            };
+            tokio::select! {
+                result = self.serve_control() => result,
+                () = switching => Ok(()),
+            }
+        });
+        let result = loop {
+            // A renewal moves the deadline, so the watch has to start again.
+            // Only routes over native UDP can replace each other in a live session.
+            let (lease, route) = {
+                let peer = changes.borrow_and_update();
+                (peer.lease(), peer.route())
+            };
+            tokio::select! {
+                biased;
+                Ok(()) = changes.changed() => {}
+                result = self.guards.while_authorized(route, Some(&lease), serving.as_mut()) => {
+                    break result;
+                }
+            }
         };
-        match self
-            .guards
-            .while_authorized(Some(self.peer.authorization()), closed)
-            .await
-        {
+        match result {
             Ok(()) => self.end(None),
             Err(error) => self.retire(&error),
         }
+    }
+}
+
+/// `code` is the answer of a relay or a peer to a renewal.
+fn accepted(code: u32) -> Result<(), PathError> {
+    if code == 0 {
+        return Ok(());
+    }
+    Err(PathError::AuthorizationDenied {
+        code: AppErrorCode::from_u32(code).unwrap_or(AppErrorCode::PolicyDenied),
+        reason: "renewal refused by the remote side".into(),
+    })
+}
+
+/// The ticket on which a session ran when it was checked. Holding it extends nothing, and
+/// a later renewal does not change it.
+#[derive(Debug)]
+pub struct SessionTicket(Arc<SessionAuthorization>);
+
+impl PartialEq for SessionTicket {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+
+impl Deref for SessionTicket {
+    type Target = SignedTicket;
+
+    fn deref(&self) -> &SignedTicket {
+        self.0.ticket()
     }
 }
 
@@ -157,10 +389,9 @@ impl SessionCheck {
     }
 }
 
-/// Authenticated native connection. Establish a fresh session to change the ticket;
-/// replacing just one end's lease would not renew the other end or any relay allocation.
+/// Authenticated native connection. [`Self::renew`] continues it on a fresh ticket.
 pub struct NativeSession {
-    live: Arc<Live>,
+    pub(super) live: Arc<Live>,
     first: Mutex<Option<StreamPair>>,
     monitor: JoinHandle<()>,
 }
@@ -168,7 +399,7 @@ pub struct NativeSession {
 impl fmt::Debug for NativeSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeSession")
-            .field("active", &self.live.peer.active())
+            .field("active", &self.live.peer.borrow().active())
             .finish_non_exhaustive()
     }
 }
@@ -184,21 +415,26 @@ impl Drop for NativeSession {
 
 impl NativeSession {
     pub(super) fn new(
+        endpoint: &Endpoint,
         connection: Connection,
         peer: PeerConn,
         guards: Arc<SessionGuards>,
-        path: ConnectionPath,
-        relay: Option<Connection>,
+        relay: Option<RelayLink>,
         first: Option<StreamPair>,
     ) -> Self {
         let live = Arc::new(Live {
+            endpoint: endpoint.clone(),
             connection,
             relay,
-            peer,
+            peer: watch::Sender::new(peer),
             guards,
-            path: path.into(),
             retired: AtomicBool::new(false),
             ended: OnceLock::new(),
+            renewing: tokio::sync::Mutex::new(()),
+            unanswered: Mutex::new(None),
+            network_changed: Notify::new(),
+            path_changed: Notify::new(),
+            traversing: tokio::sync::Mutex::new(()),
         });
         // Before the monitor starts, which may report the end at once.
         live.report(|path| ObservabilityEventKind::SessionEstablished { path });
@@ -211,22 +447,49 @@ impl NativeSession {
     }
 
     /// Recheck time, current network permission and revocations before returning the ticket.
-    pub fn ticket(&self) -> Result<&SignedTicket, NativeError> {
-        self.live.ticket()
+    pub fn ticket(&self) -> Result<SessionTicket, NativeError> {
+        self.live.ticket().map(SessionTicket)
+    }
+
+    /// Continues this session on a fresh ticket with the same parties and business scope and
+    /// a later expiry. Streams and datagrams in progress are not disturbed. The current
+    /// ticket must allow a refresh.
+    ///
+    /// One end is enough: it passes the ticket to the relay, if any, and to the peer, whose
+    /// authorizer must accept it as well. After an error the session keeps its ticket here.
+    /// The other parties may already have the new one, so retry with the same ticket.
+    pub async fn renew(&self, ticket: SignedTicket) -> Result<(), NativeError> {
+        timeout(RENEW_TIMEOUT, self.guarded(self.live.renew(ticket)))
+            .await
+            .map_err(|_| NativeError::AuthorizationTimeout)?
+    }
+
+    /// Tell the session that this host changed its network, e.g. to another Wi-Fi, so that it
+    /// recovers at once instead of after a timeout. Affects all sessions of its endpoint.
+    /// The socket must still work, as one bound to a wildcard address does.
+    ///
+    /// A relayed session continues at the new address and looks for a new direct path. A
+    /// session without a relay recovers only on the side that dialed it.
+    pub fn network_changed(&self) {
+        let hint = self.live.relay.as_ref().map(|relay| {
+            relay.control_endpoint.handle_network_change(None);
+            Arc::new(upgrade::KeepRelay(relay.gate.relay())) as Arc<_>
+        });
+        self.live.endpoint.handle_network_change(hint);
+        self.live.network_changed.notify_one();
     }
 
     /// Authenticated identities for attributing work, including after disconnection.
     /// These do not confer authorization; check the ticket before scheduling a transfer.
     pub fn peers(&self) -> PeerPair {
-        self.live.peer.authorization().peers()
+        self.live.lease().peers()
     }
 
     /// Actual data path, independent of any unused relay capability on the ticket.
     pub fn route(&self) -> Result<ConnectionPath, NativeError> {
         self.ticket()?;
-        self.live
-            .peer
-            .active()
+        let active = self.live.peer.borrow().active();
+        active
             .map(|active| active.route)
             .ok_or_else(|| PathError::StaleConnection.into())
     }
@@ -238,7 +501,7 @@ impl NativeSession {
 
     /// Check before *each poll*, not just when constructing the I/O future. In particular,
     /// a blocked write must not send another batch when it wakes after revocation.
-    async fn guarded<T, E>(
+    pub(super) async fn guarded<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
     ) -> Result<T, NativeError>
@@ -277,12 +540,15 @@ impl NativeSession {
 
     fn datagram_limit(&self) -> Option<usize> {
         let live = self.live.connection.max_datagram_size()?;
-        match self.live.peer.active()?.route {
+        let peer = self.live.peer.borrow();
+        match peer.active()?.route {
             ConnectionPath::Direct => Some(live),
             // Relay MTU discovery is disabled. Keep the relay header reserve enforced by
             // PeerConn, even when the peer advertises a larger receive buffer.
-            ConnectionPath::UdpRelay => Some(live.min(self.live.peer.max_datagram_size()?)),
-            _ => None,
+            ConnectionPath::UdpRelay | ConnectionPath::HostedRelay => {
+                Some(live.min(peer.max_datagram_size()?))
+            }
+            ConnectionPath::TcpFallback => None,
         }
     }
 
@@ -318,6 +584,8 @@ pub struct NativeStream<'a> {
     send: SendStream,
     recv: RecvStream,
     finished: bool,
+    sent: u64,
+    received: u64,
 }
 
 impl fmt::Debug for NativeStream<'_> {
@@ -336,6 +604,8 @@ impl<'a> NativeStream<'a> {
             send,
             recv,
             finished: false,
+            sent: 0,
+            received: 0,
         }
     }
 
@@ -345,6 +615,7 @@ impl<'a> NativeStream<'a> {
         self.session.ticket()?;
         for batch in data.chunks(WRITE_BATCH) {
             self.session.guarded(self.send.write_all(batch)).await?;
+            self.sent = add(self.sent, batch.len());
         }
         Ok(())
     }
@@ -355,8 +626,12 @@ impl<'a> NativeStream<'a> {
         while data.len() > WRITE_BATCH {
             let batch = data.split_to(WRITE_BATCH);
             self.session.guarded(self.send.write_chunk(batch)).await?;
+            self.sent = add(self.sent, WRITE_BATCH);
         }
-        self.session.guarded(self.send.write_chunk(data)).await
+        let rest = data.len();
+        self.session.guarded(self.send.write_chunk(data)).await?;
+        self.sent = add(self.sent, rest);
+        Ok(())
     }
 
     /// Half-close only the sending direction.
@@ -388,6 +663,7 @@ impl<'a> NativeStream<'a> {
                 }
                 result.try_reserve(chunk.len())?;
                 result.extend_from_slice(chunk);
+                self.received = add(self.received, chunk.len());
             }
         }
         Ok(result)
@@ -414,7 +690,18 @@ impl Drop for NativeStream<'_> {
             };
             let _closed = self.send.reset(VarInt::from_u32(code.as_u32()));
         }
+        self.session
+            .live
+            .report(|_| ObservabilityEventKind::StreamClosed {
+                stream_id: VarInt::from(self.recv.id()).into_inner(),
+                sent_bytes: self.sent,
+                received_bytes: self.received,
+            });
     }
+}
+
+fn add(total: u64, bytes: usize) -> u64 {
+    total.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX))
 }
 
 #[cfg(test)]

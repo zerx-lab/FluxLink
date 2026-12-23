@@ -321,6 +321,34 @@ async fn refused(
 }
 
 #[tokio::test]
+async fn each_stream_reports_what_both_directions_delivered() -> TestResult {
+    let ([near, far], (a, b)) = connected(ticket(90, 0)?).await?;
+    let request = vec![1; 150_000];
+    let mut asking = a.open_bi().await?;
+    asking.write_all(&request).await?;
+    asking.finish()?;
+    let mut answering = timeout(LIMIT, b.accept_bi()).await??;
+    assert_eq!(answering.read_to_end(request.len()).await?, request);
+    answering
+        .write_bytes(bytes::Bytes::from(vec![2; 70_000]))
+        .await?;
+    answering.finish()?;
+    // The limit violation delivers nothing to the application.
+    let limited = asking.read_to_end(10).await;
+    assert!(matches!(limited, Err(NativeError::TooLong)));
+    drop(asking);
+    drop(answering);
+    let closed = |sent_bytes, received_bytes| ObservabilityEventKind::StreamClosed {
+        stream_id: 4,
+        sent_bytes,
+        received_bytes,
+    };
+    assert_eq!(near.kinds()?.last(), Some(&closed(150_000, 0)));
+    assert_eq!(far.kinds()?.last(), Some(&closed(70_000, 150_000)));
+    Ok(())
+}
+
+#[tokio::test]
 async fn release_is_reported_once_by_each_end_with_its_path() -> TestResult {
     for (route, path) in [
         (ConnectionPath::Direct, SessionPath::Direct),

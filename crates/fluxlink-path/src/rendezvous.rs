@@ -36,7 +36,7 @@ pub const REGISTER: u8 = 2;
 /// QUIC application close for an expired observer operation, not a policy rejection.
 pub const OBSERVER_TIMEOUT: u32 = 0x464C_0100;
 const MAX_REQUEST: usize = 16 * 1024 + 1;
-const ADDRESS_LEN: usize = 18;
+pub(crate) const ADDRESS_LEN: usize = 18;
 // Bounds an unauthenticated or ticketless handshake before any rendezvous slot exists.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 // A paired client has nothing left to wait for. It only has to acknowledge the reply.
@@ -110,7 +110,7 @@ fn deadline(timeout: Duration) -> Result<Instant, RendezvousError> {
         .ok_or(RendezvousError::Configuration)
 }
 
-fn unicast(addr: SocketAddr) -> Result<SocketAddr, NativeError> {
+pub(crate) fn unicast(addr: SocketAddr) -> Result<SocketAddr, NativeError> {
     let ip = addr.ip().to_canonical();
     if addr.port() == 0
         || ip.is_unspecified()
@@ -124,7 +124,7 @@ fn unicast(addr: SocketAddr) -> Result<SocketAddr, NativeError> {
     Ok(SocketAddr::new(ip, addr.port()))
 }
 
-fn encode_address(addr: SocketAddr) -> [u8; ADDRESS_LEN] {
+pub(crate) fn encode_address(addr: SocketAddr) -> [u8; ADDRESS_LEN] {
     let ip = match addr.ip() {
         IpAddr::V4(v4) => v4.to_ipv6_mapped(),
         IpAddr::V6(v6) => v6,
@@ -136,7 +136,7 @@ fn encode_address(addr: SocketAddr) -> [u8; ADDRESS_LEN] {
     wire
 }
 
-fn decode_address(wire: &[u8]) -> Result<SocketAddr, NativeError> {
+pub(crate) fn decode_address(wire: &[u8]) -> Result<SocketAddr, NativeError> {
     let [octets @ .., hi, lo] = wire else {
         return Err(NativeError::Quarantine);
     };
@@ -218,6 +218,7 @@ impl Permit<'_> {
         // SessionGuards supplies the periodic wakeup even when QUIC is idle.
         self.guards
             .while_authorized(
+                ConnectionPath::Direct,
                 None,
                 poll_fn(|cx| {
                     self.check()?;
@@ -409,6 +410,7 @@ fn bind_observer(
     socket.set_nonblocking(true)?;
     let guarded = Guarded::new(
         runtime.wrap_udp_socket(socket)?,
+        ConnectionPath::Direct,
         Arc::clone(&guards.network),
     );
     Ok(Endpoint::new_with_abstract_socket(

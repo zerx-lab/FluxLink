@@ -81,6 +81,10 @@ impl SessionAuthorization {
         &self.ticket.payload
     }
 
+    pub(crate) const fn ticket(&self) -> &SignedTicket {
+        &self.ticket
+    }
+
     pub(crate) fn into_ticket(self) -> SignedTicket {
         self.ticket
     }
@@ -130,6 +134,18 @@ impl SessionAuthorization {
         authorizer: &dyn SessionAuthorizer,
         policy: &dyn PolicyGuard,
     ) -> Result<(), PathError> {
+        *self = self.renewed(replacement, now_unix_secs, authorizer, policy)?;
+        Ok(())
+    }
+
+    /// As `renew`, but leaves this lease in place until the caller installs the result.
+    pub(crate) fn renewed(
+        &self,
+        replacement: SignedTicket,
+        now_unix_secs: i64,
+        authorizer: &dyn SessionAuthorizer,
+        policy: &dyn PolicyGuard,
+    ) -> Result<Self, PathError> {
         self.check(now_unix_secs, policy)?;
         self.require_flag(TicketFlags::ALLOW_REFRESH)?;
         let old = &self.ticket.payload;
@@ -150,8 +166,12 @@ impl SessionAuthorization {
         self.verify_identity(&replacement, authorizer)
             .map_err(|refusal| refusal.error)?;
         self.check_ticket(&replacement, now_unix_secs, 0, policy)?;
-        self.ticket = replacement;
-        Ok(())
+        Ok(Self {
+            ticket: replacement,
+            peers: self.peers,
+            version: self.version,
+            min_policy_epoch: self.min_policy_epoch,
+        })
     }
 
     pub(crate) fn require_reconnect_scope(&self, replacement: &Self) -> Result<(), PathError> {

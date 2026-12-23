@@ -1,36 +1,59 @@
-//! Join one ticket-bound allocation on an RV or a member relay. The physical socket carries
-//! QUIC control and authenticated `0x0C` frames. A second, pinned QUIC handshake protects
-//! peer data from the relay.
+//! Join one ticket-bound allocation on an RV or a member relay. The physical socket, or the
+//! host's tunnel in its place, carries QUIC control and authenticated `0x0C` frames. A second,
+//! pinned QUIC handshake protects peer data from the relay.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::ticket::{
     PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketPayload,
 };
+use fluxlink_proto::wire::RelayHeader;
 use fluxlink_sock::MappedAddr;
 use noq::{AsyncUdpSocket, Connection, Endpoint, VarInt};
 use tokio::time::timeout;
 
 use crate::events::EventKeys;
-use crate::mux::multiplex;
+use crate::nat_probe::random;
 use crate::native::socket::Guarded;
-use crate::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards, unix_time};
+use crate::native::{
+    NativeEndpoint, NativeError, NativeSession, RelayLink, SessionGuards, unix_time,
+};
 use crate::rpk::{Identity, authenticated_peer};
 use crate::{
     AuthDecision, ConnectionPath, PathError, PeerConnConfig, PeerPair, ProtocolVersion,
-    SessionAuthorization, SessionAuthorizer, build_endpoint_config, build_transport_config,
-    rpk_sni_for_peer,
+    RelayTransport, SessionAuthorization, SessionAuthorizer, build_endpoint_config,
+    build_transport_config, rpk_sni_for_peer,
 };
 
+pub(crate) mod gate;
+mod hosted;
+pub(crate) mod side;
 mod socket;
+
+pub(crate) use socket::to_ipv6;
 
 /// Prefix on stream zero, followed by one canonical ticket and FIN.
 pub const ATTACH: u8 = 1;
+/// Prefix on each later stream, one at a time, followed by one canonical ticket and FIN.
+/// The relay answers with a big-endian `u32`: zero, or the code of a refusal. A refusal
+/// leaves the session on its current ticket.
+pub const RENEW: u8 = 3;
+/// Prefix on a later stream: this control connection has a new source address, and the
+/// relay shall send data there too. The relay sends an [`AddressChallenge`] to that address
+/// as a data frame. The peer returns its nonce on the stream, then FIN. The relay answers
+/// as for [`RENEW`].
+pub const MOVED: u8 = 4;
 pub const MAX_ATTACH: usize = 16 * 1024 + 1;
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// A lost challenge needs a new request.
+const CONFIRM_ATTEMPTS: usize = 5;
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
+/// First inner byte of a challenge. Not a QUIC packet, so it can never reach the session.
+const CHALLENGE: u8 = 1;
 
 /// The kind of relay that the caller expects the ticket to name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,12 +101,31 @@ impl RelayEndpoint<'_> {
             }
     }
 
+    /// Whether the address can be a relay's. Virtual addresses exist only inside this process.
+    fn is_routable(&self) -> bool {
+        let address = self.address.ip().to_canonical();
+        !(MappedAddr::is_in_mapped_prefix(self.address)
+            || self.address.port() == 0
+            || address.is_unspecified()
+            || address.is_multicast()
+            || matches!(address, std::net::IpAddr::V4(v4) if v4.is_broadcast()))
+    }
+
     const fn required_flags(&self) -> TicketFlags {
         match self.role {
             RelayRole::Rv { .. } => TicketFlags::ALLOW_RELAY_DATA,
             RelayRole::Peer => TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_PEER_RELAY),
         }
     }
+}
+
+/// An RV behind a [`RelayTransport`]. As [`RelayEndpoint`], but the host's egress finds the
+/// way, so there is no address. Member relays accept UDP only.
+#[derive(Debug, Clone, Copy)]
+pub struct HostedRelay<'a> {
+    pub rv_id: &'a str,
+    pub instance: [u8; 16],
+    pub public_key: PeerId,
 }
 
 /// Independent, connection-specific keys. Never serialize them or log them.
@@ -130,6 +172,7 @@ pub async fn join(
     remote: PeerId,
     ticket: SignedTicket,
 ) -> Result<NativeSession, NativeError> {
+    // Before the socket is touched. `join_on` checks the rest.
     guards.require_udp()?;
     let runtime = noq::default_runtime().ok_or(NativeError::NoRuntime)?;
     socket.set_nonblocking(true)?;
@@ -151,14 +194,87 @@ pub async fn join_on(
     socket: Box<dyn AsyncUdpSocket>,
     relay: RelayEndpoint<'_>,
     identity: Identity,
+    guards: SessionGuards,
+    config: PeerConnConfig,
+    remote: PeerId,
+    ticket: SignedTicket,
+) -> Result<NativeSession, NativeError> {
+    if !relay.is_routable() {
+        return Err(PathError::InvalidPathState.into());
+    }
+    let route = ConnectionPath::UdpRelay;
+    let open = std::future::ready(Ok(socket));
+    // Boxed to keep the caller's future small.
+    Box::pin(establish(
+        open, route, relay, identity, guards, config, remote, ticket,
+    ))
+    .await
+}
+
+/// As [`join`], through a tunnel of the host in place of UDP. The other peer may use either.
+///
+/// The ticket must also grant [`TicketFlags::ALLOW_TCP_FALLBACK`]. The session needs no
+/// permission for native UDP and sends none: it stays on the relay, with
+/// [`ConnectionPath::HostedRelay`] as its route, and ends when the tunnel breaks.
+pub async fn join_hosted(
+    transport: &dyn RelayTransport,
+    relay: HostedRelay<'_>,
+    identity: Identity,
+    guards: SessionGuards,
+    config: PeerConnConfig,
+    remote: PeerId,
+    ticket: SignedTicket,
+) -> Result<NativeSession, NativeError> {
+    let endpoint = RelayEndpoint {
+        role: RelayRole::Rv { rv_id: relay.rv_id },
+        instance: relay.instance,
+        public_key: relay.public_key,
+        address: hosted::RELAY,
+    };
+    let open = async {
+        if !transport.is_available() {
+            return Err(PathError::RelayControlUnavailable.into());
+        }
+        let tunnel = transport.open_tunnel(&relay).await?;
+        Ok(Box::new(hosted::Tunnel(tunnel)) as Box<dyn AsyncUdpSocket>)
+    };
+    let route = ConnectionPath::HostedRelay;
+    // Boxed to keep the caller's future small.
+    Box::pin(establish(
+        open, route, endpoint, identity, guards, config, remote, ticket,
+    ))
+    .await
+}
+
+/// Frees the allocation at once if the caller gives up. The inner connection may not know the
+/// round-trip time yet, and would hold the relay's capacity for seconds while it drains.
+struct Abandoned(Option<Connection>);
+
+impl Drop for Abandoned {
+    fn drop(&mut self) {
+        if let Some(control) = self.0.take() {
+            control.close(VarInt::from_u32(0), &[]);
+        }
+    }
+}
+
+/// Runs `open` only once the ticket has been authorized for `route`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the parameters of the public functions plus the two in which they differ"
+)]
+async fn establish(
+    open: impl Future<Output = Result<Box<dyn AsyncUdpSocket>, NativeError>>,
+    route: ConnectionPath,
+    relay: RelayEndpoint<'_>,
+    identity: Identity,
     mut guards: SessionGuards,
     config: PeerConnConfig,
     remote: PeerId,
     ticket: SignedTicket,
 ) -> Result<NativeSession, NativeError> {
-    guards.require_udp()?;
+    guards.require_egress(route)?;
     config.validate()?;
-    let address = relay.address.ip().to_canonical();
     let p = &ticket.payload;
     let initiator = p.initiator_pk == identity.peer_id();
     if !relay.matches(p)
@@ -170,11 +286,6 @@ pub async fn join_on(
             } else {
                 p.initiator_pk
             }
-        || MappedAddr::is_in_mapped_prefix(relay.address)
-        || relay.address.port() == 0
-        || address.is_unspecified()
-        || address.is_multicast()
-        || matches!(address, std::net::IpAddr::V4(v4) if v4.is_broadcast())
     {
         return Err(PathError::InvalidPathState.into());
     }
@@ -184,26 +295,37 @@ pub async fn join_on(
         remote,
     };
     let version = ProtocolVersion::negotiate(&[p.version], PROTOCOL_VERSION)?;
-    let auth = guards.authorize(ticket, peers, version)?;
+    let auth = guards.authorize(route, ticket, peers, version)?;
     let keys = EventKeys::from(auth.payload());
-    auth.require_flag(relay.required_flags())
+    auth.require_flag(relay.required_flags().union(route.required_flags()))
         .map_err(NativeError::from)
         .inspect_err(|error| guards.rejected(keys, error))?;
-    let physical = Guarded::new(socket, Arc::clone(&guards.network));
     timeout(JOIN_TIMEOUT, async {
-        let attaching = attach(Box::new(physical), relay, &identity, &guards, &auth);
-        let link = guards
-            .while_authorized(Some(&auth), attaching)
+        let attaching = async {
+            let physical = Guarded::new(open.await?, route, Arc::clone(&guards.network));
+            let port = Arc::new(physical.probe_port());
+            let link = attach(Box::new(physical), route, relay, &identity, &guards, &auth).await?;
+            Ok((link, port))
+        };
+        let (link, port) = guards
+            .while_authorized(route, Some(&auth), attaching)
             .await
             .inspect_err(|error| guards.rejected(keys, error))?;
         let addr = link.remote_addr();
         let control = link.control();
-        guards.require_udp()?;
+        let mut abandoned = Abandoned(Some(control.clone()));
+        let gate = link.gate();
+        let side = link.side();
+        let challenges = link.challenges();
+        let control_endpoint = link.control_endpoint();
+        guards.require_egress(route)?;
         let authorized = auth
             .check(unix_time()?, guards.policy.as_ref())
             .map_err(NativeError::from)
             .inspect_err(|error| guards.rejected(keys, error))?
             .signature;
+        // Only the first ticket is pinned. The relay itself checks each renewal.
+        let verifier = Arc::clone(&guards.authorizer);
         guards.authorizer = Arc::new(ExactTicket {
             authorized,
             verifier: guards.authorizer,
@@ -213,19 +335,113 @@ pub async fn join_on(
             identity,
             guards,
             config,
-            ConnectionPath::UdpRelay,
+            route,
             (!initiator).then_some(remote),
         )?
-        .with_relay(control);
+        .with_relay(RelayLink {
+            control,
+            control_endpoint,
+            challenges,
+            verifier,
+            gate,
+            side,
+            port,
+        });
         let joined = if initiator {
             endpoint.connect(addr, remote, auth.into_ticket()).await
         } else {
             endpoint.accept_attached(&auth).await
         };
+        // From here the inner connection's own close reaches the peer through the relay.
+        abandoned.0 = None;
         joined.map_err(|error| endpoint.explain(error))
     })
     .await
     .map_err(|_| NativeError::AuthorizationTimeout)?
+}
+
+/// Proof that a peer receives data at an address. Each request needs a fresh one.
+///
+/// The address of a QUIC connection alone is no such proof: a peer could forge the source of
+/// one packet and so direct the traffic of its session at a third party.
+#[derive(Debug)]
+pub struct AddressChallenge([u8; 16]);
+
+impl AddressChallenge {
+    pub const LEN: usize = 16;
+
+    pub fn new() -> Result<Self, NativeError> {
+        random().map(Self)
+    }
+
+    /// The frame for the address in question. `key` is [`HopKeys::from_relay`].
+    pub fn frame(&self, key: &[u8; 32], id: u32) -> Result<Bytes, PathError> {
+        let mut inner = [CHALLENGE; Self::LEN + 1];
+        if let Some((_, nonce)) = inner.split_first_mut() {
+            nonce.copy_from_slice(&self.0);
+        }
+        // The tag is a keyed hash, so the sequence need not be unique. A nonce is used once.
+        RelayHeader::seal_frame(key, id, 0, &inner).map_err(|_| PathError::RelayControlUnavailable)
+    }
+
+    pub fn confirms(&self, answer: &[u8; Self::LEN]) -> bool {
+        self.0 == *answer
+    }
+
+    /// The nonce in the authenticated inner payload of a frame from the relay.
+    fn decode(inner: &[u8]) -> Option<[u8; Self::LEN]> {
+        inner.strip_prefix(&[CHALLENGE])?.try_into().ok()
+    }
+}
+
+/// Moves the allocation to the current source address of the control connection.
+pub(crate) async fn confirm_address(relay: &RelayLink) -> Result<(), NativeError> {
+    let mut last = NativeError::AuthorizationTimeout;
+    for _ in 0..CONFIRM_ATTEMPTS {
+        let mut challenges = relay.challenges.clone();
+        challenges.mark_unchanged();
+        let request = async {
+            let (mut send, mut recv) = relay.control.open_bi().await?;
+            send.write_all(&[MOVED]).await?;
+            challenges
+                .changed()
+                .await
+                .map_err(|_| PathError::RelayControlUnavailable)?;
+            let nonce = *challenges.borrow_and_update();
+            send.write_all(&nonce).await?;
+            send.finish()?;
+            answer(&recv.read_to_end(4).await?)
+        };
+        match timeout(CONFIRM_TIMEOUT, request).await {
+            Ok(Ok(0)) => return Ok(()),
+            Ok(Err(error)) => last = error,
+            Ok(Ok(_)) | Err(_) => {}
+        }
+        if let Some(error) = relay.control.close_reason() {
+            return Err(error.into());
+        }
+    }
+    Err(last)
+}
+
+fn answer(response: &[u8]) -> Result<u32, NativeError> {
+    let code = response
+        .try_into()
+        .map_err(|_| PathError::RelayControlUnavailable)?;
+    Ok(u32::from_be_bytes(code))
+}
+
+/// Continues the allocation behind `control` on `ticket`. Returns zero or the refusal code.
+pub(crate) async fn renew(control: &Connection, ticket: &SignedTicket) -> Result<u32, NativeError> {
+    let encoded = ticket.encode();
+    if encoded.len() >= MAX_ATTACH {
+        return Err(NativeError::TooLong);
+    }
+    let (mut send, mut recv) = control.open_bi().await?;
+    send.write_all(&[RENEW]).await?;
+    send.write_chunk(encoded).await?;
+    send.finish()?;
+    answer(&recv.read_to_end(4).await?)
 }
 
 struct ExactTicket {
@@ -254,6 +470,7 @@ fn canonical(mut address: SocketAddr) -> SocketAddr {
 
 async fn attach(
     socket: Box<dyn AsyncUdpSocket>,
+    route: ConnectionPath,
     relay: RelayEndpoint<'_>,
     identity: &Identity,
     guards: &SessionGuards,
@@ -264,21 +481,21 @@ async fn attach(
     if encoded.len() >= MAX_ATTACH {
         return Err(NativeError::TooLong);
     }
-    let hop = Arc::new(OnceLock::new());
     let address = canonical(relay.address);
-    let (receive, queue) = socket::receiver(address, Arc::clone(&hop));
-    let (mux, egress) = multiplex(socket, receive);
+    let (shared, attachment) = socket::share(socket, address);
     let endpoint = Endpoint::new_with_abstract_socket(
         build_endpoint_config(),
         None,
-        mux,
+        shared,
         noq::default_runtime().ok_or(NativeError::NoRuntime)?,
     )?;
     let mut transport = build_transport_config(false, ConnectionPath::Direct)?;
     transport
         .max_concurrent_bidi_streams(VarInt::from_u32(0))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
-        .receive_window(VarInt::from_u32(64));
+        .receive_window(VarInt::from_u32(64))
+        // The relay sees this socket's external address, a candidate for a direct path.
+        .receive_observed_address_reports(true);
     let tls = identity.client_config(relay.public_key, transport)?;
     let sni = rpk_sni_for_peer(relay.public_key)?;
     let connecting = endpoint.connect_with(tls, address, &sni.to_str())?;
@@ -296,27 +513,24 @@ async fn attach(
     send.write_chunk(encoded).await?;
     send.finish()?;
     let response = recv.read_to_end(4).await?;
-    let id = u32::from_be_bytes(
-        response
-            .as_slice()
-            .try_into()
-            .map_err(|_| PathError::RelayControlUnavailable)?,
-    );
+    let id = answer(&response)?;
     if id == 0 {
         return Err(PathError::RelayControlUnavailable.into());
     }
-    hop.set(socket::Inbound {
+    attachment.assign(socket::Inbound {
         id,
         key: keys.from_relay,
-    })
-    .map_err(|_| NativeError::Quarantine)?;
-    Ok(socket::RelaySocket::new(
-        endpoint,
-        connection,
-        egress,
-        queue,
-        destination,
+    });
+    let hop = socket::Hop {
         id,
-        keys.to_relay,
-    ))
+        key: keys.to_relay,
+        relay: destination,
+        control: connection,
+    };
+    // A tunnel reaches nothing but the relay, so there is no socket for a direct path.
+    let budget = match route {
+        ConnectionPath::HostedRelay => 0,
+        _ => usize::from(ticket.payload.punch_budget),
+    };
+    Ok(socket::RelaySocket::new(endpoint, hop, attachment, budget)?)
 }

@@ -4,6 +4,9 @@
 //! a TLS-exporter acknowledgement bound to that ticket, then FIN. The client initially
 //! grants no server-initiated streams. Granting credit after validating the acknowledgement
 //! signals readiness without putting a prefix on every application datagram.
+//!
+//! After admission each side also grants a few unidirectional streams. Only this library uses
+//! them, to continue a live session on a fresh ticket.
 
 use std::fmt;
 use std::future::poll_fn;
@@ -14,29 +17,42 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use fluxlink_proto::control::ObservabilityEventKind;
-use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags};
+use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket};
 use fluxlink_proto::{AppErrorCode, ProtoError};
 use fluxlink_sock::NetworkPolicy;
 use fluxlink_sock::socket::is_ipv6_only;
-use noq::{AsyncUdpSocket, Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use noq::{
+    AsyncUdpSocket, Connection, Endpoint, MtuDiscoveryConfig, RecvStream, SendStream,
+    TransportConfig, VarInt,
+};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
 use crate::authorization::Refusal;
 use crate::events::EventKeys;
+use crate::relay_control::AddressChallenge;
+use crate::relay_control::gate::DirectGate;
+use crate::relay_control::side::Side;
 use crate::rpk::{Identity, RpkError, authenticated_peer};
 use crate::{
-    ConnectionPath, PathError, PeerConn, PeerConnConfig, PeerPair, PolicyGuard, ProtocolVersion,
-    SessionAuthorization, SessionAuthorizer, SessionEvents, build_endpoint_config,
-    build_transport_config, rpk_sni_for_peer,
+    CongestionControl, ConnectionPath, PathError, PeerConn, PeerConnConfig, PeerPair, PolicyGuard,
+    ProtocolVersion, SessionAuthorization, SessionAuthorizer, SessionEvents, build_endpoint_config,
+    build_transport_config, configure_congestion, rpk_sni_for_peer,
 };
 
 mod punch;
 mod session;
 pub(crate) mod socket;
+mod traverse;
+mod upgrade;
 
 use punch::Inbound;
+pub(crate) use punch::{canonical, reachable};
 
-pub use session::{NativeSession, NativeStream, SessionCheck};
+pub use session::{NativeSession, NativeStream, SessionCheck, SessionTicket};
+pub use traverse::{
+    ExternalPorts, MAX_TRAVERSAL_SOCKETS, MAX_TRAVERSAL_TARGETS, Pairing, Traversal, TraversalPlan,
+};
 
 const TICKET_LIMIT: usize = 16 * 1024;
 // Datagrams noq holds per unaccepted attempt, and for all of them together. Such an
@@ -45,6 +61,8 @@ const TICKET_LIMIT: usize = 16 * 1024;
 const INCOMING_BUFFER: u64 = 16 * 1024;
 const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
 const BUSINESS_STREAMS: u32 = 32;
+/// One request and one answer. Neither has to wait for the other to be read.
+const CONTROL_STREAMS: u32 = 2;
 const BUSINESS_WINDOW: u32 = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLICY_INTERVAL: Duration = Duration::from_millis(50);
@@ -71,20 +89,21 @@ impl fmt::Debug for SessionGuards {
 
 impl SessionGuards {
     pub(crate) fn require_udp(&self) -> Result<(), PathError> {
-        if self.network.allow_native_udp() {
-            Ok(())
-        } else {
-            Err(PathError::NativeUdpForbidden)
-        }
+        self.require_egress(ConnectionPath::Direct)
+    }
+
+    pub(crate) fn require_egress(&self, route: ConnectionPath) -> Result<(), PathError> {
+        route.require_egress(self.network.as_ref())
     }
 
     pub(crate) fn authorize(
         &self,
+        route: ConnectionPath,
         ticket: SignedTicket,
         peers: PeerPair,
         version: ProtocolVersion,
     ) -> Result<SessionAuthorization, NativeError> {
-        self.require_udp()?;
+        self.require_egress(route)?;
         let keys = EventKeys::from(&ticket.payload);
         let auth = SessionAuthorization::identify(
             ticket,
@@ -129,6 +148,7 @@ impl SessionGuards {
     // wake the operation. A network wakeup must also recheck policy before resuming I/O.
     pub(crate) async fn while_authorized<T>(
         &self,
+        route: ConnectionPath,
         auth: Option<&SessionAuthorization>,
         operation: impl Future<Output = Result<T, NativeError>>,
     ) -> Result<T, NativeError> {
@@ -143,7 +163,7 @@ impl SessionGuards {
             .transpose()?;
         let mut operation = pin!(operation);
         let mut checked = poll_fn(|cx| {
-            self.require_udp()?;
+            self.require_egress(route)?;
             if let Some(lease) = auth {
                 lease.check(unix_time()?, self.policy.as_ref())?;
             }
@@ -223,6 +243,23 @@ fn application_code(code: VarInt) -> Option<AppErrorCode> {
         .and_then(AppErrorCode::from_u32)
 }
 
+/// What a relayed session keeps of its allocation.
+#[derive(Clone)]
+pub(crate) struct RelayLink {
+    /// Carries renewals, and the reason with which the relay ends the session.
+    pub(crate) control: Connection,
+    pub(crate) control_endpoint: Endpoint,
+    /// Nonces with which the relay tests this side's address.
+    pub(crate) challenges: watch::Receiver<[u8; AddressChallenge::LEN]>,
+    /// The host's verifier. The endpoint's own one accepts only the first ticket.
+    pub(crate) verifier: Arc<dyn SessionAuthorizer>,
+    pub(crate) gate: Arc<DirectGate>,
+    /// Holds a socket of its own for a path that a traversal has found.
+    pub(crate) side: Arc<Side>,
+    /// The socket that control and relayed data share.
+    pub(crate) port: Arc<socket::ProbePort>,
+}
+
 /// The error and code with which a relay ended a session on its `control` connection.
 fn relay_end(control: &Connection) -> Option<(noq::ConnectionError, AppErrorCode)> {
     let error = control.close_reason()?;
@@ -271,13 +308,26 @@ pub(crate) fn unix_time() -> Result<i64, NativeError> {
     i64::try_from(elapsed.as_secs()).map_err(|_| NativeError::Clock)
 }
 
-fn quarantine_transport(route: ConnectionPath, server: bool) -> Result<TransportConfig, PathError> {
+fn quarantine_transport(
+    route: ConnectionPath,
+    server: bool,
+    congestion: &CongestionControl,
+) -> Result<TransportConfig, PathError> {
     let mut transport = build_transport_config(true, route)?;
+    configure_congestion(&mut transport, congestion)?;
     transport
         .max_concurrent_bidi_streams(VarInt::from(u8::from(server)))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .receive_window(VarInt::from_u32(16 * 1024 + 1))
         .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+    if route == ConnectionPath::UdpRelay {
+        // For a direct path later. The socket blocks it until the session is authorized,
+        // and keeps the relay path at its first MTU.
+        transport
+            .max_concurrent_multipath_paths(upgrade::MAX_PATHS)
+            .max_remote_nat_traversal_addresses(upgrade::MAX_ADDRESSES)
+            .mtu_discovery_config(Some(MtuDiscoveryConfig::default()));
+    }
     Ok(transport)
 }
 
@@ -290,7 +340,7 @@ pub struct NativeEndpoint {
     route: ConnectionPath,
     listening: bool,
     punch: Option<punch::State>,
-    relay: Option<Connection>,
+    relay: Option<RelayLink>,
     ipv6_only: bool,
 }
 
@@ -305,7 +355,9 @@ impl fmt::Debug for NativeEndpoint {
 
 impl NativeEndpoint {
     /// Takes ownership of an abstract socket, including any routing or budget adapters.
-    /// An unpinned UDP relay endpoint is dial-only, never an unpinned listener.
+    /// An unpinned relay endpoint is dial-only, never an unpinned listener.
+    /// [`ConnectionPath::HostedRelay`] declares that the socket sends no native UDP, so the
+    /// host's UDP permission does not apply to it.
     /// A socket bound to `[::]` counts as dual-stack unless [`Self::ipv6_only`] is called.
     pub fn new(
         socket: Box<dyn AsyncUdpSocket>,
@@ -368,17 +420,31 @@ impl NativeEndpoint {
         route: ConnectionPath,
         pinned_client: Option<PeerId>,
     ) -> Result<Self, NativeError> {
-        guards.require_udp()?;
+        let guards = Arc::new(guards);
+        Self::bind_shared(socket, identity, guards, config, route, pinned_client)
+    }
+
+    fn bind_shared(
+        socket: impl FnOnce(&dyn noq::Runtime) -> std::io::Result<Box<dyn AsyncUdpSocket>>,
+        identity: Identity,
+        guards: Arc<SessionGuards>,
+        config: PeerConnConfig,
+        route: ConnectionPath,
+        pinned_client: Option<PeerId>,
+    ) -> Result<Self, NativeError> {
+        guards.require_egress(route)?;
         config.validate()?;
         let listening = match route {
             ConnectionPath::Direct => true,
-            ConnectionPath::UdpRelay => pinned_client.is_some(),
-            _ => return Err(PathError::InvalidPathState.into()),
+            ConnectionPath::UdpRelay | ConnectionPath::HostedRelay => pinned_client.is_some(),
+            ConnectionPath::TcpFallback => return Err(PathError::InvalidPathState.into()),
         };
         let runtime = noq::default_runtime().ok_or(NativeError::NoRuntime)?;
         let server = if listening {
-            let mut server =
-                identity.server_config(pinned_client, quarantine_transport(route, true)?)?;
+            let mut server = identity.server_config(
+                pinned_client,
+                quarantine_transport(route, true, &config.congestion)?,
+            )?;
             server
                 .incoming_buffer_size(INCOMING_BUFFER)
                 .incoming_buffer_size_total(INCOMING_BUFFER_TOTAL);
@@ -387,17 +453,17 @@ impl NativeEndpoint {
             None
         };
         let socket = socket(runtime.as_ref())?;
-        let punch_sender = (route == ConnectionPath::Direct).then(|| socket.create_sender());
-        let guarded = socket::Guarded::new(socket, Arc::clone(&guards.network));
+        let guarded = socket::Guarded::new(socket, route, Arc::clone(&guards.network));
+        let port = (route == ConnectionPath::Direct).then(|| guarded.probe_port());
         let endpoint = Endpoint::new_with_abstract_socket(
             build_endpoint_config(),
             server,
             Box::new(guarded),
             runtime,
         )?;
-        let punch = punch_sender.map(|sender| {
+        let punch = port.map(|port| {
             punch::State::new(
-                sender,
+                port,
                 &endpoint,
                 Duration::from_millis(config.quarantine.auth_timeout_ms.into()),
             )
@@ -405,7 +471,7 @@ impl NativeEndpoint {
         Ok(Self {
             endpoint,
             identity,
-            guards: Arc::new(guards),
+            guards,
             config,
             route,
             listening,
@@ -415,9 +481,9 @@ impl NativeEndpoint {
         })
     }
 
-    /// Let sessions report the reason with which the relay closes `control`.
-    pub(crate) fn with_relay(mut self, control: Connection) -> Self {
-        self.relay = Some(control);
+    /// Let sessions renew their allocation and report the reason with which the relay ends it.
+    pub(crate) fn with_relay(mut self, relay: RelayLink) -> Self {
+        self.relay = Some(relay);
         self
     }
 
@@ -441,12 +507,46 @@ impl NativeEndpoint {
         }
         self.relay
             .as_ref()
-            .and_then(relay_end)
+            .and_then(|relay| relay_end(&relay.control))
             .map_or(error, |(ended, _)| ended.into())
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, NativeError> {
         Ok(self.endpoint.local_addr()?)
+    }
+
+    /// Moves this direct endpoint and its live sessions to another socket without interrupting
+    /// them, for example because the network throttles long-lived flows of one port. The new
+    /// socket must have the address family of the old one.
+    ///
+    /// Only sessions that this side has dialed can move, and only if the peer accepts packets
+    /// from the new port. A NAT or firewall that has been punched for the old port may not.
+    /// Then the session times out, so do not use this as the first reaction to slowness.
+    /// Addresses that were advertised for the old socket become invalid. The endpoint's first
+    /// socket stays open until the endpoint is dropped, because noq keeps a sender for it.
+    pub async fn rebind(&self, socket: UdpSocket) -> Result<(), NativeError> {
+        let punch = self.punch.as_ref().ok_or(PathError::InvalidPathState)?;
+        self.guards.require_udp()?;
+        if socket.local_addr()?.is_ipv6() != self.local_addr()?.is_ipv6()
+            || is_ipv6_only(&socket)? != self.ipv6_only
+        {
+            return Err(PathError::InvalidPathState.into());
+        }
+        socket.set_nonblocking(true)?;
+        let socket = noq::default_runtime()
+            .ok_or(NativeError::NoRuntime)?
+            .wrap_udp_socket(socket)?;
+        let mut sender = punch.port.sender().await;
+        let next = socket.create_sender();
+        self.endpoint
+            .rebind_abstract(Box::new(socket::Guarded::with_taps(
+                socket,
+                ConnectionPath::Direct,
+                Arc::clone(&self.guards.network),
+                punch.port.taps(),
+            )))?;
+        *sender = next;
+        Ok(())
     }
 
     pub(crate) fn direct_control(
@@ -472,7 +572,7 @@ impl NativeEndpoint {
             responder: remote,
             remote,
         };
-        let auth = self.guards.authorize(ticket, peers, version)?;
+        let auth = self.guards.authorize(self.route, ticket, peers, version)?;
         let keys = EventKeys::from(auth.payload());
         // Boxed to keep the caller's future small.
         Box::pin(self.connect_authorized(remote_addr, remote, auth))
@@ -486,14 +586,13 @@ impl NativeEndpoint {
         remote: PeerId,
         auth: SessionAuthorization,
     ) -> Result<NativeSession, NativeError> {
-        if self.route == ConnectionPath::UdpRelay {
-            auth.require_flag(TicketFlags::ALLOW_RELAY_DATA)?;
-        }
+        auth.require_flag(self.route.required_flags())?;
         let encoded = self.encode_ticket(&auth)?;
         let sni = rpk_sni_for_peer(remote)?;
-        let tls = self
-            .identity
-            .client_config(remote, quarantine_transport(self.route, false)?)?;
+        let tls = self.identity.client_config(
+            remote,
+            quarantine_transport(self.route, false, &self.config.congestion)?,
+        )?;
         let connecting = self
             .endpoint
             .connect_with(tls, remote_addr, &sni.to_str())?;
@@ -538,7 +637,10 @@ impl NativeEndpoint {
             opened = Some(Connection::clone(&connection));
             Ok(connection)
         });
-        let confirmed = self.guards.while_authorized(Some(auth), confirming).await;
+        let confirmed = self
+            .guards
+            .while_authorized(self.route, Some(auth), confirming)
+            .await;
         if let (
             Some(connection),
             Err(error @ NativeError::Path(PathError::AuthorizationDenied { .. })),
@@ -548,7 +650,7 @@ impl NativeEndpoint {
         }
         let connection = confirmed?;
         let deadline = self.auth_deadline()?;
-        let exchange = self.guards.while_authorized(Some(auth), async {
+        let exchange = self.guards.while_authorized(self.route, Some(auth), async {
             if authenticated_peer(&connection)? != remote
                 || ProtocolVersion::from_quic(&connection, PROTOCOL_VERSION)? != auth.version()
             {
@@ -597,10 +699,10 @@ impl NativeEndpoint {
             })
             .inspect_err(|error| close_denied(&connection, error))?;
         Ok(NativeSession::new(
+            &self.endpoint,
             connection,
             peer,
             Arc::clone(&self.guards),
-            self.route,
             self.relay.clone(),
             None,
         ))
@@ -639,7 +741,8 @@ impl NativeEndpoint {
                 Inbound::Admission(admission) => ControlFlow::Break(admission),
             })
         };
-        let connection = match self.guards.while_authorized(auth, connecting).await? {
+        let watched = self.guards.while_authorized(self.route, auth, connecting);
+        let connection = match watched.await? {
             ControlFlow::Continue(connection) => connection,
             ControlFlow::Break(admission) => return self.admit(admission).await,
         };
@@ -649,7 +752,7 @@ impl NativeEndpoint {
         );
         let admission = self
             .guards
-            .while_authorized(auth, reading)
+            .while_authorized(self.route, auth, reading)
             .await
             .inspect_err(|error| close_denied(&connection, error))?;
         self.admit(admission).await
@@ -681,14 +784,14 @@ impl NativeEndpoint {
                 responder: self.identity.peer_id(),
                 remote,
             };
-            let auth = self.guards.authorize(ticket, peers, version)?;
+            let auth = self.guards.authorize(self.route, ticket, peers, version)?;
             accepted = Some(EventKeys::from(auth.payload()));
             let peer = self.peer(&connection, auth)?;
             let ack = self.acknowledgement(&connection, peer.authorization())?;
             self.upgrade(&connection, &peer, deadline)?;
             let first = self
                 .guards
-                .while_authorized(Some(peer.authorization()), async {
+                .while_authorized(self.route, Some(peer.authorization()), async {
                     send.write_all(&ack).await?;
                     send.finish()?;
                     // A conforming client grants this credit only after checking ACK + FIN.
@@ -703,10 +806,10 @@ impl NativeEndpoint {
         // noq closes when its last handle goes away. No detached admission tasks exist.
         match bounded(deadline, NativeError::AuthorizationTimeout, exchange).await {
             Ok((peer, first)) => Ok(NativeSession::new(
+                &self.endpoint,
                 connection,
                 peer,
                 Arc::clone(&self.guards),
-                self.route,
                 self.relay.clone(),
                 Some(first),
             )),
@@ -726,7 +829,7 @@ impl NativeEndpoint {
         auth: SessionAuthorization,
     ) -> Result<PeerConn, NativeError> {
         Ok(PeerConn::new(
-            self.config,
+            self.config.clone(),
             auth,
             self.route,
             connection.max_datagram_size(),
@@ -779,6 +882,7 @@ impl NativeEndpoint {
         }
         connection.set_receive_window(VarInt::from_u32(BUSINESS_WINDOW));
         connection.set_max_concurrent_bi_streams(VarInt::from_u32(BUSINESS_STREAMS));
+        connection.set_max_concurrent_uni_streams(VarInt::from_u32(CONTROL_STREAMS));
         Ok(())
     }
 }
@@ -1043,7 +1147,9 @@ mod tests {
             let signed = ticket(peers.initiator, peers.responder)?;
             let encoded = signed.encode();
             let version = ProtocolVersion::negotiate(&[PROTOCOL_VERSION], PROTOCOL_VERSION)?;
-            let lease = endpoint.guards.authorize(signed, peers, version)?;
+            let lease = endpoint
+                .guards
+                .authorize(endpoint.route, signed, peers, version)?;
             let raw = noq::Endpoint::new(
                 build_endpoint_config(),
                 None,

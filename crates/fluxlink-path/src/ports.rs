@@ -1,11 +1,14 @@
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEvent, TransferReceipt};
-use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket, TicketFlags};
+use fluxlink_proto::ticket::{PeerId, SignedTicket};
+use noq::AsyncUdpSocket;
 
-use crate::authorization::{check_policy, deny};
-use crate::{PathError, PolicyGuard, ProtocolVersion};
+use crate::PathError;
+use crate::relay_control::HostedRelay;
 
 /// Result of verifying a [`SignedTicket`] and its opaque `app_claims`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,10 +87,16 @@ pub trait PortMapper: Send + Sync {
     fn request_mapping(&self, req: PortMappingRequest) -> Result<PortMappingLease, PathError>;
 }
 
-/// Host-injected HTTPS/`WebSocket` 443 fallback relay transport boundary.
+/// The pending tunnel of [`RelayTransport::open_tunnel`].
+pub type OpenTunnel<'a> =
+    Pin<Box<dyn Future<Output = io::Result<Box<dyn AsyncUdpSocket>>> + Send + 'a>>;
+
+/// Host-injected non-UDP egress to a relay, for networks that block UDP.
 ///
-/// Allows hosts (e.g. `FluxDown` `agent/egress.rs`) to tunnel relay traffic through a unified
-/// egress policy without embedding public HTTP/WS clients in default `FluxLink` builds.
+/// The host owns the egress: it dials, passes proxies and decides which outer TLS certificate
+/// to trust. Default builds therefore contain no HTTP or `WebSocket` client. With the
+/// `ws-relay` feature, `ws_relay::connect` turns a byte stream of the host into a tunnel.
+/// [`crate::relay_control::join_hosted`] runs the session.
 pub trait RelayTransport: Send + Sync {
     /// Diagnostic name of the transport implementation.
     fn name(&self) -> &'static str;
@@ -95,55 +104,14 @@ pub trait RelayTransport: Send + Sync {
     /// Whether the host currently permits this transport and can attempt a connection.
     fn is_available(&self) -> bool;
 
-    /// Establishes an authenticated relay control channel over approved non-UDP egress,
-    /// negotiates `version`, and completes attach using `ticket` on that very channel.
-    /// The host validates the ticket issuer and local claims. It authenticates the relay/instance
-    /// before sending the ticket and handles framing, deadlines and cancellation.
-    fn open_control(
-        &self,
-        version: ProtocolVersion,
-        ticket: &SignedTicket,
-    ) -> Result<Box<dyn RelayControl>, PathError>;
-}
-
-/// Live, host-owned relay control channel. Its negotiated protocol comes from the authenticated
-/// handshake. Dropping the handle releases its attached control session.
-pub trait RelayControl: Send + Sync {
-    /// Numeric version from the authenticated relay control handshake.
-    fn negotiated_version(&self) -> u8;
-}
-
-/// Bootstraps an approved non-UDP relay control channel from a signed capability.
-/// The endpoint-to-endpoint connection may be established later using the attached relay.
-/// Direct-only tickets cannot grant TCP fallback, even for the control channel.
-pub fn open_hosted_relay_control(
-    transport: &dyn RelayTransport,
-    ticket: &SignedTicket,
-    now_unix_secs: i64,
-    policy: &dyn PolicyGuard,
-) -> Result<Box<dyn RelayControl>, PathError> {
-    let version = ProtocolVersion::negotiate(&[ticket.payload.version], PROTOCOL_VERSION)?;
-    ticket
-        .payload
-        .validate_window()
-        .map_err(|err| deny(err.to_string()))?;
-    if !ticket.payload.is_active_at(now_unix_secs)
-        || !ticket
-            .payload
-            .flags
-            .contains(TicketFlags::ALLOW_TCP_FALLBACK)
-    {
-        return Err(deny("a current ticket permitting fallback is required"));
-    }
-    check_policy(ticket, policy)?;
-    if !transport.is_available() {
-        return Err(PathError::RelayControlUnavailable);
-    }
-    let control = transport.open_control(version, ticket)?;
-    version.require(control.negotiated_version())?;
-    // The policy may have changed while the host was connecting. Dropping the handle detaches.
-    check_policy(ticket, policy)?;
-    Ok(control)
+    /// Opens a tunnel that carries whole datagrams to and from `relay`. It is not trusted:
+    /// the relay proves its public key inside, before it receives the ticket.
+    ///
+    /// The library ignores the addresses that the tunnel reports. A full tunnel must drop
+    /// datagrams or return `Pending`, never buffer without limit. A tunnel that breaks must
+    /// fail `poll_recv`, which ends the session. The library drops the future to cancel it,
+    /// and sets the deadline.
+    fn open_tunnel<'a>(&'a self, relay: &'a HostedRelay<'a>) -> OpenTunnel<'a>;
 }
 
 /// `CallStranger` anti-SSRF guard for SSDP `LOCATION` and `UPnP` SOAP `controlURL` endpoints.
@@ -250,15 +218,7 @@ fn parse_literal_ip_authority(
     }
 
     let (host_str, port) = match authority.rsplit_once(':') {
-        Some((host, port_str)) => {
-            let parsed_port: u16 =
-                port_str
-                    .parse()
-                    .map_err(|_| PathError::InvalidSsdpLocation {
-                        reason: "invalid port number",
-                    })?;
-            (host, parsed_port)
-        }
+        Some((host, port_str)) => (host, parse_port(port_str)?),
         None => (authority, default_port),
     };
 
@@ -279,10 +239,18 @@ fn parse_optional_port(remainder: &str, default_port: u16) -> Result<u16, PathEr
             reason: "unexpected trailing characters after IPv6 literal",
         });
     };
-    port_str
-        .parse()
-        .map_err(|_| PathError::InvalidSsdpLocation {
-            reason: "invalid IPv6 port number",
+    parse_port(port_str)
+}
+
+/// `u16::from_str` also takes a leading `+`, which is not part of a URL port.
+fn parse_port(digits: &str) -> Result<u16, PathError> {
+    digits
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| digits.parse().ok())
+        .flatten()
+        .ok_or(PathError::InvalidSsdpLocation {
+            reason: "invalid port number",
         })
 }
 
@@ -352,6 +320,21 @@ mod tests {
             validate_ssdp_location("http://169.254.169.254/latest/meta-data", metadata),
             Err(PathError::InvalidSsdpLocation { .. })
         ));
+
+        // A port is decimal digits only. `u16::from_str` alone would take the sign.
+        for (url, source) in [
+            ("http://192.168.1.1:+80/", lan_gw),
+            ("http://192.168.1.1:/", lan_gw),
+            ("http://[fe80::1]:+80/", lan_v6),
+        ] {
+            assert_eq!(
+                validate_ssdp_location(url, source),
+                Err(PathError::InvalidSsdpLocation {
+                    reason: "invalid port number",
+                }),
+                "{url}"
+            );
+        }
 
         // Mismatched LAN IP (lateral SSRF) must be rejected.
         assert_eq!(

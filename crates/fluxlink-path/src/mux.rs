@@ -1,4 +1,4 @@
-//! Share one physical UDP port between QUIC and authenticated relay datagrams.
+//! Share one physical UDP port between QUIC, authenticated relay datagrams and NAT probes.
 //!
 //! The callback runs synchronously on the receive task. It must not block or re-enter
 //! the endpoint. The buffer is borrowed for the call and may be re-tagged in place.
@@ -11,7 +11,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 
-use fluxlink_proto::wire::{MAX_RELAY_INNER_PAYLOAD, RELAY_HEADER_LEN, WireFirstByte};
+use fluxlink_proto::wire::{
+    MAX_RELAY_INNER_PAYLOAD, PROBE_PACKET_LEN, RELAY_HEADER_LEN, WireFirstByte,
+};
 use noq::udp::RecvMeta;
 use noq::{AsyncUdpSocket, UdpSender};
 
@@ -29,7 +31,8 @@ impl SharedEgress {
 }
 
 /// Splits each GRO batch by its reported stride before demultiplexing. Private,
-/// malformed and unrecognized datagrams never reach the QUIC decoder.
+/// malformed and unrecognized datagrams never reach the QUIC decoder. `receive` gets the
+/// `0x0C` and `0x0D` frames of a valid length, none of them authenticated yet.
 pub fn multiplex(
     socket: Box<dyn AsyncUdpSocket>,
     receive: impl FnMut(SocketAddr, &mut [u8]) + Send + Sync + 'static,
@@ -133,6 +136,9 @@ fn filter_batch(
             {
                 receiver(info.addr, packet);
             }
+            Some(WireFirstByte::NatProbe) if packet.len() == PROBE_PACKET_LEN => {
+                receiver(info.addr, packet);
+            }
             _ => {}
         }
         offset = end;
@@ -162,7 +168,10 @@ mod tests {
             frames.extend_from_slice(bytes);
             bytes.fill(0);
         });
-        assert_eq!(frames, frame);
+        assert_eq!(
+            frames.split_at_checked(20),
+            Some((&*frame, &[0x0d; 20][..]))
+        );
         assert_eq!(meta.len, 47);
         assert_eq!(batch.get(..20), Some([0x40; 20].as_slice()));
         assert_eq!(batch.get(20..40), Some([0xc0; 20].as_slice()));
@@ -172,6 +181,14 @@ mod tests {
             meta.stride = stride;
             let mut count = 0;
             filter_batch(&mut frame.to_vec(), &mut meta, &mut |_, _| count += 1);
+            assert_eq!((meta.len, count), (0, 0));
+        }
+        // A NAT probe has exactly one valid length.
+        for len in [19, 21] {
+            meta.len = len;
+            meta.stride = len;
+            let mut count = 0;
+            filter_batch(&mut [0x0d; 21], &mut meta, &mut |_, _| count += 1);
             assert_eq!((meta.len, count), (0, 0));
         }
         Ok(())

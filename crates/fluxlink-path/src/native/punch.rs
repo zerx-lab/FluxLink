@@ -17,10 +17,11 @@ use fluxlink_sock::MappedAddr;
 use noq::udp::Transmit;
 use noq::{Connection, Endpoint, Incoming, UdpSender};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+use super::socket::ProbePort;
 use super::{
     Admission, Dialed, NativeEndpoint, NativeError, NativeSession, bounded, quarantine_transport,
     unix_time,
@@ -29,7 +30,7 @@ use crate::events::EventKeys;
 use crate::rendezvous::source_network;
 use crate::{PathError, PeerPair, ProtocolVersion, SessionAuthorization, rpk_sni_for_peer};
 
-const MAX_INPUT: usize = 64;
+const MAX_INPUT: usize = crate::nat64::MAX_CANDIDATES;
 const MAX_PARALLEL: usize = 8;
 const MAX_TICKETS: usize = 1024;
 // Ledger entries last until their ticket expires, even for cancelled races.
@@ -51,8 +52,8 @@ const ACCEPT_GRACE: Duration = Duration::from_millis(500);
 // for a response. Receipt is never evidence of reachability or authentication.
 const OPEN_MAPPING: &[u8] = &[0x0e];
 
-type Sender = Pin<Box<dyn UdpSender>>;
-type Raced<T> = (CandidateKind, T);
+pub(super) type Sender = Pin<Box<dyn UdpSender>>;
+pub(super) type Raced<T> = (CandidateKind, T);
 
 struct RaceRoute {
     id: u64,
@@ -102,7 +103,7 @@ struct Routes {
 /// registered race; everything else waits in the accept queue. A race's addresses are only
 /// its peer's claim, so an attempt that authenticates another peer goes to `accept()` too.
 pub(super) struct State {
-    sender: Mutex<Sender>,
+    pub(super) port: ProbePort,
     used: StdMutex<HashMap<TicketId, Spent>>,
     routes: Arc<Routes>,
     dispatcher: JoinHandle<()>,
@@ -115,7 +116,7 @@ impl Drop for State {
 }
 
 impl State {
-    pub(super) fn new(sender: Sender, endpoint: &Endpoint, auth_timeout: Duration) -> Self {
+    pub(super) fn new(port: ProbePort, endpoint: &Endpoint, auth_timeout: Duration) -> Self {
         let routes = Arc::new(Routes::default());
         let dispatcher_routes = Arc::clone(&routes);
         let dispatcher_endpoint = Endpoint::clone(endpoint);
@@ -123,10 +124,19 @@ impl State {
             dispatch_loop(dispatcher_endpoint, dispatcher_routes, auth_timeout).await;
         });
         Self {
-            sender: Mutex::new(sender),
+            port,
             used: StdMutex::default(),
             routes,
             dispatcher,
+        }
+    }
+
+    /// Returns one attempt, for a dial to a destination that is already paid for.
+    pub(super) fn refund(&self, ticket: &SignedTicket) {
+        if let Ok(mut used) = self.used.lock()
+            && let Some(spent) = used.get_mut(&ticket.payload.ticket_id)
+        {
+            spent.count = spent.count.saturating_sub(1);
         }
     }
 
@@ -221,7 +231,7 @@ impl State {
 
     // Reserve before sending, not after success. Cancellation and concurrent calls
     // must not replenish the same signed ticket on this endpoint.
-    fn reserve(
+    pub(super) fn reserve(
         &self,
         ticket: &SignedTicket,
         remote: PeerId,
@@ -470,7 +480,7 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
     super::close_denied(&admission.connection, &NativeError::Quarantine);
 }
 
-fn canonical(mut addr: SocketAddr) -> SocketAddr {
+pub(crate) fn canonical(mut addr: SocketAddr) -> SocketAddr {
     addr.set_ip(addr.ip().to_canonical());
     if let SocketAddr::V6(v6) = &mut addr {
         v6.set_flowinfo(0);
@@ -480,15 +490,20 @@ fn canonical(mut addr: SocketAddr) -> SocketAddr {
 }
 
 fn eligible(local: SocketAddr, ipv6_only: bool, target: SocketAddr, candidate: &Candidate) -> bool {
+    candidate
+        .local_source_v6
+        .is_none_or(|ip| !ip.is_unspecified() && target.is_ipv6())
+        && reachable(local, ipv6_only, target)
+}
+
+/// Whether a socket bound to `local` may send to the canonical address `target` at all.
+pub(crate) fn reachable(local: SocketAddr, ipv6_only: bool, target: SocketAddr) -> bool {
     if target.port() == 0
         || target == local
         || MappedAddr::is_in_mapped_prefix(target)
         || target.ip().is_unspecified()
         || target.ip().is_multicast()
         || (target.ip().is_loopback() && !local.ip().is_loopback())
-        || candidate
-            .local_source_v6
-            .is_some_and(|ip| ip.is_unspecified() || target.is_ipv4())
     {
         return false;
     }
@@ -564,6 +579,28 @@ const fn strategy(candidate: CandidateKind) -> &'static str {
     }
 }
 
+/// Sends one datagram from the endpoint's own port. `ipv6` tells the socket's family.
+pub(super) async fn send_raw(
+    sender: &mut Sender,
+    ipv6: bool,
+    to: SocketAddr,
+    contents: &[u8],
+) -> std::io::Result<()> {
+    // Match noq's IPv4 mapping on dual-stack endpoints.
+    let destination = match to {
+        SocketAddr::V4(v4) if ipv6 => SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port()),
+        _ => to,
+    };
+    let tx = Transmit {
+        destination,
+        contents,
+        ecn: None,
+        segment_size: None,
+        src_ip: None,
+    };
+    poll_fn(|cx| sender.as_mut().poll_send(&tx, cx)).await
+}
+
 // The set is tiny and bounded. Poll in priority order, stop immediately at the
 // first completion, and drop remaining handshakes synchronously on cancellation.
 async fn next_attempt<F: Future>(pending: &mut Vec<Pin<Box<F>>>) -> F::Output {
@@ -607,22 +644,9 @@ impl NativeEndpoint {
         let started = Instant::now();
         let deadline = started.checked_add(RACE_LIMIT).ok_or(NativeError::Clock)?;
         let state = self.punch.as_ref().ok_or(PathError::InvalidPathState)?;
-        let local = self.identity.peer_id();
-        let peers = if local == ticket.payload.initiator_pk {
-            PeerPair {
-                initiator: local,
-                responder: remote,
-                remote,
-            }
-        } else {
-            PeerPair {
-                initiator: remote,
-                responder: local,
-                remote,
-            }
-        };
+        let peers = self.punch_peers(remote, &ticket);
         let version = ProtocolVersion::negotiate(&[ticket.payload.version], PROTOCOL_VERSION)?;
-        let auth = self.guards.authorize(ticket, peers, version)?;
+        let auth = self.guards.authorize(self.route, ticket, peers, version)?;
         let keys = EventKeys::from(auth.payload());
         let (candidate, session) = self
             .race(state, auth, candidates, deadline)
@@ -636,7 +660,22 @@ impl NativeEndpoint {
         Ok(session)
     }
 
-    async fn race(
+    /// Roles in a race, in which both sides start alike. The ticket decides who dials.
+    pub(super) fn punch_peers(&self, remote: PeerId, ticket: &SignedTicket) -> PeerPair {
+        let local = self.identity.peer_id();
+        let (initiator, responder) = if local == ticket.payload.initiator_pk {
+            (local, remote)
+        } else {
+            (remote, local)
+        };
+        PeerPair {
+            initiator,
+            responder,
+            remote,
+        }
+    }
+
+    pub(super) async fn race(
         &self,
         state: &State,
         auth: SessionAuthorization,
@@ -676,7 +715,8 @@ impl NativeEndpoint {
         let result = bounded(
             deadline,
             NativeError::PunchTimeout,
-            self.guards.while_authorized(Some(&auth), listening),
+            self.guards
+                .while_authorized(self.route, Some(&auth), listening),
         )
         .await;
         drop(registration);
@@ -727,9 +767,10 @@ impl NativeEndpoint {
     ) -> Result<Raced<Dialed>, NativeError> {
         let encoded = self.encode_ticket(auth)?;
         let sni = rpk_sni_for_peer(remote)?;
-        let tls = self
-            .identity
-            .client_config(remote, quarantine_transport(self.route, false)?)?;
+        let tls = self.identity.client_config(
+            remote,
+            quarantine_transport(self.route, false, &self.config.congestion)?,
+        )?;
         self.reserve_attempts(state, auth, selected)?;
         let mut pending = Vec::with_capacity(selected.len());
         let mut failure = NativeError::NoCandidates;
@@ -765,28 +806,13 @@ impl NativeEndpoint {
         // The socket family decides, not the canonical address: a socket bound to an
         // IPv4-mapped address still takes IPv6 destinations.
         let ipv6 = self.local_addr()?.is_ipv6();
-        let mut guard = state.sender.lock().await;
-        let sender: &mut Sender = &mut guard;
+        let mut sender = state.port.sender().await;
         let mut failure = NativeError::NoCandidates;
         for Ranked { addr, .. } in selected.iter_mut() {
-            // Match noq's IPv4 mapping on dual-stack endpoints.
-            let destination = match *addr {
-                SocketAddr::V4(v4) if ipv6 => {
-                    SocketAddr::new(v4.ip().to_ipv6_mapped().into(), v4.port())
-                }
-                _ => *addr,
-            };
-            let tx = Transmit {
-                destination,
-                contents: OPEN_MAPPING,
-                ecn: None,
-                segment_size: None,
-                src_ip: None,
-            };
             self.guards.require_udp()?;
             auth.check(unix_time()?, self.guards.policy.as_ref())?;
             // while_authorized also checks both gates on every wake from poll_send.
-            if let Err(error) = poll_fn(|cx| sender.as_mut().poll_send(&tx, cx)).await {
+            if let Err(error) = send_raw(&mut sender, ipv6, *addr, OPEN_MAPPING).await {
                 failure = error.into();
                 addr.set_port(0);
             }

@@ -1,10 +1,11 @@
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fluxlink_proto::ticket::{SignedTicket, TicketFlags};
 use fluxlink_proto::wire::MAX_RELAY_INNER_PAYLOAD;
 use fluxlink_sock::{NetworkPolicy, TransportMode};
 
-use crate::{PathError, PolicyGuard, SessionAuthorization, SessionAuthorizer};
+use crate::{CongestionControl, PathError, PolicyGuard, SessionAuthorization, SessionAuthorizer};
 
 /// Relay/direct lifecycle strategy for a `PeerConn`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -49,21 +50,33 @@ impl ConnectionPath {
         }
     }
 
-    fn check(
+    /// Only routes over native UDP need the host's permission for it.
+    pub(crate) fn require_egress(self, network: &dyn NetworkPolicy) -> Result<(), PathError> {
+        if matches!(self, Self::Direct | Self::UdpRelay) && !network.allow_native_udp() {
+            return Err(PathError::NativeUdpForbidden);
+        }
+        Ok(())
+    }
+
+    /// What a ticket must grant for this route.
+    pub(crate) const fn required_flags(self) -> TicketFlags {
+        match self {
+            Self::Direct => TicketFlags::empty(),
+            Self::UdpRelay => TicketFlags::ALLOW_RELAY_DATA,
+            Self::HostedRelay => {
+                TicketFlags::ALLOW_TCP_FALLBACK.union(TicketFlags::ALLOW_RELAY_DATA)
+            }
+            Self::TcpFallback => TicketFlags::ALLOW_TCP_FALLBACK,
+        }
+    }
+
+    pub(crate) fn check(
         self,
         network: &dyn NetworkPolicy,
         auth: &SessionAuthorization,
     ) -> Result<(), PathError> {
-        if matches!(self, Self::Direct | Self::UdpRelay) && !network.allow_native_udp() {
-            return Err(PathError::NativeUdpForbidden);
-        }
-        match self {
-            Self::Direct => Ok(()),
-            Self::UdpRelay => auth.require_flag(TicketFlags::ALLOW_RELAY_DATA),
-            Self::HostedRelay => auth
-                .require_flag(TicketFlags::ALLOW_TCP_FALLBACK.union(TicketFlags::ALLOW_RELAY_DATA)),
-            Self::TcpFallback => auth.require_flag(TicketFlags::ALLOW_TCP_FALLBACK),
-        }
+        self.require_egress(network)?;
+        auth.require_flag(self.required_flags())
     }
 
     fn datagram_limit(self, negotiated: Option<usize>) -> Option<usize> {
@@ -130,7 +143,8 @@ enum ConnectionState {
 #[derive(Debug)]
 pub struct PeerConn {
     config: PeerConnConfig,
-    auth: SessionAuthorization,
+    // Shared with operations that check it without holding a lock on this state.
+    auth: Arc<SessionAuthorization>,
     active: Reconnect,
     state: ConnectionState,
     datagram_limit: Option<usize>,
@@ -157,7 +171,7 @@ impl PeerConn {
         route.check(network, &auth)?;
         Ok(Self {
             config,
-            auth,
+            auth: Arc::new(auth),
             active: Reconnect {
                 generation: 0,
                 route,
@@ -170,8 +184,36 @@ impl PeerConn {
     }
 
     /// Current bonded business lease. The host can renew it over its authenticated control channel.
-    pub const fn authorization(&self) -> &SessionAuthorization {
+    pub fn authorization(&self) -> &SessionAuthorization {
         &self.auth
+    }
+
+    pub(crate) fn lease(&self) -> Arc<SessionAuthorization> {
+        Arc::clone(&self.auth)
+    }
+
+    /// Installs a verified successor of `current`. `false` if the connection is not live or
+    /// another renewal came first.
+    pub(crate) fn install_lease(
+        &mut self,
+        current: &Arc<SessionAuthorization>,
+        next: Arc<SessionAuthorization>,
+    ) -> bool {
+        let valid = self.active().is_some() && Arc::ptr_eq(&self.auth, current);
+        if valid {
+            self.auth = next;
+        }
+        valid
+    }
+
+    pub(crate) const fn session_policy(&self) -> SessionPolicy {
+        self.config.session_policy
+    }
+
+    /// Records the path that QUIC now uses in the same connection. Does not call the host.
+    pub(crate) fn follow(&mut self, route: ConnectionPath, negotiated: Option<usize>) {
+        self.active.route = route;
+        self.datagram_limit = route.datagram_limit(negotiated);
     }
 
     /// Business ticket renewal does not touch the active or standby relay allocation.
@@ -184,8 +226,11 @@ impl PeerConn {
         policy: &dyn PolicyGuard,
     ) -> Result<(), PathError> {
         self.ensure_active(generation)?;
-        self.auth
-            .renew(replacement, now_unix_secs, authorizer, policy)
+        let renewed = self
+            .auth
+            .renewed(replacement, now_unix_secs, authorizer, policy)?;
+        self.auth = Arc::new(renewed);
+        Ok(())
     }
 
     /// Generation and route that are currently accepting application operations.
@@ -195,6 +240,11 @@ impl PeerConn {
         } else {
             None
         }
+    }
+
+    /// The last route, also of a connection that is no longer live.
+    pub(crate) const fn route(&self) -> ConnectionPath {
+        self.active.route
     }
 
     /// Current path status pair (active route, retained relay standby slot).
@@ -435,7 +485,7 @@ impl PeerConn {
         self.auth.require_reconnect_scope(&replacement)?;
         replacement.check(now_unix_secs, policy)?;
         attempt.route.check(network, &replacement)?;
-        self.auth = replacement;
+        self.auth = Arc::new(replacement);
         self.state = ConnectionState::Connected;
         self.datagram_limit = attempt.route.datagram_limit(negotiated_datagram_limit);
         Ok(PathEvent::Reconnected(attempt))
@@ -498,12 +548,14 @@ impl QuarantineConfig {
 }
 
 /// High-level configuration for establishing or accepting a dual-mode `PeerConn`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerConnConfig {
     /// Ephemeral vs Persistent backup-relay policy.
     pub session_policy: SessionPolicy,
     /// Direct-dial quarantine invariants.
     pub quarantine: QuarantineConfig,
+    /// Congestion controller for the data that this side sends.
+    pub congestion: CongestionControl,
 }
 
 impl Default for PeerConnConfig {
@@ -511,14 +563,16 @@ impl Default for PeerConnConfig {
         Self {
             session_policy: SessionPolicy::Ephemeral,
             quarantine: QuarantineConfig::default(),
+            congestion: CongestionControl::Standard,
         }
     }
 }
 
 impl PeerConnConfig {
     /// Validates configuration invariants before creating an endpoint or accepting connections.
-    pub const fn validate(&self) -> Result<(), PathError> {
-        self.quarantine.validate()
+    pub fn validate(&self) -> Result<(), PathError> {
+        self.quarantine.validate()?;
+        self.congestion.validate()
     }
 }
 

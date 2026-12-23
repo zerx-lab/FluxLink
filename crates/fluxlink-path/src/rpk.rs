@@ -91,6 +91,14 @@ impl Identity {
         })
     }
 
+    /// The same identity for another endpoint of this library.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            peer: self.peer,
+            certified: Arc::clone(&self.certified),
+        }
+    }
+
     /// Raw Ed25519 public key for ticket and session identity checks.
     pub const fn peer_id(&self) -> PeerId {
         self.peer

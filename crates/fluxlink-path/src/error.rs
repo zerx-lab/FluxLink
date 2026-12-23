@@ -25,6 +25,12 @@ pub enum PathError {
         /// Violation detail.
         reason: &'static str,
     },
+    /// A congestion control parameter is out of range.
+    #[error("invalid congestion control config: {reason}")]
+    InvalidCongestionConfig {
+        /// Violation detail.
+        reason: &'static str,
+    },
     /// No mutually supported protocol version at or above the configured minimum.
     #[error("no compatible FluxLink protocol version (minimum {minimum})")]
     IncompatibleVersion {
