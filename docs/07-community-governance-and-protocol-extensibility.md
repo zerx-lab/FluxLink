@@ -126,7 +126,8 @@ ResourceKey (版本化可扩展枚举):
 3. **全生命周期结构化可观测事件流（`fluxlink-proto::ObservabilityEvent` + `ObservabilitySink` trait）**：
    - 核心库发射强类型、带 `audit_trace_id`/`ticket_id` 关联键的结构化事件：打洞尝试与胜出、会话建立与关闭（含路径类型和关闭原因，并区分由对端还是中继关闭）、策略或授权拒绝（含错误码，如 `ERR_CONTENT_REVOKED`）、校验失败归因 `peer_pk`、经 `Exchange` 共享的本地文件变化（`LocalDataChanged`，每个 `Exchange` 只报告一次）、传输完成与 `TransferReceipt`；
    - 连接层事件由宿主经 `SessionGuards::events` 注入接收端，不注入则不产生事件。签发者签名未经验证的票据不产生事件，对端也只会收到 `ERR_POLICY_DENIED`。同一票据因同一错误码反复被拒时只报告一次；
-   - 尚未实现的目标：NAT 画像变更、Path 升级/降级与 QoS 逃逸、每流交付字节。候选收集由宿主直接调用并取得结果，不另发事件；
+   - 会话在直连与中继之间切换时发出 `SessionPathChanged`。业务流句柄释放时发出 `StreamClosed`，含已交给 QUIC 发送的字节和已交付本地应用的字节；前者不证明对端已读取；
+   - 候选收集、NAT 画像和更换 socket（`NativeEndpoint::rebind`，可用于 QoS 逃逸）由宿主直接调用并取得结果，不另发事件；
    - `fluxlink-rv` 通过 `AuditSink` 报告中继会话和计量；命令行服务输出键值格式的标准错误日志。JSON / OpenTelemetry 由嵌入方提供适配器；
    - 客户端宿主经 `ObservabilitySink` 接收事件：接入公共社区的宿主按社区协议上报回执与可观测指标，私有部署宿主可接入自有 SIEM/监控系统，FluxDown 则经 `agent/egress.rs` 统一出口合批上报，零冲突满足其静态网络与空闲静默不变式。
 4. **标准社区控制协议 Schema（`fluxlink-proto::control`，零 I/O 纯类型定义）**：

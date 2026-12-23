@@ -33,7 +33,7 @@ P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者*
 | 平台 | 发送卸载 | 接收合并 | ECN | 说明 |
 |---|---|---|---|---|
 | Linux / NAS | `UDP_SEGMENT` (GSO) | `UDP_GRO`（最高 64 段） | `IP_RECVTOS` / `IPV6_RECVTCLASS` | 运行期自动探测，旧内核 `EINVAL` 自动降级 |
-| Windows | USO（UDP Send Offload） | URO / `stride` 接收合并（**显式 opt-in**） | `IP_RECVECN` / `IPV6_RECVECN` | **源码核实**：因 `quinn#2041`（部分网卡驱动截断合并包），`noq-udp` 默认关闭 Windows URO；须经 `UdpSocketState::set_gro(true)` 显式启用，配合 Phase 5 网卡兼容性门禁，检出畸形截断包时自动回退 `set_gro(false)` |
+| Windows | USO（UDP Send Offload） | URO / `stride` 接收合并（**显式 opt-in**） | `IP_RECVECN` / `IPV6_RECVECN` | **源码核实**：因 `quinn#2041`（Windows 合并数据报却不报告分段大小），`noq-udp` 默认关闭 Windows URO。宿主用 `CoalescingUdpSocket` 显式启用。累计 3 次异常批次后，该 socket 永久关闭 URO，`CoalescingMonitor` 报告状态。尚未在受影响的 Windows 硬件上实测 |
 | macOS（非商店版） | `sendmsg_x`（`fast-apple-datapath`） | `recvmsg_x`（`fast-apple-datapath`） | `IP_RECVTOS` | **注意**：feature 准确名为 `noq-udp/fast-apple-datapath`（调用 Apple 私有接口）；默认关闭，iOS 商店包编译期剔除，仅非商店 macOS 经显式 feature 评估开启 |
 
 其他必开与关键参数：
@@ -48,15 +48,17 @@ P2SP 传输速度由两个层面共同决定，且**前者权重远大于后者*
 
 - **下载方 / 跨网链路**：`noq::congestion` 内置 `Cubic`、`NewReno` 与实验性 `Bbr3`（可自定义 `pacing_gains`/`cwnd_gains`）。Phase 0 在仿真与真实国内跨网（1%–3% 丢包）场景下实测对照 `Bbr3` 与 `Cubic` 的吞吐、公平性与尾部延迟后再定默认项。
 - **主机级上行预算已实现**。宿主创建一个共享 `UplinkBudget`，在最终出口以完整发送批次扣减，同一份额度覆盖所有连接与路径。`BudgetedUdpSocket` 可包装 `noq` 的 UDP 出口，因而将业务包、QUIC ACK、重传和同出口的控制包一并计入。GSO 按每个段计入 IP/UDP 头与配置的额外封装，批准总字节满足 `突发额度 + 速率 × 时间`。突发额度须容纳一个配置的最大 UDP 包及其封装。适配器按剩余的批次容量限制 GSO 段数。TCP、代理与由宿主直接发送的其他流量需在各自出口接入同一预算并计入各自封装与开销，避免在多个封装层重复计费。该预算按实际发送竞争，空闲连接不占配额。每个对端的公平调度和日配额的持久计量由宿主负责。
-- **拥塞控制调优目标**。`noq 1.7.0` 的 `max_outgoing_bytes_per_second` 是静态的单连接上限。未来可通过 `ControllerMetrics.pacing_rate` 下发逐连接的速率建议、结合 RTT 排队延迟抑制缓冲膨胀。需要测试长期拥塞抬高最小 RTT 基线的影响，以及公平性和接管后的尾部延迟。主机出口预算独立执行硬速率约束。
+- **让路拥塞控制**。`PeerConnConfig::congestion` 选择控制器，默认仍为 `noq` 的标准控制器。`CongestionControl::Yielding` 按 LEDBAT++ 用往返排队延迟让出带宽，目标延迟为 10–100 ms，默认 60 ms。它只控制本端发送的数据；测得的是往返延迟，因此下行排队也会降低上行速率。
+- **可热调的限速**。`YieldingConfig::rate_cap` 可在连接存续期间修改，单位为每秒 UDP 载荷字节，`0` 表示不限，1–4095 按 4096 处理。限值对每条连接分别生效，但同一 `NativeEndpoint` 的连接共用一个句柄。标准控制器不支持该限值，可改用 `BudgetedUdpSocket` 或 `noq` 静态的 `max_outgoing_bytes_per_second`。
+- **拥塞控制验收**。真实竞争流量下的让路效果尚未测量。需要测试长期拥塞抬高最小 RTT 基线的影响，以及公平性和接管后的尾部延迟。主机出口预算独立执行硬速率约束。
 - **应用请求等完整认证**。`configure_client_tls` 与 `configure_server_tls` 禁用 QUIC 0-RTT 应用数据。宿主在端到端身份确认后验票，首个业务请求和后续区间需处于有效租约内。RFC 9959 Careful Resume 仍是演进目标。
 
 ### 2.4 承载边界、备用路径与重连恢复
 
-- **控制通道独立启动**。`NetworkPolicy::allow_native_udp` 禁止原生 UDP 时，候选收集与直连、UDP 中继路由均拒绝。`open_hosted_relay_control` 经票据、策略及宿主可用性检查后调用注入的 `RelayTransport`。宿主按组织出口政策建立非 UDP 控制通道，在同一认证会话内校验中继身份、启动实例、协议版本与 `SessionAttach`。HTTPS 放行、代理鉴权、WebSocket 升级、空闲超时及数据通道可用性需要分别验证。实际代理拨号与线路协议由适配器提供。
+- **控制通道独立启动**。`NetworkPolicy::allow_native_udp` 禁止原生 UDP 时，候选收集与直连、UDP 中继路由均拒绝。`relay_control::join_hosted` 经票据、策略及宿主可用性检查后调用注入的 `RelayTransport`。宿主按组织出口政策打开隧道，库在隧道内校验中继身份、启动实例、协议版本与 `SessionAttach`，见 [02 §1.2](02-nat-traversal-and-punch.md)。HTTPS 放行、代理鉴权、WebSocket 升级、空闲超时及数据通道可用性需要分别验证。代理发现、拨号和代理鉴权由宿主提供；`ws-relay` feature 提供其上的 TLS 与 WebSocket。
 - **同一 QUIC 连接内可保留流身份**。宿主消费 `noq` 已验证路径和失败事件，驱动 `PeerConn` 的状态。`Ephemeral` 在直连接管时释放中继。`Persistent` 可保留经确认的备用中继，默认每 15 秒要求一次具体数据路径的维护确认，响应超时为 5 秒。控制连接存活不能代替数据路径确认。只有近期通过认证、仍有有效中继资源且宿主成功更新 QUIC 路径的备用中继可以接管。测量主路径故障发现耗时、备用维护开销、接管 P50/P95/P99、可靠流停顿时间与 DATAGRAM 丢失比例。
 - **跨协议须重新建连**。从 QUIC 切到 TCP 或反向切换时，`ReconnectRequired` 立即退役旧代次。宿主取消旧流，验证新连接版本、身份与业务授权，再在 `Reconnected` 后恢复。传输流 ID、字节偏移、ACK 和半关闭状态都只属于旧连接。文件下载从已验证且已提交的区间继续，对未完成区间重新申请。其他业务需定义自己的幂等请求或恢复凭证，无法安全重试的请求交付明确失败。TCP 可靠流共享连接级队头阻塞。
-- **DATAGRAM 容量随路径与 MTU 变化**。宿主用传输层最新容量更新 `PeerConn`，接收 `DatagramLimitChanged` 或路径切换事件后重新读取 `max_datagram_size`。发送入口拒绝超出有效上限的包。TCP 返回不支持。RFC 9221 不保证顺序、可靠交付或分片，TUN 与实时业务在上层决定降低 MTU、协议级分片或丢弃。
+- **DATAGRAM 容量随路径与 MTU 变化**。宿主用传输层最新容量更新 `PeerConn`，接收 `DatagramLimitChanged` 或路径切换事件后重新读取 `max_datagram_size`。发送入口拒绝超出有效上限的包。`HostedRelay` 隧道内仍是 QUIC，数据报可用，上限不超过 1152 B；`TcpFallback` 没有内层 QUIC，返回不支持。RFC 9221 不保证顺序、可靠交付或分片，TUN 与实时业务在上层决定降低 MTU、协议级分片或丢弃。
 
 ### 2.5 版本与授权租约
 

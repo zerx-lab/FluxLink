@@ -71,7 +71,7 @@ flowchart TB
 | `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；代理中继由宿主注入 |
 | `fluxlink-xfer` | 校验传输层（可选） | `bao-tree` 0.17+ BLAKE3 16 KiB 分组校验、区间租约自动回收、内容及映射分别撤销（`ERR_CONTENT_REVOKED` / `ERR_MAPPING_REVOKED`）、授权拒绝（`ERR_POLICY_DENIED`）、本地数据变化时中止（`ERR_LOCAL_DATA_CHANGED`） | 协议无关，可被多协议下载器、社区节点和模型分发宿主复用 |
 | `fluxlink-rv` | 会合与限额中继服务 | 共享中继核心，可信激活、签名策略同步、独立控制通道与结构化审计 | 不连接业务数据库，按实例隔离账本 |
-| `fluxlink-lab` | 仿真与基准 | Linux network namespace 全 NAT 矩阵仿真（含 Hairpin/NAT64/多端口块/UDP QoS/1280B MTU）、弱网与缓冲膨胀仿真。企业代理仿真和与 EasyTier/iroh 的对照基准尚未实现 | 仅开发与 CI 使用 |
+| `fluxlink-lab` | 仿真与基准 | Linux network namespace 全 NAT 矩阵仿真（含 Hairpin/NAT64/多端口块/UDP QoS/1280B MTU）、弱网与缓冲膨胀仿真。企业代理出口仿真、本机吞吐与路径接管基准。与 EasyTier/iroh 的对照基准尚未实现 | 仅开发与 CI 使用 |
 | *(未来扩展)* `fluxlink-tun` / `fluxlink-mesh` | 组网扩展层（非 v1） | 跨平台 TUN 设备、IP 包走 `PeerConn` DATAGRAM 封装、Peer Relay 编排、路由与 IPAM | 独立可选 crate，不反向侵入核心传输层；浏览器互通亦不侵入核心层，仅在边缘节点桥接 |
 
 ### 宿主边界与许可红线（必须保持）
@@ -103,6 +103,15 @@ flowchart TB
 
 `fluxlink_xfer::FileSeed` 从宿主打开的文件核验可信根并建立索引。上传端用 `stream::serve_range` 服务一个区间。下载端用 `DownloadTask::begin_range` 取得租约，经 `stream::fetch_range` 收取响应，在宿主串行写入端调用 `PeerResponse::commit` 验证证明并提交。全部区间完成后调用 `publish` 做终验和同目录原子发布。真实回环用例见 `crates/fluxlink-lab/tests/direct_ranges.rs` 和 `crates/fluxlink-lab/tests/rv_transport.rs`。
 
+### 会话连续性、穿透与兜底
+
+- **路径切换**：UDP 中继会话自动尝试直连，成功后在同一 QUIC 连接内切换。`Persistent` 保留备用中继，直连失效时切回。`NativeSession::network_changed` 处理换网，`NativeSession::renew` 原地续票。
+- **困难 NAT**：`collect_nat_profile` 采集画像，`TraversalPlan` 与 `NativeSession::traverse` 做端口预测和多 socket 打洞。双侧全端口随机时通常留在中继。
+- **UDP 不可用**：`relay_control::join_hosted` 经宿主提供的隧道使用中继。feature `ws-relay` 提供 TLS 与 WebSocket 承载，默认关闭。
+- **让路与限速**：`CongestionControl::Yielding` 按排队延迟让出带宽，并支持热调限速。
+
+尚无公网、各运营商和 Windows 硬件的实测数据。设计细节见 [02](docs/02-nat-traversal-and-punch.md) 与 [03](docs/03-transport-and-performance.md)。
+
 ### 受控直连和边下边传
 
 1. **控制面**：宿主把独立审核结果交给 `fluxlink_proto::governance::Directory`。`Rules::denied_classes` 按内容封禁所有镜像，`denied_sources` 只冻结对应来源。发布完整的已签策略并分发至双方和服务节点；公告、发现和签票分别经过 `admit`、`select` 和 `issue`。`Route::Direct` 不申请中继。用户没有同意、证据不足或文件类型未知时，保留原协议下载。
@@ -123,7 +132,9 @@ fluxlink-rv --serve "$CONTROLLER_PUBLIC_KEY_HEX" --udp-listen 127.0.0.1:8443 < "
 2. `--serve` 在同一 UDP 监听地址区分会合和转发。`0x02` 只接受有开孔预算的 `Direct` 票，校验激活密钥、双方身份和当前策略，不占中继账本。`0x01` 申请数据中继，签票方必须把 `activate` 返回的 `instance` 原样写入 `relay_instance`，同时绑定对应的 `rv_id`，不能自行生成代次。`register` 允许追加轮换的签票公钥。用签名策略撤销旧 key ID，不能覆盖已有 ID。
 3. 在最长 60 秒的策略租约到期前调用 `apply` 推送续期或增量。用 `status` 核对代次和序号。缺口或过期将停止转发，恢复需要新鲜全量快照。
 4. 部署方须持续读取标准错误并限制审计记录的访问和留存。会话审计队列满或写入失败会停止服务。未获准入的拒绝记录每秒最多写 16 条，超出部分以 `refusals_suppressed` 计数，不会停服。按 Ctrl+C 或在 Unix 上发送 SIGTERM 可正常停服。停止后最多等待 2 秒排空输出；超时以失败状态退出，未写出的记录可能丢失。
+5. `--nat-probe-listen <ADDR>` 启用 NAT 画像应答，须与主监听同 IP、不同端口。`--nat-probe-ip-listen <ADDR>` 再增加一个同地址族的独立 IP，过滤行为判定需要它。这些地址不能位于 NAT 之后。
+6. `--ws-listen <ADDR>` 启用 WebSocket 中继，配合 `--ws-cert` 与 `--ws-key` 使用 TLS 1.3。未配置证书时只允许监听回环地址，供本机反向代理使用；此时所有客户端共用代理的来源 IP 及其 64 条隧道的上限，须由代理限制单个客户端。更换证书需要重启服务。
 
-当前服务只监听一个 UDP 地址。内嵌宿主也可独立运行 `RendezvousServer`，不启动中继。更复杂的 NAT 拓扑、活跃连接跨网热切换、代理或 WebSocket 适配、公网控制面和外部宿主接入仍须按[路线图](docs/06-roadmap-and-decisions.md)实现或验收。回环结果不能推断运营商网络性能。FluxDown 社区数据流例外 D7 仍待确认。
+会合与 UDP 中继共用一个 UDP 地址，画像和 WebSocket 监听另行启用。内嵌宿主也可独立运行 `RendezvousServer`，不启动中继。代理发现与鉴权、公网控制面和外部宿主接入仍须按[路线图](docs/06-roadmap-and-decisions.md)实现或验收。回环结果不能推断运营商网络性能。FluxDown 社区数据流例外 D7 仍待确认。
 
 v2 不兼容原有票据和撤销信封。部署时隔离旧版本，重新签发带实例代次和授权绑定的票据，先加载有效签名快照，再开放会话。详细规则见[安全契约](docs/04-security-integrity-and-privacy.md)与[治理契约](docs/07-community-governance-and-protocol-extensibility.md)。

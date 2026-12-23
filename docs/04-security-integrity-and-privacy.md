@@ -29,7 +29,7 @@ P2SP 从陌生对端拉取数据替代/补充官方源站，最严重的风险�
 
 ### 2.1 共识与透明日志的证据边界
 
-`peer_bytes == 0` 是宿主声明。账号龄、网段数和 ASN 分布仅为风控信号。目录将不透明映射承诺写入 [C2SP 日志](https://c2sp.org/tlog-tiles@main)，客户端核对收录证明、独立见证人联署、检查点时效和前后的一致性证明，拒收倒退或分叉的检查点。日志证明某个声明被记录，内容仍须独立验证。公开日志不写明文 URL、用户身份或可枚举的无盐 URL 哈希。
+`peer_bytes == 0` 是宿主声明。账号龄、网段数和 ASN 分布仅为风控信号。目录将不透明映射承诺写入 [C2SP 日志](https://c2sp.org/tlog-tiles@main)，客户端核对收录证明、独立见证人联署、检查点时效和前后的一致性证明，拒收倒退或分叉的检查点。`fluxlink_proto::transparency` 实现这些检查：先用 `LogState::accept` 接受检查点，再用 `LogState::verify_inclusion` 核对收录。宿主负责取得数据、钉扎日志与见证人公钥，并持久保存 `LogState`；恢复旧状态会失去倒退保护。时效只依据见证人时间戳，目前只支持 Ed25519 联署。日志证明某个声明被记录，内容仍须独立验证。公开日志不写明文 URL、用户身份或可枚举的无盐 URL 哈希。
 
 ### 2.2 抽查和冲突处理
 
@@ -119,7 +119,7 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 | UDP 反射 / 放大 / 错包解复用 / SSDP SSRF | 伪造源地址、QUIC Bit Greasing 碰撞或局域网恶意 SSDP | 双端强制 `grease_quic_bit(false)` + RFC 9443 首字节 `[0x04..=0x0F]`；`0x0D` 过滤探测仅由已 Retry 验签的控制面 RPC 触发单次回包；Hairpin 自检携带 128-bit 随机 nonce；微探测恒 20B（<21B 无状态重置阈值）；UPnP SSDP `LOCATION` 强制校验字面量私网 IP 且匹配源 IP |
 | 做种方资源耗尽（DoS / Slowloris） | 恶意下载方占满连接或慢速耗带宽 | 每对端并发流数、请求速率、空闲超时、每对端与全局上传配额硬限制 |
 | 断点续传脏写 | 异常中断导致未校验数据落盘 | 先校验后 `pwrite`；仅持久化已验分组位图；完成前复核整树根与源站强摘要 |
-| 解析器内存安全漏洞 | 畸形报文 / 畸形证明树 | `fluxlink-*` 全仓 `#![forbid(unsafe_code)]`；签名消息、探测帧、中继帧和区间证明由确定性变异测试覆盖，在 CI 中运行。`cargo-fuzz` 持续模糊测试尚未配置，见 [06](06-roadmap-and-decisions.md) 的验收要求 |
+| 解析器内存安全漏洞 | 畸形报文 / 畸形证明树 | `fluxlink-*` 全仓 `#![forbid(unsafe_code)]`；签名消息、探测帧、中继帧和区间证明由确定性变异测试覆盖，在 CI 中运行。`fuzz/` 含十个 `cargo-fuzz` 目标。CI 对触及解析器的 PR 每目标运行 60 秒，每周合计运行 24 小时。验收要求见 [06](06-roadmap-and-decisions.md) |
 | 紧急安全事件 | 违规传播 | 签名快照、连续增量与失联截止时间见 [07 §3](07-community-governance-and-protocol-extensibility.md) |
 ---
 
