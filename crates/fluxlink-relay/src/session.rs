@@ -444,6 +444,91 @@ impl RelaySessionTable {
         Ok((a, b))
     }
 
+    /// Continues a live session on a fresh ticket with the same parties and business scope.
+    /// Hop keys, addresses and sequence windows stay. Spent quota stays with the old ticket
+    /// until that expires; the new ticket has its own. On error the session keeps its ticket.
+    ///
+    /// `peer` is the identity that the control adapter authenticated for hop `id`. Both
+    /// peers may present the same ticket: the second call changes nothing.
+    pub fn renew(
+        &mut self,
+        id: RelaySessionId,
+        peer: PeerId,
+        ticket: &SignedTicket,
+        trusted_key: &VerifyingKey,
+        now: i64,
+    ) -> Result<(), RelayError> {
+        self.check_renewal(id, peer, ticket, trusted_key, now)
+            .and_then(|renewed| {
+                if renewed {
+                    self.replace_ticket(id, ticket.clone())
+                } else {
+                    Ok(())
+                }
+            })
+            .inspect_err(|err| self.audit_rejection(ticket, err))
+    }
+
+    /// `false` if the session already runs on exactly this ticket.
+    fn check_renewal(
+        &mut self,
+        id: RelaySessionId,
+        peer: PeerId,
+        ticket: &SignedTicket,
+        trusted_key: &VerifyingKey,
+        now: i64,
+    ) -> Result<bool, RelayError> {
+        self.prune(now)?;
+        let unknown = RelayError::UnknownSession { session_id: id.0 };
+        let session = self.sessions.get_mut(&id.primary()).ok_or(unknown)?;
+        if session.hops(id).0.peer != peer {
+            return Err(RelayError::Unauthorized);
+        }
+        if session.ticket == *ticket {
+            return Ok(false);
+        }
+        let old = &session.ticket.payload;
+        let new = &ticket.payload;
+        if !old.flags.contains(TicketFlags::ALLOW_REFRESH)
+            || old.initiator_pk != new.initiator_pk
+            || old.responder_pk != new.responder_pk
+            || old.app_id != new.app_id
+            || old.app_scope != new.app_scope
+            || old.binding != new.binding
+            || old.app_claims != new.app_claims
+            || new.policy_epoch < old.policy_epoch
+        {
+            return Err(RelayError::Unauthorized);
+        }
+        if old.ticket_id == new.ticket_id || new.expires_at <= old.expires_at {
+            return Err(RelayError::ConflictingLease);
+        }
+        self.check_candidate(ticket, trusted_key, now)?;
+        Ok(true)
+    }
+
+    /// Accounts for each ticket separately: closes the audit record of the old one.
+    fn replace_ticket(
+        &mut self,
+        id: RelaySessionId,
+        ticket: SignedTicket,
+    ) -> Result<(), RelayError> {
+        let key = id.primary();
+        let session = self
+            .sessions
+            .get_mut(&key)
+            .ok_or(RelayError::UnknownSession { session_id: id.0 })?;
+        self.ledger.reserve(&ticket.payload, key)?;
+        let (sink, now) = (self.audit.as_deref(), self.last_time);
+        session.audit(sink, now, RelayAuditOutcome::ForwardedClosed);
+        self.ledger.release(session.ticket.payload.ticket_id);
+        session.ticket = ticket;
+        session.started = now;
+        session.forwarded = 0;
+        session.audit(sink, now, RelayAuditOutcome::Attached);
+        Ok(())
+    }
+
     pub fn close(&mut self, id: RelaySessionId) {
         self.close_with(id, RelayAuditOutcome::ForwardedClosed);
     }

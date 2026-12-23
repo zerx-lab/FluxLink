@@ -185,6 +185,145 @@ fn authenticated_rebind_requires_control_confirmation_and_preserves_quota()
     Ok(())
 }
 
+fn refreshable(id: u8, expires_at: i64) -> TicketPayload {
+    let base = ticket_payload(1);
+    TicketPayload {
+        ticket_id: TicketId([id; 16]),
+        flags: base.flags.union(TicketFlags::ALLOW_REFRESH),
+        expires_at,
+        ..base
+    }
+}
+
+#[test]
+fn renewal_outlives_the_old_ticket_and_keeps_the_replay_window()
+-> Result<(), Box<dyn std::error::Error>> {
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let sign = |payload| SignedTicket::sign("issuer".into(), payload, &signer);
+    let mut relay = table(&signer, 1)?;
+    relay.set_audit_sink(Box::new(Records(Arc::clone(&records))));
+    let (a, b) =
+        relay.attach_directional(sign(refreshable(1, 1540)), &key, &request(), OUTBOUND, 1500)?;
+    let frame = |seq| RelayHeader::seal_frame(&[17; 32], a.0, seq, &[192; 1200]);
+    relay.route_datagram(&frame(1)?, ADDRESS_A, 1500)?;
+
+    relay.renew(a, A, &sign(refreshable(2, 1555)), &key, 1510)?;
+    // The other peer presents the same ticket. This must not open a second record.
+    relay.renew(b, B, &sign(refreshable(2, 1555)), &key, 1511)?;
+    assert_eq!(relay.len(), 1);
+
+    // The old ticket has expired. The new one has its whole quota of two packets.
+    assert_eq!(
+        relay.route_datagram(&frame(1)?, ADDRESS_A, 1541),
+        Err(RelayError::ReplayedSequence { seq: 1 })
+    );
+    relay.route_datagram(&frame(2)?, ADDRESS_A, 1541)?;
+    relay.route_datagram(&frame(3)?, ADDRESS_A, 1541)?;
+    assert!(matches!(
+        relay.route_datagram(&frame(4)?, ADDRESS_A, 1541),
+        Err(RelayError::QuotaExhausted { remaining: 0, .. })
+    ));
+
+    let lock = records.lock().map_err(|_| "audit lock")?;
+    let seen: Vec<_> = lock
+        .iter()
+        .take(3)
+        .map(|r| (r.ticket_id, r.outcome, r.bytes_forwarded))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (TicketId([1; 16]), RelayAuditOutcome::Attached, 0),
+            (TicketId([1; 16]), RelayAuditOutcome::ForwardedClosed, 1200),
+            (TicketId([2; 16]), RelayAuditOutcome::Attached, 0),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn refused_renewal_leaves_the_session_on_its_ticket() -> Result<(), Box<dyn std::error::Error>> {
+    let signer = SigningKey::from_bytes(&[7; 32]);
+    let key = signer.verifying_key();
+    let sign = |payload| SignedTicket::sign("issuer".into(), payload, &signer);
+    let mut relay = table(&signer, 1)?;
+    let (a, _) =
+        relay.attach_directional(sign(refreshable(1, 1540)), &key, &request(), OUTBOUND, 1500)?;
+
+    let next = || refreshable(2, 1555);
+    for (payload, expected) in [
+        (
+            TicketPayload {
+                initiator_pk: B,
+                responder_pk: A,
+                ..next()
+            },
+            RelayError::Unauthorized,
+        ),
+        (
+            TicketPayload {
+                app_scope: 2,
+                ..next()
+            },
+            RelayError::Unauthorized,
+        ),
+        (
+            TicketPayload {
+                binding: ticket_payload(9).binding,
+                ..next()
+            },
+            RelayError::Unauthorized,
+        ),
+        (
+            TicketPayload {
+                policy_epoch: 4,
+                ..next()
+            },
+            RelayError::Unauthorized,
+        ),
+        (
+            TicketPayload {
+                relay_instance: [2; 16],
+                ..next()
+            },
+            RelayError::Unauthorized,
+        ),
+        (refreshable(1, 1555), RelayError::ConflictingLease),
+        (refreshable(2, 1540), RelayError::ConflictingLease),
+    ] {
+        assert_eq!(relay.renew(a, A, &sign(payload), &key, 1500), Err(expected));
+    }
+    let forged = SignedTicket::sign("issuer".into(), next(), &SigningKey::from_bytes(&[9; 32]));
+    assert!(matches!(
+        relay.renew(a, A, &forged, &key, 1500),
+        Err(RelayError::Proto(_))
+    ));
+    // The hop belongs to the other peer.
+    assert_eq!(
+        relay.renew(a, B, &sign(next()), &key, 1500),
+        Err(RelayError::Unauthorized)
+    );
+
+    let frame = RelayHeader::seal_frame(&[17; 32], a.0, 1, &[192; 1200])?;
+    relay.route_datagram(&frame, ADDRESS_A, 1539)?;
+    // Renewal cannot revive a session after its deadline.
+    assert_eq!(
+        relay.renew(a, A, &sign(next()), &key, 1540),
+        Err(RelayError::UnknownSession { session_id: a.0 })
+    );
+
+    let mut relay = table(&signer, 1)?;
+    let (a, _) = relay.attach_directional(ticket(&signer, 1), &key, &request(), OUTBOUND, 1500)?;
+    assert_eq!(
+        relay.renew(a, A, &sign(next()), &key, 1500),
+        Err(RelayError::Unauthorized),
+        "the original ticket does not allow a refresh"
+    );
+    Ok(())
+}
+
 struct Records(Arc<Mutex<Vec<RelayAuditRecord>>>);
 
 impl AuditSink for Records {
