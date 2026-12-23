@@ -136,9 +136,12 @@ nat() {
             after="oifname wan udp sport . ip daddr . udp dport @occupied snat to $public
                    oifname wan meta l4proto udp update @occupied { udp sport . ip daddr . udp dport } snat to $public : udp sport" ;;
         easy-sym-drift)
-            # Each new tuple advances the allocator (+1 then +2); established
-            # packets bypass the NAT chain and keep their assigned port.
-            after="oifname wan meta l4proto udp snat to $public : numgen inc mod 3 map { 0 : 41000, 1 : 41001, 2 : 41003 }" ;;
+            # Each new tuple takes the next port. Other traffic of the peer therefore moves
+            # the sequence on; established packets bypass the NAT chain and keep their port.
+            # nft takes a computed port only from a map.
+            local ports
+            ports=$(seq -s, -f '%.0f' 0 7999 | awk -v RS=, '{ printf "%s%d : %d", (NR > 1 ? ", " : ""), $1, 41000 + $1 }')
+            after="oifname wan meta l4proto udp snat to $public : numgen inc mod 8000 map { $ports }" ;;
         block-random-dual)
             after="oifname wan meta l4proto udp numgen random mod 2 0 snat to $public:20000-20999 fully-random
                    oifname wan meta l4proto udp snat to $public:40000-40999 fully-random" ;;
@@ -147,6 +150,9 @@ nat() {
         udp-blocked)
             forward="iifname lan ip saddr $host udp sport $port ip daddr $rv_ip udp dport 4433 counter reject with icmp type port-unreachable
                      iifname lan meta l4proto udp reject with icmp type port-unreachable" ;;
+        enterprise-http-connect)
+            # Only the proxy on this router reaches the relay, with a connection of its own.
+            forward='iifname lan counter reject' ;;
         port-restricted-cone|double-nat|udp-qos-throttled|deep-bufferbloat-4s|ipv6-only-nat64) ;;
         *) echo "unhandled NAT profile $profile" >&2; return 1 ;;
     esac
@@ -242,18 +248,36 @@ EOF
     bind[$side]="[::]:$port"
 }
 
-# One IPv6-only peer talks to the IPv4 RV and peer via a namespace-local
-# stateful translator. The well-known /96 is provisioned, not DNS-discovered.
+# One IPv6-only peer talks to the IPv4 RV and peer via a namespace-local stateful
+# translator: tayga translates one to one, then the router's NAT adds the state.
+# The prefix is an operator's, because the well-known one must not carry the lab's
+# documentation addresses. The peer discovers it by name, as RFC 7050 describes.
 nat64_peer() {
     router edge1
     ns edge1 sysctl -q -w net.ipv6.conf.all.forwarding=1
     link edge1 wan 198.51.100.6/30 gw edge1 198.51.100.5/30
     nip edge1 route add default via 198.51.100.5
     link a eth0 2001:db8:1::2/64 edge1 lan 2001:db8:1::1/64
-    nip a -6 route add 64:ff9b::/96 via 2001:db8:1::1
-    ns edge1 jool instance add lab --netfilter --pool6 64:ff9b::/96
+    nip a -6 route add 2001:db8:64::/96 via 2001:db8:1::1
+    cat >"$work/tayga.conf" <<'EOF'
+tun-device lan64
+ipv4-addr 192.168.255.1
+prefix 2001:db8:64::/96
+map 192.168.255.2 2001:db8:1::2
+EOF
+    ns edge1 tayga --config "$work/tayga.conf" --mktun >/dev/null
+    nip edge1 link set lan64 up
+    nip edge1 route add 192.168.255.0/24 dev lan64
+    nip edge1 -6 route add 2001:db8:64::/96 dev lan64
+    # Cleanup ends it with its namespace.
+    ns edge1 tayga --config "$work/tayga.conf" --nodetach >"$work/tayga.log" 2>&1 &
+    nat edge1 198.51.100.6 192.168.255.2 40001 "$id"
+    # Stands in for a DNS64. ip netns exec mounts it over /etc/hosts, where the absolute
+    # name that the peer looks up matches only literally.
+    mkdir -p "/etc/netns/$prefix-a"
+    echo '2001:db8:64::192.0.0.170 ipv4only.arpa ipv4only.arpa.' >"/etc/netns/$prefix-a/hosts"
     bind[a]='[2001:db8:1::2]:40001'
-    peer_rv[a]="[64:ff9b::$rv_ip]:4433"
+    peer_rv[a]="[2001:db8:64::$rv_ip]:4433"
 }
 
 topology() {
@@ -265,11 +289,12 @@ topology() {
         rv_addr='[2001:db8:ff::2]:4433'
     else
         rv_ip=192.0.2.2
+        rv_alternate=192.0.2.5
         link rv eth0 "$rv_ip/30" gw rv 192.0.2.1/30
         nip rv route add default via 192.0.2.1
         rv_addr="$rv_ip:4433"
-        nip rv addr add 192.0.2.5/32 dev lo
-        nip gw route add 192.0.2.5/32 via "$rv_ip"
+        nip rv addr add "$rv_alternate/32" dev lo
+        nip gw route add "$rv_alternate/32" via "$rv_ip"
     fi
     namespace a
     namespace b

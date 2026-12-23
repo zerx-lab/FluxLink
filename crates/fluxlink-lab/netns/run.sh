@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
 # From a checkout: bash crates/fluxlink-lab/netns/run.sh [--allow-skip] [scenario-id]
 # Requires Rust, Python >=3.12, iproute2, nftables, conntrack, ethtool, jq, tcpdump (hairpin-on),
-# util-linux, sudo and a kernel with veth/netem. Exit: 1 failure, 2 usage, 3 skipped.
+# tayga (ipv6-only-nat64), util-linux, sudo and a kernel with veth/netem/tun.
+# Exit: 1 failure, 2 usage, 3 skipped.
+# FLUXLINK_BIN names a directory with prebuilt binaries (layout of target/debug): no Rust needed.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
 allow_skip=0
 if [[ ${1:-} == --allow-skip ]]; then allow_skip=1; shift; fi
 (( $# <= 1 )) || { echo 'expected [--allow-skip] [scenario-id]' >&2; exit 2; }
-for tool in ip tc nft ethtool jq cargo sudo conntrack python3 flock; do
+tools=(ip tc nft ethtool jq sudo conntrack python3 flock)
+if [[ -z ${FLUXLINK_BIN:-} ]]; then tools+=(cargo); fi
+for tool in "${tools[@]}"; do
     command -v "$tool" >/dev/null || { echo "missing $tool" >&2; exit 1; }
 done
 python3 -c 'from os import setns, CLONE_NEWNET'
 sudo -v
-cargo build --locked -p fluxlink-rv --bin fluxlink-rv
-cargo build --locked -p fluxlink-lab --example fluxlink-netns-probe
-bin=$(realpath "${CARGO_TARGET_DIR:-target}/debug")
+if [[ -z ${FLUXLINK_BIN:-} ]]; then
+    cargo build --locked -p fluxlink-rv --bin fluxlink-rv
+    cargo build --locked -p fluxlink-lab --example fluxlink-netns-probe
+fi
+bin=$(realpath "${FLUXLINK_BIN:-${CARGO_TARGET_DIR:-target}/debug}")
 matrix=$("$bin/examples/fluxlink-netns-probe" matrix)
 if (( $# )); then
     selection=''
@@ -48,18 +54,19 @@ while read -r id mtu delay loss mode; do
         ipv6-stateful-fw-rfc8981|min-ipv6-mtu-1280) families=(6) ;;
         port-restricted-cone) variants+=(staggered low-latency) ;;
         preserve-sym) variants+=(conflict) ;;
-        hairpin-off|easy-sym-drift|block-random-dual|hard-sym-full-random) hypothesis=relay-fallback ;;
+        easy-sym-drift|block-random-dual) hypothesis=upgraded ;;
+        hard-sym-full-random) hypothesis=relay-fallback ;;
+        # The peers cannot meet at their shared public address. Through the relay they learn
+        # each other's LAN address, which the router does forward.
+        hairpin-off) hypothesis=upgraded ;;
         udp-blocked) hypothesis=rejected ;;
         ipv6-only-nat64)
             families=(64)
-            if ! command -v jool >/dev/null || [[ ! -d /sys/module/jool ]]; then
+            if ! command -v tayga >/dev/null || [[ ! -e /dev/net/tun ]]; then
                 status=unsupported
-                reason='NAT64 unavailable: install Jool userspace and load the jool kernel module'
+                reason='NAT64 unavailable: install tayga and load the tun kernel module'
             fi ;;
-        enterprise-http-connect)
-            hypothesis=relay
-            status=not-implemented
-            reason='RelayTransport is a host interface; no HTTP CONNECT adapter or proxy data transport is provided' ;;
+        enterprise-http-connect) hypothesis=hosted-relay ;;
     esac
     if [[ $mode != auto ]]; then hypothesis=$mode; fi
     if ((loss)); then variants+=(random); fi
@@ -81,7 +88,7 @@ while read -r id mtu delay loss mode; do
     row=$(jq -cs --arg id "$id" --arg mode "$mode" --arg hypothesis "$hypothesis" \
         --arg status "$status" --arg reason "$reason" --argjson mtu "$mtu" \
         --argjson delay "$delay" --argjson loss "$loss" '
-        map(.hypothesis = (if .variant == "conflict" then "relay-fallback" else $hypothesis end) |
+        map(.hypothesis = (if .variant == "conflict" then "upgraded" else $hypothesis end) |
             .hypothesis_hit = (.actual == .hypothesis)) |
         (if length > 0 then all(.path_ok) else null end) as $path |
         (if length > 0 and all(.topology_ok != null) then all(.topology_ok) else null end) as $topology |

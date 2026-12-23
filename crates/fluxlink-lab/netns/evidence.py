@@ -316,10 +316,23 @@ def after_punch(result):
     if scenario == 'ipv6-only-nat64':
         ipv4 = json.loads(subprocess.check_output(command('a', 'ip', '-j', '-4', 'addr', 'show', 'dev', 'eth0')))
         checks['ipv6_only'] = not any(link.get('addr_info') for link in ipv4)
-        checks['translated'] = (result['a'].get('candidate', '').startswith('[64:ff9b:')
+        checks['translated'] = (result['a'].get('candidate', '').startswith('[2001:db8:64::')
                                 and result['b'].get('candidate', '').startswith(PUBLIC[0] + ':'))
     if scenario == 'double-nat':
         double_nat()
+    if scenario == 'enterprise-http-connect':
+        for i, side in enumerate(SIDES):
+            # The session must not even try to pass the proxy by. Then show that the router
+            # would have refused and counted such packets.
+            edge = f'edge{i+1}'
+            bypassed = counters(edge)
+            udp(side, f'10.1.{i+1}.2').sendto(b'bypass', (RV, 4433))
+            tcp = subprocess.run(command(side, 'timeout', '3', 'bash', '-c', f'exec 3<>/dev/tcp/{RV}/443'),
+                                 stderr=subprocess.DEVNULL)
+            blocked = counters(edge) - bypassed
+            evidence[side] = dict(bypassed=bypassed, blocked=blocked)
+            checks[f'{side}_only_proxy'] = bypassed == 0
+            checks[f'{side}_enforced'] = tcp.returncode != 0 and blocked >= 2
     if scenario == 'easy-sym-drift':
         for i, side in enumerate(SIDES):
             sample = evidence[side]
@@ -328,7 +341,7 @@ def after_punch(result):
             ports = [mapped(sample['before'], RV, source, 4433), sample['concurrent_mapping'][1],
                      mapped(entries, PUBLIC[1-i], source, 41000)]
             sample['sequence'] = ports
-            checks[f'{side}_drift'] = ports == [41000, 41001, 41003]
+            checks[f'{side}_drift'] = ports == [41000, 41001, 41002]
     if scenario in ('block-random-dual', 'hard-sym-full-random'):
         for i, side in enumerate(SIDES):
             entries = evidence.setdefault(side, {})['production_mappings'] = mappings(i)
@@ -456,8 +469,11 @@ def run_peers():
     for i, side in enumerate(SIDES):
         cmd = command(side, 'timeout', '55', probe, 'peer', side, addresses[2*i], addresses[2*i+1],
                       instance, issued, mode)
+        env = {**os.environ, 'FLUXLINK_LAB_GATE': gate}
+        if scenario == 'enterprise-http-connect':
+            env['FLUXLINK_LAB_PROXY'] = f'10.1.{i+1}.1:3128'
         peers.append(subprocess.Popen(cmd, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=subprocess.PIPE, env={**os.environ, 'FLUXLINK_LAB_GATE': gate}))
+                                      stderr=subprocess.PIPE, env=env))
 
     def release():
         for i, child in enumerate(peers):

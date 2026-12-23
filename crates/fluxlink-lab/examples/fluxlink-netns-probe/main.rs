@@ -1,20 +1,28 @@
 //! Build with `cargo build -p fluxlink-lab --example fluxlink-netns-probe`.
 //! The netns runner supplies the controller activation to both peers out of band.
+mod ports;
 mod trust;
+mod tunnel;
 
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use fluxlink_lab::PHASE0_MATRIX;
 use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession};
-use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
+use fluxlink_path::relay_control::{HostedRelay, RelayEndpoint, RelayRole, join, join_hosted};
 use fluxlink_path::rendezvous::{RendezvousError, rendezvous};
 use fluxlink_path::rpk::Identity;
-use fluxlink_path::{ConnectionPath, PeerConnConfig};
-use fluxlink_proto::nat::CandidateKind;
+use fluxlink_path::{
+    ConnectionPath, ExternalPorts, Ipv4Route, NatProbeConfig, NatProbeObserver, Pairing,
+    PeerConnConfig, SystemResolver, Traversal, TraversalPlan, add_nat64_candidates,
+    collect_nat_profile, discover_nat64_prefixes, observe_external_address,
+};
+use fluxlink_proto::nat::{CandidateKind, NatObservationScope};
+use fluxlink_proto::ticket::SignedTicket;
 use fluxlink_sock::{TransportMode, bind_udp_socket};
 use tokio::time::timeout;
 use trust::{ADMIN, ALICE, BOB, RV, SERVER, guards, peer, ticket};
@@ -23,6 +31,16 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 const SIZE: usize = 64 * 1024;
 
 const BLOCK: usize = 1024;
+
+/// Pairs of socket and target that one negotiated traversal may try.
+const TRAVERSAL_BUDGET: u16 = 4096;
+/// What a relayed session spends on its own search before that.
+const AUTOMATIC_BUDGET: u16 = 8;
+const PROFILE_BUDGET: Duration = Duration::from_secs(8);
+/// Searches of two counting NATs, each with new guesses.
+const ROUNDS: u8 = 3;
+const MAX_LINE: usize = 256;
+const HTTPS: u16 = 443;
 
 fn fill(block: &mut [u8; BLOCK], sequence: usize, seed: u8) {
     let header = sequence.to_le_bytes();
@@ -66,6 +84,8 @@ struct Peer {
     instance: [u8; 16],
     issued_at: i64,
     relay_only: bool,
+    /// The only way out of an enterprise network.
+    proxy: Option<SocketAddr>,
 }
 
 #[derive(Default)]
@@ -75,8 +95,13 @@ struct Report {
     rendezvous_ms: u128,
     punch_ms: u128,
     relay_ms: u128,
+    traverse_ms: u128,
+    rounds: u8,
     candidate: Option<SocketAddr>,
     fallback: Option<NativeError>,
+    /// This side's external ports, and why the traversal has failed.
+    ports: String,
+    traversal: Option<NativeError>,
     denial: Option<&'static str>,
     completed: Option<Instant>,
 }
@@ -118,17 +143,15 @@ impl Peer {
                 return Err(error.into());
             }
         };
-        // Only the IPv6-only peer has a translated RV address. Use the same
-        // lab-provisioned RFC 6052 /96 for the authenticated IPv4 observation.
-        if let (IpAddr::V6(server), IpAddr::V4(peer)) = (self.rv.ip(), candidate.addr.ip()) {
-            let prefix = server.to_bits() & !u128::from(u32::MAX);
-            if prefix != Ipv6Addr::new(0x64, 0xff9b, 0, 0, 0, 0, 0, 0).to_bits() {
-                return Err("IPv4 candidate without a NAT64 prefix".into());
-            }
-            candidate
-                .addr
-                .set_ip(Ipv6Addr::from_bits(prefix | u128::from(peer.to_bits())).into());
-            candidate.kind = CandidateKind::Nat64Synthesized;
+        // Only the IPv6-only peer reaches the RV over IPv6 and gets an IPv4 candidate.
+        if self.rv.is_ipv6() && candidate.addr.is_ipv4() {
+            let prefixes = discover_nat64_prefixes(&SystemResolver, Duration::from_secs(5)).await?;
+            let mut candidates = vec![candidate];
+            add_nat64_candidates(&mut candidates, &prefixes, Ipv4Route::Missing);
+            candidate = candidates
+                .pop()
+                .filter(|candidate| candidate.kind == CandidateKind::Nat64Synthesized)
+                .ok_or("no NAT64 candidate")?;
         }
         report.candidate = Some(candidate.addr);
         report.stage = "punch";
@@ -156,14 +179,52 @@ impl Peer {
         ))
     }
 
+    /// Joins through the proxy, on a host that forbids native UDP.
+    async fn tunnel(&self, proxy: SocketAddr, report: &mut Report) -> Result<NativeSession> {
+        report.stage = "tunnel";
+        report.attempts = 1;
+        let start = Instant::now();
+        let grant = ticket(self.issued_at, Some((self.instance, 0)));
+        let mut guards = guards(&grant);
+        guards.network = Arc::new(tunnel::TcpOnly);
+        let egress = tunnel::Egress {
+            proxy,
+            relay: SocketAddr::new(self.rv.ip(), HTTPS),
+        };
+        let result = join_hosted(
+            &egress,
+            HostedRelay {
+                rv_id: RV,
+                instance: self.instance,
+                public_key: peer(SERVER),
+            },
+            Identity::from_seed([self.local; 32])?,
+            guards,
+            PeerConnConfig::default(),
+            peer(self.remote),
+            grant,
+        )
+        .await;
+        report.relay_ms = start.elapsed().as_millis();
+        Ok(result?)
+    }
+
     async fn connect(&self, report: &mut Report) -> Result<NativeSession> {
+        if let Some(proxy) = self.proxy {
+            return self.tunnel(proxy, report).await;
+        }
         if !self.relay_only
             && let Some(session) = self.direct(report).await?
         {
             return Ok(session);
         }
         report.stage = "join";
-        let grant = ticket(self.issued_at, Some(self.instance));
+        let budget = if self.relay_only {
+            0
+        } else {
+            TRAVERSAL_BUDGET.saturating_add(AUTOMATIC_BUDGET)
+        };
+        let grant = ticket(self.issued_at, Some((self.instance, budget)));
         let route = RelayEndpoint {
             address: self.rv,
             public_key: peer(SERVER),
@@ -179,11 +240,133 @@ impl Peer {
             guards(&grant),
             PeerConnConfig::default(),
             peer(self.remote),
-            grant,
+            grant.clone(),
         )
         .await;
         report.relay_ms = start.elapsed().as_millis();
-        result.map_err(Into::into)
+        let session = result?;
+        if !self.relay_only {
+            report.stage = "traverse";
+            let start = Instant::now();
+            self.leave_relay(&session, &grant, report).await?;
+            report.traverse_ms = start.elapsed().as_millis();
+        }
+        Ok(session)
+    }
+
+    /// Both sides measure their NAT, tell each other the result over the relayed session, and
+    /// search at the same time. The session stays on the relay if that finds nothing.
+    async fn leave_relay(
+        &self,
+        session: &NativeSession,
+        grant: &SignedTicket,
+        report: &mut Report,
+    ) -> Result<()> {
+        // The IPv6 and NAT64 topologies have no alternate observer address.
+        let mut measured = if self.bind.is_ipv4() {
+            Some(self.measure_ports(session, grant).await?)
+        } else {
+            None
+        };
+        loop {
+            // A counting NAT moves on during the measurement, which takes each side its own
+            // time. Look at its newest port only when both are ready.
+            self.swap(session, "ready").await?;
+            if let Some((ports, config)) = &mut measured
+                && ports.moves()
+            {
+                let identity = Identity::from_seed([self.local; 32])?;
+                let trust = guards(grant);
+                let newest =
+                    observe_external_address(&identity, &trust, self.observer(), config).await?;
+                ports.observed = newest.unwrap_or(ports.observed);
+            }
+            report.ports = measured
+                .as_ref()
+                .map_or_else(|| "none".to_owned(), |(ports, _)| ports::encode(ports));
+            let remote = self.swap(session, &report.ports).await?;
+            let Some((local, _)) = &measured else {
+                return Ok(());
+            };
+            if remote == "none" {
+                return Ok(());
+            }
+            report.rounds = report.rounds.saturating_add(1);
+            let plan = TraversalPlan::new(local, &ports::decode(&remote)?, TRAVERSAL_BUDGET)?;
+            let repeatable = plan.pairing == Pairing::Aligned && report.rounds < ROUNDS;
+            let sockets = (0..plan.sockets)
+                .map(|_| bind_udp_socket(SocketAddr::new(self.bind.ip(), 0), None))
+                .collect::<Result<_, _>>()?;
+            let traversal = Traversal {
+                sockets,
+                targets: plan.targets,
+                pairing: plan.pairing,
+                warmup_ttl: None,
+            };
+            report.traversal = match session.traverse(traversal).await {
+                Ok(()) => None,
+                Err(error @ (NativeError::PunchTimeout | NativeError::HandshakeTimeout)) => {
+                    Some(error)
+                }
+                Err(error) => return Err(error.into()),
+            };
+            // Neither side reads the route while the other one still searches.
+            let again = repeatable && report.traversal.is_some();
+            let wish = if again { "again" } else { "done" };
+            if self.swap(session, wish).await? != "again" || !again {
+                return Ok(());
+            }
+        }
+    }
+
+    fn observer(&self) -> NatProbeObserver {
+        NatProbeObserver {
+            address: self.rv,
+            public_key: peer(SERVER),
+        }
+    }
+
+    async fn measure_ports(
+        &self,
+        session: &NativeSession,
+        grant: &SignedTicket,
+    ) -> Result<(ExternalPorts, NatProbeConfig)> {
+        let config = NatProbeConfig {
+            local_ip: self.bind.ip(),
+            interface_index: None,
+            scope: NatObservationScope {
+                network_generation: 1,
+                socket_generation: 1,
+            },
+            origin: Instant::now(),
+            validity: Duration::from_secs(60),
+            budget: PROFILE_BUDGET,
+        };
+        let identity = Identity::from_seed([self.local; 32])?;
+        let profile =
+            collect_nat_profile(&identity, &guards(grant), &[self.observer()], &config).await?;
+        let observed = session
+            .external_address()
+            .ok_or("the relay has not reported an address")?;
+        let now = config.origin.elapsed();
+        let ports = ExternalPorts::from_profile(observed, &profile, config.scope, now);
+        Ok((ports, config))
+    }
+
+    /// Exchanges one short message. Returns once both sides have sent theirs.
+    async fn swap(&self, session: &NativeSession, message: &str) -> Result<String> {
+        let exchange = async {
+            let mut stream = if self.local == ALICE {
+                session.open_bi().await?
+            } else {
+                session.accept_bi().await?
+            };
+            stream.write_all(message.as_bytes()).await?;
+            stream.finish()?;
+            Ok::<_, Box<dyn std::error::Error>>(stream.read_to_end(MAX_LINE).await?)
+        };
+        let limit = PROFILE_BUDGET.saturating_mul(2);
+        Ok(String::from_utf8(timeout(limit, exchange).await??)?)
     }
 
     async fn transfer(&self, session: &NativeSession) -> Result<()> {
@@ -234,10 +417,12 @@ impl Peer {
         report.stage = "transfer";
         checkpoint("connected").await?;
         let route = match session.route()? {
+            ConnectionPath::Direct if report.fallback.is_some() => "upgraded",
             ConnectionPath::Direct => "direct",
             ConnectionPath::UdpRelay if report.fallback.is_some() => "relay-fallback",
             ConnectionPath::UdpRelay => "relay",
-            _ => return Err("unexpected transport".into()),
+            ConnectionPath::HostedRelay => "hosted-relay",
+            ConnectionPath::TcpFallback => return Err("unexpected transport".into()),
         };
         timeout(Duration::from_secs(20), self.transfer(&session)).await??;
         report.stage = "complete";
@@ -277,12 +462,16 @@ impl Peer {
         let fallback = report
             .fallback
             .map_or_else(String::new, |error| error.to_string());
+        let traversal = report
+            .traversal
+            .map_or_else(String::new, |error| error.to_string());
         writeln!(
             io::stdout().lock(),
             concat!(
                 "{{\"actual\":\"{}\",\"stage\":\"{}\",\"elapsed_ms\":{},\"attempts\":{},",
-                "\"rendezvous_ms\":{},\"punch_ms\":{},\"relay_ms\":{},\"verified_bytes\":{},",
-                "\"candidate\":\"{}\",\"fallback_reason\":\"{}\",\"reason\":\"{}\"}}"
+                "\"rendezvous_ms\":{},\"punch_ms\":{},\"relay_ms\":{},\"traverse_ms\":{},\"rounds\":{},",
+                "\"verified_bytes\":{},\"candidate\":\"{}\",\"ports\":\"{}\",",
+                "\"fallback_reason\":\"{}\",\"traversal_reason\":\"{}\",\"reason\":\"{}\"}}"
             ),
             actual,
             report.stage,
@@ -291,9 +480,13 @@ impl Peer {
             report.rendezvous_ms,
             report.punch_ms,
             report.relay_ms,
+            report.traverse_ms,
+            report.rounds,
             verified,
             candidate,
+            report.ports,
             escape(&fallback)?,
+            escape(&traversal)?,
             escape(&reason)?
         )?;
         Ok(code)
@@ -346,6 +539,9 @@ async fn main() -> Result<ExitCode> {
             let (instance, issued_at) = trust::activate(addr.parse()?).await?;
             writeln!(io::stdout(), "{} {issued_at}", u128::from_be_bytes(instance))?;
         }
+        [command, listen, allowed] if command == "proxy" => {
+            tunnel::proxy(listen.parse()?, allowed.parse()?).await?;
+        }
         [command, side, bind, rv, instance, issued_at, mode] if command == "peer" => {
             let (local, remote) = match side.as_str() {
                 "a" => (ALICE, BOB),
@@ -360,9 +556,10 @@ async fn main() -> Result<ExitCode> {
                 instance: instance.parse::<u128>()?.to_be_bytes(),
                 issued_at: issued_at.parse()?,
                 relay_only: mode == "relay",
+                proxy: std::env::var("FLUXLINK_LAB_PROXY").ok().map(|addr| addr.parse()).transpose()?,
             }.measure().await;
         }
-        _ => return Err("expected matrix | pin | seed | activate ADDR | peer a|b BIND RV INSTANCE ISSUED_AT MODE".into()),
+        _ => return Err("expected matrix | pin | seed | activate ADDR | proxy LISTEN RELAY | peer a|b BIND RV INSTANCE ISSUED_AT MODE".into()),
     }
     Ok(ExitCode::SUCCESS)
 }

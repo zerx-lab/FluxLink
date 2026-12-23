@@ -21,6 +21,7 @@ cleanup() {
         fi
         # Namespace removal tears down the private veth, qdiscs and nft rules.
         ip netns del "$name" || errors+=("delete:$name")
+        rm -rf -- "/etc/netns/$name" || errors+=("remove:/etc/netns/$name")
     done
     rm -rf -- "$work" || errors+=("remove:$work")
     if ((${#errors[@]})); then
@@ -37,7 +38,19 @@ topology
 probe=$bin/examples/fluxlink-netns-probe
 "$probe" seed >"$work/seed"
 pin=$("$probe" pin)
-ip netns exec "$prefix-rv" "$bin/fluxlink-rv" --serve "$pin" --udp-listen "$rv_addr" \
+observe=()
+if [[ $family != 6 ]]; then
+    observe=(--nat-probe-listen "$rv_ip:4434" --nat-probe-ip-listen "$rv_alternate:4434")
+fi
+if [[ $id == enterprise-http-connect ]]; then
+    tls=$(realpath "$(dirname "$0")/../tests/tls")
+    observe+=(--ws-listen "$rv_ip:443" --ws-cert "$tls/relay.pem" --ws-key "$tls/relay.key")
+    # The only way out of each peer's network. Cleanup ends it with its namespace.
+    for i in 1 2; do
+        ns "edge$i" "$probe" proxy "10.1.$i.1:3128" "$rv_ip:443" 2>"$work/proxy$i.log" &
+    done
+fi
+ip netns exec "$prefix-rv" "$bin/fluxlink-rv" --serve "$pin" --udp-listen "$rv_addr" "${observe[@]}" \
     <"$work/seed" 2>"$work/rv.log" &
 server=$!
 # The controller handshake is the readiness check. It must succeed before
@@ -62,7 +75,7 @@ jq -ce --argjson family "$family" --arg variant "$variant" --argjson delay "$del
         if .actual == "rejected" then
             $id == "udp-blocked" and .exit == 2 and (.reason | startswith("ICMP port unreachable"))
         else .exit == 0 and .verified_bytes == 65536 and
-            (.actual == "direct" or .actual == "relay" or .actual == "relay-fallback") end;
+            (.actual | IN("direct", "upgraded", "relay", "relay-fallback", "hosted-relay")) end;
     .family = $family | .variant = $variant | .one_way_delay_ms = $delay |
     .forwarded = $forwarded |
     .actual = (if .a.actual == .b.actual then .a.actual else "mixed" end) |
@@ -72,4 +85,4 @@ jq -ce --argjson family "$family" --arg variant "$variant" --argjson delay "$del
     .topology_ok = (if (.checks | del(.checkpoint) | length) == 0 then null else all(.checks[]; . == true) end) |
     .path_ok = ((.a | valid) and (.b | valid) and .actual != "mixed"
         and ($mode == "auto" or .actual == $mode)
-        and ((.actual | startswith("relay")) == ($forwarded > 0)))' "$work/peers"
+        and ((.actual == "direct" or .actual == "rejected") == ($forwarded == 0)))' "$work/peers"

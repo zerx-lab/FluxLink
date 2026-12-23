@@ -1,22 +1,28 @@
 //! A member node runs the same relay service as an RV, but under its own identity and the
 //! endpoints that the ticket issuer has signed. Real QUIC over loopback throughout.
 
+use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroUsize;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use fluxlink_path::native::{NativeError, NativeSession, SessionGuards};
-use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
+use fluxlink_path::native::{NativeError, NativeSession, Pairing, SessionGuards, Traversal};
+use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join, join_on};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
-    SessionAuthorizer, SessionEvents,
+    AuthDecision, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision,
+    PolicyGuard, SessionAuthorizer, SessionEvents, SessionPolicy,
 };
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, PolicyAction, PolicyEnvelope,
-    PolicyRevision, PolicyTarget, RevocationEntry, SessionCloseReason, TransferReceipt,
+    PolicyRevision, PolicyTarget, RevocationEntry, SessionCloseReason, SessionPath,
+    TransferReceipt,
 };
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
@@ -28,6 +34,8 @@ use fluxlink_rv::{
     ServiceError,
 };
 use fluxlink_sock::{DefaultNetworkPolicy, bind_udp_socket};
+use noq::udp::{RecvMeta, Transmit};
+use noq::{AsyncUdpSocket, UdpSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -151,6 +159,14 @@ fn ticket(instance: [u8; 16], relay_target: RelayTarget, flags: TicketFlags) -> 
     ))
 }
 
+/// A later ticket for the same parties, scope and allocation.
+fn successor(old: &SignedTicket, id: u8) -> Test<SignedTicket> {
+    let mut payload = SignedTicket::decode(&old.encode())?.payload;
+    payload.ticket_id = TicketId([id; 16]);
+    payload.expires_at = payload.expires_at.saturating_add(60);
+    Ok(SignedTicket::sign(ISSUER.into(), payload, &signer(SIGNER)))
+}
+
 /// Trusts the issuer's signature. Every other refusal must come from the code under test.
 struct Host;
 
@@ -229,6 +245,10 @@ struct Service {
 
 impl Service {
     async fn start() -> Test<Self> {
+        Self::with_ledger(1).await
+    }
+
+    async fn with_ledger(max_replay_entries: usize) -> Test<Self> {
         let socket = udp()?;
         let addr = socket.local_addr()?;
         let config = RvConfig {
@@ -236,7 +256,7 @@ impl Service {
             controller: Some(peer(ADMIN)),
             ws_listen: None,
             max_sessions: 1,
-            max_replay_entries: 1,
+            max_replay_entries,
             ..RvConfig::default()
         };
         let records = Records::default();
@@ -358,6 +378,518 @@ async fn pair(service: &Service, active: RelayStatus) -> Test<(NativeSession, Na
     })
     .await;
     Ok((alice??, bob??))
+}
+
+async fn refreshable_pair(service: &Service) -> Test<(SignedTicket, NativeSession, NativeSession)> {
+    let active = service
+        .admin
+        .activate(&activation(service.target())?)
+        .await?;
+    let route = service.route(active.instance);
+    let flags = both().union(TicketFlags::ALLOW_REFRESH);
+    let ticket = ticket(active.instance, service.target(), flags)?;
+    let (alice, bob) = Box::pin(async {
+        tokio::join!(
+            attach(route, &ticket, ALICE, None),
+            attach(route, &ticket, BOB, None)
+        )
+    })
+    .await;
+    Ok((ticket, alice??, bob??))
+}
+
+#[tokio::test]
+async fn one_end_renews_the_relay_and_both_peers_under_an_open_stream() -> Test {
+    let service = Service::with_ledger(2).await?;
+    let (first, alice, bob) = refreshable_pair(&service).await?;
+    let mut asking = alice.open_bi().await?;
+    asking.write_all(b"before").await?;
+
+    let next = successor(&first, 2)?;
+    let again = SignedTicket::decode(&next.encode())?;
+    timeout(DEADLINE, alice.renew(next)).await??;
+    assert_eq!(alice.ticket()?.payload.ticket_id, TicketId([2; 16]));
+    assert_eq!(alice.ticket()?, bob.ticket()?);
+    // The other host got the same ticket from its own control plane.
+    timeout(DEADLINE, bob.renew(again)).await??;
+
+    asking.write_all(b" and after").await?;
+    asking.finish()?;
+    let mut answering = timeout(DEADLINE, bob.accept_bi()).await??;
+    let received = timeout(DEADLINE, answering.read_to_end(64)).await??;
+    assert_eq!(received, b"before and after");
+    drop((asking, answering));
+    drop((alice, bob));
+    service.wait_idle().await?;
+
+    // One closed record per ticket, so each is billed for its own traffic.
+    let outcomes: Vec<_> = service.records()?.iter().map(|record| record.0).collect();
+    assert_eq!(
+        outcomes,
+        [
+            RelayAuditOutcome::Attached,
+            RelayAuditOutcome::ForwardedClosed,
+            RelayAuditOutcome::Attached,
+            RelayAuditOutcome::ForwardedClosed,
+        ]
+    );
+    service.stop().await
+}
+
+#[tokio::test]
+async fn a_relay_without_ledger_room_refuses_a_renewal_but_keeps_the_session() -> Test {
+    let service = Service::with_ledger(1).await?;
+    let (first, alice, bob) = refreshable_pair(&service).await?;
+    let refusal = timeout(DEADLINE, alice.renew(successor(&first, 2)?)).await?;
+    assert!(
+        matches!(
+            refusal,
+            Err(NativeError::Path(PathError::AuthorizationDenied {
+                code: AppErrorCode::Unavailable,
+                ..
+            }))
+        ),
+        "{refusal:?}"
+    );
+    for session in [&alice, &bob] {
+        assert_eq!(session.ticket()?.payload.ticket_id, TicketId([1; 16]));
+    }
+    let mut asking = alice.open_bi().await?;
+    asking.write_all(b"still here").await?;
+    asking.finish()?;
+    let mut answering = timeout(DEADLINE, bob.accept_bi()).await??;
+    let received = timeout(DEADLINE, answering.read_to_end(64)).await??;
+    assert_eq!(received, b"still here");
+    Ok(())
+}
+
+/// A socket whose packets reach only `relay` while the direct path is cut.
+#[derive(Debug)]
+struct Cuttable {
+    inner: Box<dyn AsyncUdpSocket>,
+    relay: SocketAddr,
+    cut: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct CuttableSender {
+    inner: Pin<Box<dyn UdpSender>>,
+    relay: SocketAddr,
+    cut: Arc<AtomicBool>,
+}
+
+impl AsyncUdpSocket for Cuttable {
+    fn create_sender(&self) -> Pin<Box<dyn UdpSender>> {
+        Box::pin(CuttableSender {
+            inner: self.inner.create_sender(),
+            relay: self.relay,
+            cut: Arc::clone(&self.cut),
+        })
+    }
+    fn poll_recv(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+    fn max_receive_segments(&self) -> NonZeroUsize {
+        self.inner.max_receive_segments()
+    }
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+impl UdpSender for CuttableSender {
+    fn poll_send(
+        self: Pin<&mut Self>,
+        transmit: &Transmit<'_>,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if transmit.destination != this.relay && this.cut.load(Ordering::Relaxed) {
+            return Poll::Ready(Ok(()));
+        }
+        this.inner.as_mut().poll_send(transmit, cx)
+    }
+    fn max_transmit_segments(&self) -> NonZeroUsize {
+        self.inner.max_transmit_segments()
+    }
+}
+
+/// The paths that carried a session, in order.
+#[derive(Default)]
+struct Routes(Mutex<Vec<SessionPath>>);
+
+impl ObservabilitySink for Routes {
+    fn emit(&self, event: &ObservabilityEvent) {
+        if let ObservabilityEventKind::SessionEstablished { path }
+        | ObservabilityEventKind::SessionPathChanged { path } = event.kind
+            && let Ok(mut routes) = self.0.lock()
+        {
+            routes.push(path);
+        }
+    }
+    fn emit_receipt(&self, _: &TransferReceipt) {}
+}
+
+/// A relayed pair whose ticket also allows a direct path.
+struct Switching {
+    alice: NativeSession,
+    bob: NativeSession,
+    /// Of the socket that Bob shares with the relay.
+    bob_addr: SocketAddr,
+    routes: Arc<Routes>,
+    /// Alice's and Bob's.
+    cut: [Arc<AtomicBool>; 2],
+    ticket: SignedTicket,
+}
+
+impl Switching {
+    async fn start(service: &Service, session_policy: SessionPolicy) -> Test<Self> {
+        Self::start_with(service, session_policy, 4, [false; 2]).await
+    }
+
+    async fn start_with(
+        service: &Service,
+        session_policy: SessionPolicy,
+        punch_budget: u16,
+        cut: [bool; 2],
+    ) -> Test<Self> {
+        let active = service
+            .admin
+            .activate(&activation(service.target())?)
+            .await?;
+        let flags = both().union(TicketFlags::ALLOW_REFRESH);
+        let mut payload = ticket(active.instance, service.target(), flags)?.payload;
+        payload.punch_budget = punch_budget;
+        let ticket = SignedTicket::sign(ISSUER.into(), payload, &signer(SIGNER));
+        let routes = Arc::new(Routes::default());
+        let cut = cut.map(|cut| Arc::new(AtomicBool::new(cut)));
+        let [alice_cut, bob_cut] = &cut;
+        let join = |local: u8, remote: u8, cut: &Arc<AtomicBool>, events| {
+            let (cut, relay) = (Arc::clone(cut), service.addr);
+            let (route, ticket) = (service.route(active.instance), ticket.encode());
+            async move {
+                let runtime = noq::default_runtime().ok_or("no runtime")?;
+                let socket = udp()?;
+                let address = socket.local_addr()?;
+                socket.set_nonblocking(true)?;
+                let socket = Cuttable {
+                    inner: runtime.wrap_udp_socket(socket)?,
+                    relay,
+                    cut,
+                };
+                let guards = SessionGuards {
+                    network: Arc::new(DefaultNetworkPolicy),
+                    policy: Arc::new(Host),
+                    authorizer: Arc::new(Host),
+                    min_policy_epoch: 1,
+                    events,
+                };
+                let config = PeerConnConfig {
+                    session_policy,
+                    ..PeerConnConfig::default()
+                };
+                let joining = join_on(
+                    Box::new(socket),
+                    route,
+                    Identity::from_seed([local; 32])?,
+                    guards,
+                    config,
+                    peer(remote),
+                    SignedTicket::decode(&ticket)?,
+                );
+                Test::Ok((timeout(DEADLINE, joining).await??, address))
+            }
+        };
+        let sink = Arc::clone(&routes);
+        let (alice, bob) = Box::pin(async {
+            tokio::join!(
+                join(ALICE, BOB, alice_cut, Some(SessionEvents::new(sink))),
+                join(BOB, ALICE, bob_cut, None)
+            )
+        })
+        .await;
+        let ((alice, _), (bob, bob_addr)) = (alice?, bob?);
+        Ok(Self {
+            alice,
+            bob,
+            bob_addr,
+            routes,
+            cut,
+            ticket,
+        })
+    }
+
+    async fn wait_for(&self, route: ConnectionPath, limit: Duration) -> Test {
+        timeout(limit, async {
+            while self.alice.route()? != route || self.bob.route()? != route {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Ok::<_, NativeError>(())
+        })
+        .await??;
+        Ok(())
+    }
+
+    /// Bytes sent from Alice to Bob on a fresh stream arrive unchanged.
+    async fn transfer(&self, len: usize) -> Test {
+        let data = vec![0x3c; len];
+        let ask = async {
+            let mut stream = self.alice.open_bi().await?;
+            stream.write_all(&data).await?;
+            stream.finish()?;
+            stream.read_to_end(0).await
+        };
+        let answer = async {
+            let mut stream = self.bob.accept_bi().await?;
+            let received = stream.read_to_end(len).await?;
+            stream.finish()?;
+            Ok::<_, NativeError>(received)
+        };
+        let (_, received) = timeout(DEADLINE, async { tokio::try_join!(ask, answer) }).await??;
+        assert!(received == data, "{} of {len} bytes", received.len());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_relayed_session_moves_to_a_direct_path_and_back_under_an_open_stream() -> Test {
+    let service = Service::start().await?;
+    let pair = Switching::start(&service, SessionPolicy::Persistent).await?;
+    let mut asking = pair.alice.open_bi().await?;
+    asking.write_all(b"relay ").await?;
+    let mut answering = timeout(DEADLINE, pair.bob.accept_bi()).await??;
+    pair.wait_for(ConnectionPath::Direct, DEADLINE).await?;
+
+    asking.write_all(b"direct ").await?;
+    let before = service.stats.forwarded_packets();
+    pair.transfer(1024 * 1024).await?;
+    let relayed = service.stats.forwarded_packets().saturating_sub(before);
+    assert!(relayed < 50, "{relayed} packets still used the relay");
+    // The standby keeps its allocation.
+    assert_eq!(service.admin.status().await?.active_sessions, 1);
+
+    for cut in &pair.cut {
+        cut.store(true, Ordering::Relaxed);
+    }
+    asking.write_all(b"relay again").await?;
+    asking.finish()?;
+    pair.wait_for(ConnectionPath::UdpRelay, 3 * DEADLINE)
+        .await?;
+    let received = timeout(DEADLINE, answering.read_to_end(64)).await??;
+    assert_eq!(received, b"relay direct relay again");
+    drop((asking, answering));
+    pair.transfer(64 * 1024).await?;
+    assert_eq!(
+        pair.routes.0.lock().map_err(|_| "event lock")?.as_slice(),
+        [
+            SessionPath::UdpRelay,
+            SessionPath::Direct,
+            SessionPath::UdpRelay
+        ]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_short_lived_session_releases_the_relay_and_outlives_it() -> Test {
+    let service = Service::start().await?;
+    let pair = Switching::start(&service, SessionPolicy::Ephemeral).await?;
+    pair.wait_for(ConnectionPath::Direct, DEADLINE).await?;
+    service.wait_idle().await?;
+    pair.transfer(256 * 1024).await?;
+    let next = successor(&pair.ticket, 2)?;
+    timeout(DEADLINE, pair.alice.renew(next)).await??;
+    assert_eq!(pair.alice.ticket()?, pair.bob.ticket()?);
+    service.stop().await?;
+    pair.transfer(256 * 1024).await?;
+    pair.wait_for(ConnectionPath::Direct, DEADLINE).await
+}
+
+/// Forwards between one client and `relay`, like a NAT. Each `remap` gives the client
+/// another external address.
+async fn translate(
+    inside: tokio::net::UdpSocket,
+    relay: SocketAddr,
+    mut remap: mpsc::UnboundedReceiver<()>,
+) -> io::Result<()> {
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let mut outside = tokio::net::UdpSocket::bind(any).await?;
+    let mut client = None;
+    let (mut up, mut down) = (vec![0; 65_536], vec![0; 65_536]);
+    loop {
+        tokio::select! {
+            received = inside.recv_from(&mut up) => {
+                let (len, source) = received?;
+                client = Some(source);
+                outside.send_to(up.get(..len).unwrap_or_default(), relay).await?;
+            }
+            received = outside.recv_from(&mut down) => {
+                let (len, _) = received?;
+                if let Some(client) = client {
+                    inside.send_to(down.get(..len).unwrap_or_default(), client).await?;
+                }
+            }
+            Some(()) = remap.recv() => outside = tokio::net::UdpSocket::bind(any).await?,
+        }
+    }
+}
+
+fn traversal(sockets: Vec<UdpSocket>, targets: Vec<SocketAddr>) -> Traversal {
+    Traversal {
+        sockets,
+        targets,
+        pairing: Pairing::Grid,
+        warmup_ttl: None,
+    }
+}
+
+#[tokio::test]
+async fn a_relayed_session_continues_on_a_pool_socket_and_can_find_another() -> Test {
+    let service = Service::start().await?;
+    // The shared sockets reach only the relay, so nothing but the pool can work.
+    let policy = SessionPolicy::Persistent;
+    let pair = Switching::start_with(&service, policy, 100, [true; 2]).await?;
+    let mut asking = pair.alice.open_bi().await?;
+    asking.write_all(b"relay ").await?;
+    let mut answering = timeout(DEADLINE, pair.bob.accept_bi()).await??;
+    let nowhere = udp()?.local_addr()?;
+    for round in 1..=2_u8 {
+        assert_eq!(pair.alice.route()?, ConnectionPath::UdpRelay);
+        let far = [udp()?, udp()?];
+        let reached = far.first().ok_or("no socket")?.local_addr()?;
+        // Alice reaches Bob through a NAT. Bob cannot predict the address it gives her.
+        let inside = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let entrance = inside.local_addr()?;
+        let (_remap, remapped) = mpsc::unbounded_channel();
+        let nat = tokio::spawn(translate(inside, reached, remapped));
+        let near = vec![udp()?, udp()?, udp()?];
+        timeout(2 * DEADLINE, async {
+            tokio::try_join!(
+                pair.alice
+                    .traverse(traversal(near, vec![nowhere, entrance])),
+                pair.bob.traverse(traversal(far.into(), vec![nowhere])),
+            )
+        })
+        .await??;
+        pair.wait_for(ConnectionPath::Direct, DEADLINE).await?;
+        asking.write_all(&[round]).await?;
+        let before = service.stats.forwarded_packets();
+        pair.transfer(1024 * 1024).await?;
+        let relayed = service.stats.forwarded_packets().saturating_sub(before);
+        assert!(relayed < 50, "{relayed} packets still used the relay");
+        nat.abort();
+        pair.wait_for(ConnectionPath::UdpRelay, 3 * DEADLINE)
+            .await?;
+        pair.transfer(64 * 1024).await?;
+        // The path has taken its socket with it.
+        assert!(UdpSocket::bind(reached).is_ok());
+    }
+    asking.finish()?;
+    let received = timeout(DEADLINE, answering.read_to_end(64)).await??;
+    assert_eq!(received, b"relay \x01\x02");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pool_reaches_the_socket_that_the_peer_shares_with_its_relay() -> Test {
+    let service = Service::start().await?;
+    let policy = SessionPolicy::Ephemeral;
+    let pair = Switching::start_with(&service, policy, 100, [true, false]).await?;
+    let far = pair.bob_addr;
+    let near = udp()?;
+    let source = near.local_addr()?;
+    timeout(2 * DEADLINE, async {
+        tokio::try_join!(
+            pair.alice.traverse(traversal(vec![near], vec![far])),
+            pair.bob.traverse(traversal(Vec::new(), vec![source])),
+        )
+    })
+    .await??;
+    pair.wait_for(ConnectionPath::Direct, DEADLINE).await?;
+    // Both ends prefer the direct path, so the allocation ends and the session does not.
+    service.wait_idle().await?;
+    pair.transfer(256 * 1024).await?;
+    let next = successor(&pair.ticket, 2)?;
+    timeout(DEADLINE, pair.alice.renew(next)).await??;
+    pair.transfer(64 * 1024).await
+}
+
+#[tokio::test]
+async fn a_failed_traversal_leaves_the_session_on_the_relay() -> Test {
+    let service = Service::start().await?;
+    let policy = SessionPolicy::Persistent;
+    // Eight attempts belong to the automatic search, which leaves one.
+    let pair = Switching::start_with(&service, policy, 9, [true; 2]).await?;
+    let nowhere = udp()?.local_addr()?;
+    let failed = pair
+        .alice
+        .traverse(traversal(vec![udp()?, udp()?], vec![nowhere]))
+        .await;
+    assert!(matches!(failed, Err(NativeError::PunchTimeout)));
+    let spent = pair
+        .alice
+        .traverse(traversal(vec![udp()?], vec![nowhere]))
+        .await;
+    assert!(matches!(spent, Err(NativeError::PunchBudget)));
+    pair.wait_for(ConnectionPath::UdpRelay, DEADLINE).await?;
+    pair.transfer(64 * 1024).await
+}
+
+#[tokio::test]
+async fn relayed_data_follows_a_peer_to_its_new_address() -> Test {
+    let service = Service::start().await?;
+    let active = service.admin.activate(&activation(rv())?).await?;
+    let ticket = ticket(active.instance, rv(), both())?;
+    let inside = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let route = RelayEndpoint {
+        role: RelayRole::Rv { rv_id: RV },
+        ..service.route(active.instance)
+    };
+    let behind = RelayEndpoint {
+        address: inside.local_addr()?,
+        ..route
+    };
+    let (remap, remapped) = mpsc::unbounded_channel();
+    let nat = tokio::spawn(translate(inside, service.addr, remapped));
+    let (alice, bob) = Box::pin(async {
+        tokio::join!(
+            attach(behind, &ticket, ALICE, None),
+            attach(route, &ticket, BOB, None)
+        )
+    })
+    .await;
+    let (alice, bob) = (alice??, bob??);
+    let mut asking = alice.open_bi().await?;
+    asking.write_all(b"0").await?;
+    let mut answering = timeout(DEADLINE, bob.accept_bi()).await??;
+    // More than once: each move needs a newer proof than the last.
+    for step in [b"1", b"2"] {
+        remap.send(())?;
+        alice.network_changed();
+        asking.write_all(step).await?;
+        answering.write_all(step).await?;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    asking.finish()?;
+    answering.finish()?;
+    let (at_bob, at_alice) = timeout(DEADLINE, async {
+        tokio::try_join!(answering.read_to_end(8), asking.read_to_end(8))
+    })
+    .await??;
+    assert_eq!(
+        (at_bob.as_slice(), at_alice.as_slice()),
+        (&b"012"[..], &b"12"[..])
+    );
+    nat.abort();
+    Ok(())
 }
 
 #[tokio::test]

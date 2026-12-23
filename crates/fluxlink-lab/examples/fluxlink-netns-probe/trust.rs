@@ -76,8 +76,9 @@ pub(super) async fn activate(addr: SocketAddr) -> Result<([u8; 16], i64)> {
     Ok((status.instance, issued_at))
 }
 
-// Direct rendezvous has no relay privileges. Fallback uses a separate instance-bound grant.
-pub(super) fn ticket(issued_at: i64, instance: Option<[u8; 16]>) -> SignedTicket {
+// Direct rendezvous has no relay privileges. Fallback uses a separate instance-bound grant,
+// whose punch budget allows it to leave the relay again.
+pub(super) fn ticket(issued_at: i64, relay: Option<([u8; 16], u16)>) -> SignedTicket {
     let mut payload = TicketPayload {
         version: PROTOCOL_VERSION,
         ticket_id: TicketId([1; 16]),
@@ -97,13 +98,13 @@ pub(super) fn ticket(issued_at: i64, instance: Option<[u8; 16]>) -> SignedTicket
         app_scope: 2,
         app_claims: Vec::new(),
     };
-    if let Some(instance) = instance {
+    if let Some((instance, punch_budget)) = relay {
         payload.ticket_id = TicketId([2; 16]);
-        payload.flags = TicketFlags::ALLOW_RELAY_DATA;
+        payload.flags = TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_TCP_FALLBACK);
         payload.relay_target = RelayTarget::Rv { rv_id: RV.into() };
         payload.relay_instance = instance;
         payload.relay_quota_bytes = 4_000_000;
-        payload.punch_budget = 0;
+        payload.punch_budget = punch_budget;
     }
     SignedTicket::sign(ISSUER.into(), payload, &key(SIGNER))
 }

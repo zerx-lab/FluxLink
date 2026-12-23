@@ -16,8 +16,17 @@ fluxlink-sock = { workspace = true }
 fluxlink-xfer = { workspace = true }
 
 [dev-dependencies]
+fluxlink-path = { workspace = true, features = ["ws-relay"] }
 fluxlink-rv = { workspace = true }
+noq = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+
+# Cargo does not run the unit tests of an example unless asked.
+[[example]]
+name = "fluxlink-bench"
+path = "examples/fluxlink-bench/main.rs"
+test = true
 
 [lints]
 workspace = true
