@@ -16,9 +16,9 @@
 use std::ops::Range;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use fluxlink_path::native::{NativeError, NativeSession};
+use fluxlink_path::native::{NativeError, NativeSession, SessionTicket};
 use fluxlink_proto::control::CONTENT_ID_WIRE_LEN;
-use fluxlink_proto::ticket::{ContentBinding, SignedTicket};
+use fluxlink_proto::ticket::ContentBinding;
 
 use crate::{CHUNK_GROUP_SIZE_BYTES, MAX_CONTENT_BYTES, MAX_RANGE_GROUPS, PartialSeed, XferError};
 
@@ -56,7 +56,7 @@ pub enum AvailabilityError {
 fn authorize(
     session: &NativeSession,
     binding: ContentBinding,
-) -> Result<&SignedTicket, AvailabilityError> {
+) -> Result<SessionTicket, AvailabilityError> {
     let ticket = session.ticket()?;
     if ticket.payload.app_scope != P2SP_SCOPE {
         return Err(XferError::PolicyDenied.into());
@@ -75,12 +75,12 @@ pub fn announce(
     sequence: u64,
 ) -> Result<(), AvailabilityError> {
     let binding = seed.binding();
-    seed.check_upload(Some(authorize(session, binding)?))?;
+    seed.check_upload(Some(&*authorize(session, binding)?))?;
     let mtu = session
         .max_datagram_size()
         .ok_or(AvailabilityError::NoCapacity)?;
     let packet = encode(binding, sequence, &seed.available()?, mtu)?;
-    seed.check_upload(Some(session.ticket()?))?;
+    seed.check_upload(Some(&*session.ticket()?))?;
     session.send_datagram(packet)?;
     Ok(())
 }

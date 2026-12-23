@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use fluxlink_path::PathError;
-use fluxlink_path::native::{NativeError, NativeSession, NativeStream, SessionCheck};
+use fluxlink_path::native::{
+    NativeError, NativeSession, NativeStream, SessionCheck, SessionTicket,
+};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket};
@@ -93,7 +95,7 @@ impl StreamError {
 fn authorize(
     session: &NativeSession,
     binding: ContentBinding,
-) -> Result<&SignedTicket, StreamError> {
+) -> Result<SessionTicket, StreamError> {
     let ticket = session.ticket()?;
     let payload = &ticket.payload;
     if payload.app_scope != P2SP_SCOPE {
@@ -206,8 +208,8 @@ async fn serve(
         let result = match authorize(session, binding) {
             Ok(ticket) => {
                 seed.guarded(
-                    Some(ticket),
-                    respond(session, &mut stream, seed, binding, ticket),
+                    Some(&ticket),
+                    respond(session, &mut stream, seed, binding, &ticket),
                 )
                 .await
             }

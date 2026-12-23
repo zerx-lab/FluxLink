@@ -41,7 +41,9 @@ impl<'s> Exchange<'s> {
         session: &'s NativeSession,
         sink: &'s dyn ObservabilitySink,
     ) -> Result<Self, StreamError> {
-        let p = &session.ticket()?.payload;
+        // A renewal during the exchange does not change the ticket named on its receipt.
+        let ticket = session.ticket()?;
+        let p = &ticket.payload;
         if p.app_scope != 1 {
             return Err(XferError::PolicyDenied.into());
         }
