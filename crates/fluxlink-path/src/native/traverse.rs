@@ -410,22 +410,33 @@ impl ExternalPorts {
         let mut targets = Vec::with_capacity(count);
         for step in 1..=count {
             let spread = ALIGNED_SPREAD.saturating_add(step);
-            // A repeated target would not take a port, which shifts all later steps.
-            for _ in 0..ALIGNED_SPREAD {
-                let back = spread.checked_div(4).unwrap_or(0);
-                let ahead = step.saturating_add(below(spread)?).saturating_sub(back);
-                let port = i32::try_from(ahead.max(1))
+            let back = spread.checked_div(4).unwrap_or(0);
+            let port_at = |offset: usize| {
+                let ahead = step.saturating_add(offset).saturating_sub(back);
+                i32::try_from(ahead.max(1))
                     .ok()
                     .and_then(|ahead| ahead.checked_mul(i32::from(*delta)))
                     .and_then(|offset| offset.checked_add(i32::from(self.observed.port())))
                     .and_then(|port| u16::try_from(port).ok())
-                    .filter(|port| *port != 0);
-                if let Some(port) = port
-                    && seen.insert(port)
-                {
-                    targets.push(SocketAddr::new(self.observed.ip(), port));
+                    .filter(|port| *port != 0)
+            };
+            // A repeated target would not take a port, which shifts all later steps.
+            let mut free = None;
+            for _ in 0..ALIGNED_SPREAD {
+                free = port_at(below(spread)?).filter(|port| seen.insert(*port));
+                if free.is_some() {
                     break;
                 }
+            }
+            // All guesses can be taken by chance. The range has more ports than earlier steps
+            // took, so only the end of the port numbers leaves a step without one.
+            let free = free.or_else(|| {
+                (0..spread)
+                    .filter_map(port_at)
+                    .find(|port| seen.insert(*port))
+            });
+            if let Some(port) = free {
+                targets.push(SocketAddr::new(self.observed.ip(), port));
             }
         }
         if targets.is_empty() {
