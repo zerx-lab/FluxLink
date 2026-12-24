@@ -43,7 +43,8 @@ pub(crate) fn enforce_decision(decision: &PolicyDecision) -> Result<(), XferErro
             AppErrorCode::MappingRevoked => Err(XferError::MappingRevoked),
             AppErrorCode::PolicyDenied
             | AppErrorCode::LocalDataChanged
-            | AppErrorCode::Unavailable => Err(XferError::PolicyDenied),
+            | AppErrorCode::Unavailable
+            | AppErrorCode::Unsupported => Err(XferError::PolicyDenied),
         },
     }
 }

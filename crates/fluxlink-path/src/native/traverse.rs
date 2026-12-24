@@ -1086,7 +1086,9 @@ impl NativeEndpoint {
         let peers = self.punch_peers(remote, &ticket);
         let version = ProtocolVersion::negotiate(&[ticket.payload.version], PROTOCOL_VERSION)?;
         let route = ConnectionPath::Direct;
-        let auth = self.guards.authorize(route, ticket, peers, version)?;
+        let auth = self
+            .guards
+            .authorize_session(route, ticket, peers, version)?;
         let keys = EventKeys::from(auth.payload());
         // Boxed to keep the caller's future small.
         let session = Box::pin(self.traverse_authorized(state, auth, traversal, deadline))

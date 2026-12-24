@@ -61,6 +61,11 @@ pub enum XferError {
     /// Source data and proof do not establish a valid range for this snapshot.
     #[error("origin range or recovered bytes are not verified against the download snapshot")]
     UnverifiedRange,
+    /// The origin's bytes contradict the community root at the expected revision. The task has
+    /// dropped what peers sent, and only the origin can complete it. Delete its checkpoints, and
+    /// do not use this root for the resource again.
+    #[error("origin bytes contradict the community root")]
+    RootContradicted,
     /// The range claim has been cancelled, consumed, or issued by another task generation.
     #[error("stale range claim")]
     StaleRange,

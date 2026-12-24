@@ -6,8 +6,8 @@ use fluxlink_proto::control::{
     PolicyTarget, ResourceKey,
 };
 use fluxlink_proto::governance::{
-    Classification, Connectivity, Directory, Enrollment, FileClass, GovernanceError, Grant, Offer,
-    Participant, Review, Route, Rules, Selection, SourceKind,
+    AppLink, Classification, Connectivity, Directory, Enrollment, FileClass, GovernanceError,
+    Grant, Offer, Participant, Review, Route, Rules, Selection, SourceKind,
 };
 use fluxlink_proto::revocation::{PolicyError, PolicyState};
 use fluxlink_proto::ticket::{
@@ -60,6 +60,17 @@ fn grant(enrollment: Enrollment, id: u8, route: Route) -> Grant {
         punch_budget: 8,
         renewable: false,
         route,
+    }
+}
+
+fn rv_route() -> Route {
+    Route::Relay {
+        target: RelayTarget::Rv {
+            rv_id: "rv-1".into(),
+        },
+        instance: [9; 16],
+        quota_bytes: 1024,
+        tunnel: false,
     }
 }
 
@@ -274,16 +285,25 @@ fn enrollment_requires_consistent_independent_public_evidence()
         let result = invalid.validate();
         assert!(matches!(result, Err(GovernanceError::Ineligible)));
     }
-    // Both parties must carry the same finding for the content.
+    // Both parties must carry the same finding for the content and the same trust in the
+    // mapping.
     let enrollment = valid.validate()?;
     let conflicting = Classification::reviewed(id, &[FileClass::Image])?;
     host.publish(1, Rules::default())?;
-    let mut request = grant(enrollment, 1, Route::Direct);
-    request.responder.enrollment = review(2, conflicting, &source).validate()?;
-    assert!(matches!(
-        host.issue(request),
-        Err(GovernanceError::ConflictingEvidence)
-    ));
+    for other in [
+        review(2, conflicting, &source),
+        Review {
+            trust: Trust::CommunityAttested,
+            ..valid
+        },
+    ] {
+        let mut request = grant(enrollment, 1, Route::Direct);
+        request.responder.enrollment = other.validate()?;
+        assert!(matches!(
+            host.issue(request),
+            Err(GovernanceError::ConflictingEvidence)
+        ));
+    }
     host.issue(grant(enrollment, 1, Route::Direct))?;
     Ok(())
 }
@@ -894,15 +914,7 @@ fn turning_relaying_off_takes_one_target_for_any_number_of_grants()
     host.publish(1, relay())?;
     let mut tickets = Vec::new();
     for id in 1..=8 {
-        let route = Route::Relay {
-            target: RelayTarget::Rv {
-                rv_id: "rv-1".into(),
-            },
-            instance: [9; 16],
-            quota_bytes: 1024,
-            tunnel: false,
-        };
-        tickets.push(host.issue(grant(host.original, id, route))?);
+        tickets.push(host.issue(grant(host.original, id, rv_route()))?);
     }
     // Other bans leave a single slot.
     let banned = host.publish(2, app_bans(16_383))?;
@@ -1234,19 +1246,19 @@ fn usable_mappings_are_unlimited_and_a_ban_beyond_the_budget_recovers_by_epoch()
     const MAPPINGS: u128 = 20_001;
     let mut host = Community::new()?;
     host.directory = Directory::new(1, 1, usize::try_from(MAPPINGS + 1)?);
-    host.publish(1, Rules::default())?;
+    host.publish(1, linking(&[(1, 2)]))?;
     for id in 1..=MAPPINGS {
         let enrollment = numbered(id)?;
         host.directory.admit(member(enrollment, 1), NOW)?;
         let request = Grant {
             ticket_id: TicketId(id.to_be_bytes()),
-            ..grant(enrollment, 1, Route::Direct)
+            ..between(enrollment, 1, (1, 2))
         };
         host.directory
             .issue(request, "issuer".into(), &host.key, NOW)?;
     }
     // Healthy grants need no targets; only relaying-off is listed.
-    let healthy = publish_at(&mut host, NOW, 2, 1, Rules::default())?;
+    let healthy = publish_at(&mut host, NOW, 2, 1, linking(&[(1, 2)]))?;
     assert_eq!(healthy.entries.len(), 1);
     // Every live grant has its own content, more than one policy can name.
     assert!(matches!(
@@ -1262,6 +1274,8 @@ fn usable_mappings_are_unlimited_and_a_ban_beyond_the_budget_recovers_by_epoch()
         (3, PolicyTarget::GlobalKillSwitch),
         (4, PolicyTarget::AppId(1)),
         (5, PolicyTarget::Peer(PeerId([2; 32]))),
+        // Both endpoints of a direct ticket check the responder's app.
+        (6, PolicyTarget::AppId(2)),
     ] {
         let mut rules = data_ban();
         rules.revoked.insert(cover);
@@ -1270,10 +1284,10 @@ fn usable_mappings_are_unlimited_and_a_ban_beyond_the_budget_recovers_by_epoch()
     }
     // Without the cover, each of those grants needs a target of its own again.
     assert!(matches!(
-        publish_at(&mut host, NOW, 6, 1, Rules::default()),
+        publish_at(&mut host, NOW, 7, 1, Rules::default()),
         Err(GovernanceError::Capacity)
     ));
-    let recovered = publish_at(&mut host, NOW, 6, 6, data_ban())?;
+    let recovered = publish_at(&mut host, NOW, 7, 7, data_ban())?;
     assert_eq!(recovered.entries.len(), 1);
     let fresh = Grant {
         ticket_id: TicketId([0xff; 16]),
@@ -1721,5 +1735,285 @@ fn issuer_alone_decides_on_renewal_and_tunnels() -> Result<(), Box<dyn std::erro
     request.renewable = true;
     let renewable = host.issue(request)?;
     assert_eq!(renewable.payload.flags, TicketFlags::ALLOW_REFRESH);
+    Ok(())
+}
+
+#[test]
+fn a_renewal_keeps_the_trace_id_while_both_tickets_are_live()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let policy = host.publish(1, Rules::default())?;
+    let enrollment = host.original;
+    let renewable = |id| Grant {
+        ticket_id: TicketId([id; 16]),
+        renewable: true,
+        ..grant(enrollment, 1, Route::Direct)
+    };
+    let replaced = host.issue(renewable(1))?;
+    let renewed = host.issue(renewable(2))?;
+    let trace = replaced.payload.audit_trace_id;
+    assert_eq!(renewed.payload.audit_trace_id, trace);
+    for ticket in [&replaced, &renewed] {
+        policy.check_ticket(ticket, NOW)?;
+    }
+    // Every ticket still needs an ID of its own.
+    assert!(matches!(
+        host.issue(renewable(2)),
+        Err(GovernanceError::Duplicate)
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_verified_only_class_denies_community_evidence_but_not_a_verified_mirror()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let verified = host.original;
+    let mirror = http("https://b.example/app.exe", verified.binding().content_id);
+    let community = Review {
+        trust: Trust::CommunityAttested,
+        ..review(2, verified.classification(), &mirror)
+    }
+    .validate()?;
+    let verified_only = |class| Rules {
+        verified_only: [class].into(),
+        ..Rules::default()
+    };
+    // Community evidence is enough for a class that the rule does not name.
+    host.publish(1, verified_only(FileClass::Document))?;
+    let kept = host.issue(grant(verified, 1, Route::Direct))?;
+    let denied = host.issue(grant(community, 2, Route::Direct))?;
+
+    let tightened = host.publish(2, verified_only(FileClass::Executable))?;
+    tightened.check_ticket(&kept, NOW)?;
+    host.issue(grant(verified, 3, Route::Direct))?;
+    assert!(matches!(
+        tightened.check_ticket(&denied, NOW),
+        Err(PolicyError::Revoked {
+            code: AppErrorCode::MappingRevoked,
+            ..
+        })
+    ));
+    assert!(matches!(
+        host.issue(grant(community, 4, Route::Direct)),
+        Err(GovernanceError::Policy(PolicyError::Revoked {
+            code: AppErrorCode::MappingRevoked,
+            ..
+        }))
+    ));
+
+    // Lifting the rule admits the mapping again, but revives no ticket.
+    let lifted = host.publish(3, Rules::default())?;
+    assert!(lifted.check_ticket(&denied, NOW).is_err());
+    let fresh = host.issue(grant(community, 4, Route::Direct))?;
+    lifted.check_ticket(&fresh, NOW)?;
+    Ok(())
+}
+
+/// Rules that link each of these pairs of apps.
+fn linking(pairs: &[(u32, u32)]) -> Rules {
+    Rules {
+        linked_apps: pairs
+            .iter()
+            .filter_map(|&(a, b)| AppLink::new(a, b))
+            .collect(),
+        ..Rules::default()
+    }
+}
+
+/// A direct grant from a user of the first app to a user of the second.
+fn between(enrollment: Enrollment, id: u8, (initiator, responder): (u32, u32)) -> Grant {
+    let mut request = grant(enrollment, id, Route::Direct);
+    request.initiator.app_id = initiator;
+    request.responder.app_id = responder;
+    request
+}
+
+/// What both endpoints check, like `CommunityGuard`. A relay makes only the first check.
+fn check_as_endpoint(receiver: &PolicyState, ticket: &SignedTicket) -> Result<(), PolicyError> {
+    receiver.check_ticket(ticket, NOW)?;
+    let payload = &ticket.payload;
+    receiver.check_member(payload.responder_app_id()?, payload.responder_pk, NOW)
+}
+
+#[test]
+fn users_of_two_apps_meet_only_under_a_published_link() -> Result<(), Box<dyn std::error::Error>> {
+    for (a, b) in [(1, 1), (0, 1), (1, 0)] {
+        assert_eq!(AppLink::new(a, b), None);
+    }
+    for (pairs, linked) in [
+        (&[] as &[(u32, u32)], false),
+        (&[(1, 2)], true),
+        (&[(2, 1)], true),
+        // Links are not transitive.
+        (&[(1, 3), (3, 2)], false),
+    ] {
+        let mut host = Community::new()?;
+        let enrollment = host.original;
+        let receiver = host.publish(1, linking(pairs))?;
+        let request = selection(enrollment);
+        let foreign = Offer {
+            participant: Participant {
+                app_id: 2,
+                ..member(enrollment, 2)
+            },
+            ..offer(enrollment, 2)
+        };
+        let found = host.directory.select(&request, &[foreign], NOW)?;
+        assert_eq!(!found.is_empty(), linked, "{pairs:?}");
+        for (id, apps) in (1..).zip([(1, 2), (2, 1)]) {
+            let issued = host.issue(between(enrollment, id, apps));
+            if !linked {
+                assert!(matches!(issued, Err(GovernanceError::Ineligible)));
+                continue;
+            }
+            let ticket = issued?;
+            receiver.check_ticket(&ticket, NOW)?;
+            let responder = ticket.payload.responder_app_id()?;
+            assert_eq!((ticket.payload.app_id, responder), apps);
+        }
+        // Users of one app never need a link.
+        let same = host.issue(between(enrollment, 3, (2, 2)))?;
+        assert_eq!(same.payload.app_claims, b"");
+        assert_eq!(same.payload.responder_app_id()?, 2);
+    }
+    Ok(())
+}
+
+#[test]
+fn separating_two_apps_revokes_exactly_their_tickets_and_a_new_link_revives_none()
+-> Result<(), Box<dyn std::error::Error>> {
+    let links = |pairs: &[(u32, u32)]| Rules {
+        allow_relay: true,
+        ..linking(pairs)
+    };
+    let linked = || links(&[(1, 2), (1, 3)]);
+    let without = |app_id| Rules {
+        revoked: [PolicyTarget::AppId(app_id)].into(),
+        ..linked()
+    };
+    let pairs = [(1, 2), (2, 1), (1, 3), (1, 1), (2, 2)];
+    for (rules, separated) in [
+        (links(&[(1, 3)]), [true, true, false, false, false]),
+        (without(1), [true, true, true, true, false]),
+        (without(2), [true, true, false, false, true]),
+    ] {
+        let mut host = Community::new()?;
+        host.publish(1, linked())?;
+        let mut tickets = Vec::new();
+        for (id, apps) in (1..).zip(pairs) {
+            let direct = between(host.original, id, apps);
+            let relayed = Grant {
+                route: rv_route(),
+                ..between(host.original, id + 20, apps)
+            };
+            tickets.push((host.issue(direct)?, host.issue(relayed)?));
+        }
+        for receiver in [host.publish(2, rules)?, host.publish(3, linked())?] {
+            for (((direct, relayed), apps), revoked) in tickets.iter().zip(pairs).zip(separated) {
+                let endpoint = check_as_endpoint(&receiver, direct);
+                assert_eq!(endpoint.is_err(), revoked, "direct {apps:?}");
+                // The relay has to refuse as well, but knows only the initiator's app.
+                let relay = receiver.check_ticket(relayed, NOW);
+                assert_eq!(relay.is_err(), revoked, "relayed {apps:?}");
+            }
+        }
+        for (id, apps) in (11..).zip(pairs) {
+            host.issue(between(host.original, id, apps))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_restored_link_does_not_revive_grants_for_receivers_running_behind()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, linking(&[(1, 2)]))?;
+    let ticket = host.issue(between(host.original, 1, (1, 2)))?;
+    let expiry = ticket.payload.expires_at;
+    // The removal has no target for a ticket that expires when it takes effect, but the
+    // next revision is dated earlier and can still meet the ticket alive.
+    let removed = publish_at(&mut host, expiry + 5, 2, 1, Rules::default())?;
+    assert_eq!(removed.entries.len(), 1);
+    let restored = publish_at(&mut host, expiry + 1, 3, 1, linking(&[(1, 2)]))?;
+    let slow = expiry - 2;
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(restored, &host.key.verifying_key(), slow)?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, slow),
+        Err(PolicyError::Revoked { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_banned_app_covers_its_direct_tickets_while_other_separated_ones_spend_a_target_each()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (responder_app, relayed, links, targets) in [
+        // No target names a link, so only the ticket ID tells that it is gone.
+        (u32::MAX, false, &[] as &[(u32, u32)], 3),
+        // Endpoints refuse app 2 by itself, so its direct tickets fit into a full policy.
+        (2, false, &[(1, 2)], 0),
+        // Relays do not see that the responder uses app 2.
+        (2, true, &[(1, 2)], 3),
+    ] {
+        let mut host = Community::new()?;
+        let linked = Rules {
+            allow_relay: true,
+            ..linking(&[(1, responder_app)])
+        };
+        host.publish(1, linked)?;
+        let mut tickets = Vec::new();
+        for id in 1..=3 {
+            let mut request = between(host.original, id, (1, responder_app));
+            if relayed {
+                request.route = rv_route();
+            }
+            tickets.push(host.issue(request)?);
+        }
+        // The banned apps start at 2.
+        let bans = |count| Rules {
+            allow_relay: true,
+            linked_apps: linking(links).linked_apps,
+            ..app_bans(count)
+        };
+        assert!(matches!(
+            host.publish(2, bans(16_385 - targets)),
+            Err(GovernanceError::Capacity)
+        ));
+        let full = host.publish(2, bans(16_384 - targets))?;
+        for ticket in &tickets {
+            assert!(matches!(
+                check_as_endpoint(&full, ticket),
+                Err(PolicyError::Revoked { .. })
+            ));
+            assert!(!relayed || full.check_ticket(ticket, NOW).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_separated_ticket_spends_no_target_if_a_broader_one_covers_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    // The bans below do not include the responder's app.
+    let apps = (1, u32::MAX);
+    host.publish(1, linking(&[apps]))?;
+    for id in 1..=3 {
+        host.issue(between(host.original, id, apps))?;
+    }
+    let mapping_id = host.original.binding().mapping_id;
+    // Relaying-off and the cover take the last two slots.
+    for (sequence, cover) in (2..).zip([
+        PolicyTarget::AppId(1),
+        PolicyTarget::Peer(PeerId([2; 32])),
+        PolicyTarget::Mapping(mapping_id),
+    ]) {
+        let mut rules = app_bans(16_382);
+        rules.revoked.insert(cover);
+        host.publish(sequence, rules)?;
+    }
     Ok(())
 }

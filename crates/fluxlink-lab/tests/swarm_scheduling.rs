@@ -7,25 +7,23 @@ mod network;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::NonZeroU64;
+use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 
-use fluxlink_path::ObservabilitySink;
-use fluxlink_path::native::{NativeSession, NativeStream};
+use fluxlink_path::native::{Content, NativeStream};
 use fluxlink_path::rpk::Identity;
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{
-    ContentId, ObservabilityEvent, ObservabilityEventKind, TransferReceipt,
-};
-use fluxlink_proto::ticket::PeerId;
+use fluxlink_proto::registry::StreamKind;
+use fluxlink_proto::ticket::{ContentBinding, PeerId};
 use fluxlink_xfer::availability::Availability;
-use fluxlink_xfer::stream::{StreamError, fetch_range, serve_partial_range};
+use fluxlink_xfer::stream::StreamError;
 use fluxlink_xfer::swarm::{Exchange, Options, Progress, Swarm, SwarmError};
 use fluxlink_xfer::{
     CHUNK_GROUP_SIZE_BYTES, DownloadTask, PartialSeed, RANGE_REQUEST_WIRE_LEN, RangeRequest,
-    XferError, compute_outboard, encode_validated_range,
+    RootTrust, XferError, compute_outboard, encode_validated_range,
 };
 use network::Network;
 use tokio::sync::Notify;
@@ -44,29 +42,6 @@ const NEVER: Duration = Duration::from_secs(60);
 
 type Asked<'a> = (NativeStream<'a>, RangeRequest);
 
-#[derive(Default)]
-struct Audit(Mutex<Vec<PeerId>>, Mutex<Vec<ContentId>>);
-
-impl ObservabilitySink for Audit {
-    fn emit(&self, event: &ObservabilityEvent) {
-        match event.kind {
-            ObservabilityEventKind::VerificationFailed { peer_id } => {
-                if let Ok(mut peers) = self.0.lock() {
-                    peers.push(peer_id);
-                }
-            }
-            ObservabilityEventKind::LocalDataChanged { content_id } => {
-                if let Ok(mut contents) = self.1.lock() {
-                    contents.push(content_id);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn emit_receipt(&self, _: &TransferReceipt) {}
-}
-
 fn options(groups_per_request: u32, hedge_after: Duration) -> Options {
     Options {
         groups_per_request,
@@ -75,17 +50,25 @@ fn options(groups_per_request: u32, hedge_after: Duration) -> Options {
     }
 }
 
-fn whole(sequence: u64) -> Availability {
+fn window(sequence: u64, groups: Range<u64>) -> Availability {
     Availability {
         sequence,
-        ranges: std::iter::once(0..GROUPS).collect(),
+        ranges: std::iter::once(groups).collect(),
     }
 }
 
-async fn asked(session: &NativeSession) -> TestResult<Asked<'_>> {
-    let mut stream = session.accept_bi().await?;
+fn whole(sequence: u64) -> Availability {
+    window(sequence, 0..GROUPS)
+}
+
+async fn read_request(mut stream: NativeStream<'_>) -> TestResult<Asked<'_>> {
+    assert_eq!(stream.read_kind().await?, Some(StreamKind::Range));
     let wire = stream.read_to_end(RANGE_REQUEST_WIRE_LEN).await?;
     Ok((stream, RangeRequest::decode(&wire)?))
+}
+
+async fn asked<'s>(remote: &Content<'s>) -> TestResult<Asked<'s>> {
+    read_request(remote.accept_bi().await?).await
 }
 
 async fn answer((mut stream, request): Asked<'_>, data: &[u8]) -> TestResult {
@@ -97,22 +80,22 @@ async fn answer((mut stream, request): Asked<'_>, data: &[u8]) -> TestResult {
 }
 
 /// Prove the peer with one reply, then hold every request it has queued since.
-async fn hold_pipeline<'a>(net: &'a NativeSession, data: &[u8]) -> TestResult<Vec<Asked<'a>>> {
-    answer(asked(net).await?, data).await?;
+async fn hold_pipeline<'s>(remote: &Content<'s>, data: &[u8]) -> TestResult<Vec<Asked<'s>>> {
+    answer(asked(remote).await?, data).await?;
     let mut held = Vec::new();
     while held.len() < DEPTH {
-        held.push(asked(net).await?);
+        held.push(asked(remote).await?);
     }
     Ok(held)
 }
 
-/// Free download slots of this process, counted by filling them with requests on
+/// Free download slots of this process, counted by filling them with requests on `link`,
 /// another session, which must not serve them.
-async fn free_slots(net: &Network, name: &str) -> TestResult<usize> {
+async fn free_slots(net: &Network, link: &Exchange<'_>, name: &str) -> TestResult<usize> {
     let mut task = net.files.task(name, &net.a.watch, net.binding)?;
     let mut started = Vec::new();
     loop {
-        let mut fetch = Box::pin(fetch_range(&net.a.session, task.begin_range(0, 1)?));
+        let mut fetch = Box::pin(link.fetch(task.begin_range(0, 1)?));
         match poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx))).await {
             Poll::Pending => started.push(fetch),
             Poll::Ready(Err(StreamError::Busy)) => return Ok(started.len()),
@@ -135,6 +118,29 @@ async fn stocked<'a>(
     task.commit_origin(&lease, block.revision, &block.data, index.as_ref())?;
     let seed = Arc::new(task.partial_seed(index)?);
     Ok((task, seed))
+}
+
+/// How an ended seed fails. Hosts serve in a loop, so the call has to wait for a stream, and
+/// the peer has to get an answer to it.
+async fn refusal(
+    downloader: &Exchange<'_>,
+    uploader: &Exchange<'_>,
+    seed: &Arc<PartialSeed<'_>>,
+    copy: &mut DownloadTask<'_>,
+) -> TestResult<StreamError> {
+    let mut serving = Box::pin(uploader.serve(Arc::clone(seed)));
+    let early = poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx).is_ready())).await;
+    assert!(!early, "an ended seed did not wait for a stream");
+    let lease = copy.begin_range(0, 1)?;
+    let (served, reply) = timeout(LIMIT, async {
+        tokio::join!(serving, downloader.fetch(lease))
+    })
+    .await?;
+    assert!(matches!(
+        reply,
+        Err(StreamError::RemoteReset(AppErrorCode::Unavailable))
+    ));
+    Ok(served.err().ok_or("an ended seed served a range")?)
 }
 
 /// Let the coordinator open every request it wants, without waiting for a reply.
@@ -183,15 +189,15 @@ async fn finish_from_origin<'s>(
 async fn one_peer_answers_queued_requests_out_of_order() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
     let upload = async {
         // Nothing is answered until all four are open, so a coordinator that waits
         // for each reply cannot get past this point.
-        let mut held = hold_pipeline(&net.b.session, &data).await?;
+        let mut held = hold_pipeline(&remote, &data).await?;
         let mut starts: Vec<_> = held
             .iter()
             .map(|(_, request)| request.start_group)
@@ -203,7 +209,7 @@ async fn one_peer_answers_queued_requests_out_of_order() -> TestResult {
             answer(last, &data).await?;
         }
         for _ in 1 + DEPTH..usize::try_from(GROUPS)? {
-            answer(asked(&net.b.session).await?, &data).await?;
+            answer(asked(&remote).await?, &data).await?;
         }
         TestResult::Ok(())
     };
@@ -311,8 +317,8 @@ async fn queued_requests_share_an_injected_round_trip() -> TestResult {
     const ROUND_TRIP: Duration = Duration::from_millis(100);
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
@@ -322,14 +328,13 @@ async fn queued_requests_share_an_injected_round_trip() -> TestResult {
         loop {
             let due = waiting.front().map(|&(due, _)| due);
             tokio::select! {
-                stream = net.b.session.accept_bi() => {
+                stream = remote.accept_bi() => {
                     waiting.push_back((Instant::now() + ROUND_TRIP, stream?));
                     peak = waiting.len().max(peak);
                 }
                 () = sleep_until(due.unwrap_or_else(Instant::now)), if due.is_some() => {
-                    let (_, mut stream) = waiting.pop_front().ok_or("no request")?;
-                    let wire = stream.read_to_end(RANGE_REQUEST_WIRE_LEN).await?;
-                    answer((stream, RangeRequest::decode(&wire)?), &data).await?;
+                    let (_, stream) = waiting.pop_front().ok_or("no request")?;
+                    answer(read_request(stream).await?, &data).await?;
                 }
             }
         }
@@ -356,15 +361,15 @@ async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestRes
     let other = Network::with_responder([43; 32]).await?;
     let (_task, seed) = stocked(&net, "stock", &net.a).await?;
     let (_other_task, other_seed) = stocked(&other, "stock", &other.a).await?;
-    // One byte opens the stream. The rest of the request never comes.
+    let uploader = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    // The type byte opens the stream. The request never comes.
     let mut stalled = Vec::new();
     for _ in 0..UPLOADS {
-        let mut stream = net.b.session.open_bi().await?;
-        stream.write_bytes(vec![1].into()).await?;
-        stalled.push(stream);
+        stalled.push(remote.open_bi(StreamKind::Range, &[]).await?);
     }
     let mut uploads: Vec<_> = (0..UPLOADS)
-        .map(|_| Box::pin(serve_partial_range(&net.a.session, Arc::clone(&seed))))
+        .map(|_| Box::pin(uploader.serve(Arc::clone(&seed))))
         .collect();
     let mut refused = 0;
     let settled = poll_fn(|cx| {
@@ -384,13 +389,15 @@ async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestRes
     timeout(LIMIT, settled).await?;
     assert_eq!(uploads.len(), RESERVED);
 
+    let downloader = Exchange::new(&other.b.session)?;
+    let sender = Exchange::new(&other.a.session)?;
     let mut task = other.files.task("copy", &other.b.watch, other.binding)?;
-    let mut exchange = async || -> TestResult {
+    let mut transfer = async || -> TestResult {
         let lease = task.begin_range(0, 1)?;
         let (_reply, _served) = timeout(LIMIT, async {
             tokio::try_join!(
-                fetch_range(&other.b.session, lease),
-                serve_partial_range(&other.a.session, Arc::clone(&other_seed))
+                downloader.fetch(lease),
+                sender.serve(Arc::clone(&other_seed))
             )
         })
         .await??;
@@ -398,7 +405,7 @@ async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestRes
     };
     // More than all slots, so a finished upload that kept its slot would show.
     for _ in 0..=UPLOADS {
-        exchange().await?;
+        transfer().await?;
     }
     Ok(())
 }
@@ -407,8 +414,8 @@ async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestRes
 async fn a_changed_staged_file_is_reported_to_the_host_once() -> TestResult {
     let net = Network::new().await?;
     let (_task, seed) = stocked(&net, "stock", &net.b).await?;
-    let audit = Audit::default();
-    let uploader = Exchange::new(&net.b.session, &audit)?;
+    let downloader = Exchange::new(&net.a.session)?;
+    let uploader = Exchange::new(&net.b.session)?;
     let mut copy = net.files.task("copy", &net.a.watch, net.binding)?;
     let part = net.files.0.join("stock.part");
     let mut bytes = std::fs::read(&part)?;
@@ -416,10 +423,7 @@ async fn a_changed_staged_file_is_reported_to_the_host_once() -> TestResult {
     std::fs::write(&part, bytes)?;
     let lease = copy.begin_range(0, 1)?;
     let (reply, served) = timeout(LIMIT, async {
-        tokio::join!(
-            fetch_range(&net.a.session, lease),
-            uploader.serve(Arc::clone(&seed))
-        )
+        tokio::join!(downloader.fetch(lease), uploader.serve(Arc::clone(&seed)))
     })
     .await?;
     assert!(matches!(
@@ -430,14 +434,54 @@ async fn a_changed_staged_file_is_reported_to_the_host_once() -> TestResult {
         reply,
         Err(StreamError::RemoteReset(AppErrorCode::LocalDataChanged))
     ));
-    // The stopped seed fails again without waiting for a request.
-    let again = timeout(LIMIT, uploader.serve(seed)).await?;
-    assert!(matches!(
-        again,
-        Err(StreamError::Xfer(XferError::LocalDataChanged))
-    ));
-    let reported = audit.1.lock().map_err(|_| "poisoned")?;
+    let again = refusal(&downloader, &uploader, &seed, &mut copy).await?;
+    assert!(
+        matches!(again, StreamError::Xfer(XferError::LocalDataChanged)),
+        "{again:?}"
+    );
+    let reported = net.audit.changed.lock().map_err(|_| "poisoned")?;
     assert_eq!(*reported, [net.binding.content_id]);
+    Ok(())
+}
+
+/// A host may go on serving the seed of a download that has just ended, whichever way.
+#[tokio::test]
+async fn an_ended_seed_refuses_a_stream_before_it_fails() -> TestResult {
+    let net = Network::new().await?;
+    let downloader = Exchange::new(&net.a.session)?;
+    let uploader = Exchange::new(&net.b.session)?;
+    let mut copy = net.files.task("copy", &net.a.watch, net.binding)?;
+
+    let (mut complete, seed) = stocked(&net, "complete", &net.b).await?;
+    complete.publish()?;
+    let error = refusal(&downloader, &uploader, &seed, &mut copy).await?;
+    assert!(
+        matches!(error, StreamError::Xfer(XferError::Published)),
+        "{error:?}"
+    );
+
+    let (_, index) = compute_outboard(&net.files.read("origin")?)?;
+    let index = Arc::new(index);
+    let mut wrong =
+        net.files
+            .task_with(RootTrust::Community, "wrong", &net.b.watch, net.binding)?;
+    let seed = Arc::new(wrong.partial_seed(Arc::clone(&index))?);
+    let lease = wrong.begin_range(0, 1)?;
+    let block = net.files.origin(*lease.request(), Duration::ZERO).await?;
+    let mut real = block.data.to_vec();
+    *real.first_mut().ok_or("empty group")? ^= 1;
+    assert!(matches!(
+        wrong.commit_origin(&lease, block.revision, &real, index.as_ref()),
+        Err(XferError::RootContradicted)
+    ));
+    let error = refusal(&downloader, &uploader, &seed, &mut copy).await?;
+    assert!(
+        matches!(error, StreamError::Xfer(XferError::RootContradicted)),
+        "{error:?}"
+    );
+    // Neither error ended the session.
+    net.a.session.ticket()?;
+    net.b.session.ticket()?;
     Ok(())
 }
 
@@ -453,9 +497,9 @@ async fn a_serial_uploader_serves_a_pipeline_without_failures() -> TestResult {
     let block = net.files.origin(*lease.request(), Duration::ZERO).await?;
     b.commit_origin(&lease, block.revision, &block.data, index.as_ref())?;
     let seed = Arc::new(b.partial_seed(Arc::clone(&index))?);
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
-    let uploader = Exchange::new(&net.b.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let uploader = Exchange::new(&net.b.session)?;
+    let probing = Exchange::new(&probe.a.session)?;
     let mut a = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut a, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
@@ -468,7 +512,7 @@ async fn a_serial_uploader_serves_a_pipeline_without_failures() -> TestResult {
     let progress = first.ok_or("no response")?.commit(index.as_ref())?;
     assert!(matches!(progress, Progress::Committed(_)));
     fill(&mut swarm).await?;
-    assert_eq!(free_slots(&probe, "probe").await?, SLOTS - DEPTH);
+    assert_eq!(free_slots(&probe, &probing, "probe").await?, SLOTS - DEPTH);
     let upload = async {
         for _ in 1..GROUPS {
             uploader.serve(Arc::clone(&seed)).await?;
@@ -496,23 +540,23 @@ async fn a_serial_uploader_serves_a_pipeline_without_failures() -> TestResult {
 async fn refused_queued_requests_shrink_the_pipeline_without_a_failure() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     // A single window: a refusal that dropped the hint would end the transfer here.
     swarm.offer(&link, whole(0))?;
     let upload = async {
-        let mut held = hold_pipeline(&net.b.session, &data).await?;
+        let mut held = hold_pipeline(&remote, &data).await?;
         for (mut stream, _) in held.drain(1..) {
             stream.reset(AppErrorCode::Unavailable)?;
         }
         answer(held.pop().ok_or("no request")?, &data).await?;
         loop {
-            let one = asked(&net.b.session).await?;
+            let one = asked(&remote).await?;
             // The peer has one upload slot. It has to be enough from now on.
             let second = poll_fn(|cx| {
-                let extra = std::pin::pin!(net.b.session.accept_bi());
+                let extra = std::pin::pin!(remote.accept_bi());
                 Poll::Ready(extra.poll(cx).is_ready())
             });
             assert!(!second.await, "asked for more than the peer accepts");
@@ -552,14 +596,14 @@ async fn a_slow_local_write_does_not_turn_refusals_into_a_failure() -> TestResul
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
     let (_, index) = compute_outboard(&data)?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
     let writing = Notify::new();
     let upload = async {
-        let mut held = hold_pipeline(&net.b.session, &data).await?;
+        let mut held = hold_pipeline(&remote, &data).await?;
         let queued = held.split_off(1);
         answer(held.pop().ok_or("no request")?, &data).await?;
         writing.notified().await;
@@ -567,7 +611,7 @@ async fn a_slow_local_write_does_not_turn_refusals_into_a_failure() -> TestResul
             stream.reset(AppErrorCode::Unavailable)?;
         }
         loop {
-            answer(asked(&net.b.session).await?, &data).await?;
+            answer(asked(&remote).await?, &data).await?;
         }
     };
     let mut refusals = 0;
@@ -603,18 +647,19 @@ async fn a_refusal_right_after_a_lost_race_is_not_a_failure() -> TestResult {
     let net = Network::new().await?;
     let rival = Network::with_responder([43; 32]).await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
-    let other = Exchange::new(&rival.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let other = Exchange::new(&rival.a.session)?;
+    let remote = net.b.session.content()?;
+    let other_remote = rival.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(2, Duration::from_millis(20)))?;
     swarm.offer(&link, whole(0))?;
     // Two groups each: one reply proves the peer, three more requests claim the rest.
     let holding = async {
-        answer(asked(&net.b.session).await?, &data).await?;
+        answer(asked(&remote).await?, &data).await?;
         let mut held = Vec::new();
         while held.len() < 3 {
-            held.push(asked(&net.b.session).await?);
+            held.push(asked(&remote).await?);
         }
         TestResult::Ok(held)
     };
@@ -636,7 +681,7 @@ async fn a_refusal_right_after_a_lost_race_is_not_a_failure() -> TestResult {
         },
     )?;
     let upload = async {
-        let raced = asked(&rival.b.session).await?;
+        let raced = asked(&other_remote).await?;
         assert_eq!(raced.1, contested.1);
         sleep(Duration::from_millis(2500)).await;
         answer(raced, &data).await?;
@@ -645,7 +690,7 @@ async fn a_refusal_right_after_a_lost_race_is_not_a_failure() -> TestResult {
             stream.reset(AppErrorCode::Unavailable)?;
         }
         loop {
-            answer(asked(&net.b.session).await?, &data).await?;
+            answer(asked(&remote).await?, &data).await?;
         }
     };
     let mut refusals = 0;
@@ -672,13 +717,13 @@ async fn a_refusal_right_after_a_lost_race_is_not_a_failure() -> TestResult {
 async fn refusals_after_a_long_hold_are_one_failure() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
     let upload = async {
-        let held = hold_pipeline(&net.b.session, &data).await?;
+        let held = hold_pipeline(&remote, &data).await?;
         // Much longer than a peer without a free upload slot needs to say so.
         sleep(Duration::from_millis(2500)).await;
         for (mut stream, _) in held {
@@ -701,6 +746,164 @@ async fn refusals_after_a_long_hold_are_one_failure() -> TestResult {
     timeout(LIMIT, finish_from_origin(&mut swarm, &net.files, &data)).await?
 }
 
+/// The community evidence is wrong in two groups. The peer delivers one of them before the
+/// origin contradicts the other, and the file must be the origin's in both.
+#[tokio::test]
+async fn a_wrong_community_root_ends_in_the_origin_file() -> TestResult {
+    /// Groups that the peer delivers first.
+    const HELD: u64 = 4;
+    let net = Network::new().await?;
+    let named = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&named)?;
+    let mut real = named.clone();
+    let groups = real.chunks_mut(usize::try_from(CHUNK_GROUP_SIZE_BYTES)?);
+    for (_, group) in groups.enumerate().filter(|(at, _)| matches!(at, 1 | 6)) {
+        *group.first_mut().ok_or("empty group")? ^= 1;
+    }
+    std::fs::write(net.files.0.join("origin"), &real)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    let mut task = net
+        .files
+        .task_with(RootTrust::Community, "a", &net.a.watch, net.binding)?;
+    let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
+    swarm.offer(&link, window(0, 0..HELD))?;
+    let upload = async {
+        for _ in 0..HELD {
+            answer(asked(&remote).await?, &named).await?;
+        }
+        TestResult::Ok(())
+    };
+    let commits = async {
+        for _ in 0..HELD {
+            let item = swarm.next_peer().await?.ok_or("nothing to commit")?;
+            assert!(matches!(item.commit(&index)?, Progress::Committed(_)));
+        }
+        TestResult::Ok(())
+    };
+    timeout(LIMIT, async { tokio::try_join!(upload, commits) }).await??;
+    let mut contradictions = 0;
+    let mut origin = |request| net.files.origin(request, Duration::ZERO);
+    while let Some(item) = timeout(LIMIT, swarm.next(&mut origin)).await?? {
+        match item.commit(&index)? {
+            Progress::Committed(_) => {}
+            Progress::RootContradicted => contradictions += 1,
+            Progress::Retry { error, .. } => return Err(error.into()),
+        }
+    }
+    assert_eq!(contradictions, 1);
+    // Every byte of the file now counts as the origin's, and the peer did nothing wrong.
+    let done = swarm.contribution();
+    assert_eq!((done.direct_bytes, done.peer_failures), (0, 0));
+    assert_eq!(done.origin_bytes, net.binding.content_id.total_bytes);
+    assert!(net.audit.bad_proofs.lock().map_err(|_| "audit")?.is_empty());
+    assert_eq!(swarm.peer_limit(), 0);
+    assert!(matches!(
+        swarm.offer(&link, whole(1)),
+        Err(SwarmError::Offer)
+    ));
+    drop(swarm);
+    task.publish()?;
+    assert!(net.files.read("a")? == real);
+    Ok(())
+}
+
+/// Datagrams are hints. One that is old or cannot be read says nothing about the next one,
+/// however many of them arrive.
+#[tokio::test]
+async fn stale_and_unreadable_windows_do_not_end_the_listener() -> TestResult {
+    let net = Network::new().await?;
+    let data = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    let mut task = net.files.task("a", &net.a.watch, net.binding)?;
+    let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
+    swarm.follow(&link)?;
+    let upload = async {
+        remote.send_datagram(window(7, 0..1).encode(net.binding)?)?;
+        answer(asked(&remote).await?, &data).await?;
+        // Only this one offers group 1, so a request for it would prove that it counted.
+        remote.send_datagram(window(6, 1..2).encode(net.binding)?)?;
+        let other = ContentBinding {
+            mapping_id: [42; 16],
+            ..net.binding
+        };
+        let foreign = window(9, 1..2).encode(other)?;
+        let short = window(9, 1..2).encode(net.binding)?.split_off(1);
+        // More than one call of the listener skips.
+        for _ in 0..20 {
+            remote.send_datagram(foreign.clone())?;
+            remote.send_datagram(short.clone())?;
+        }
+        remote.send_datagram(window(8, 2..GROUPS).encode(net.binding)?)?;
+        let mut starts = Vec::new();
+        for _ in 2..GROUPS {
+            let request = asked(&remote).await?;
+            starts.push(request.1.start_group);
+            answer(request, &data).await?;
+        }
+        TestResult::Ok(starts)
+    };
+    let commits = async {
+        for _ in 1..GROUPS {
+            let item = swarm.next_peer().await?.ok_or("nothing to commit")?;
+            assert!(matches!(item.commit(&index)?, Progress::Committed(_)));
+        }
+        TestResult::Ok(())
+    };
+    let (mut starts, ()) = timeout(LIMIT, async { tokio::try_join!(upload, commits) }).await??;
+    starts.sort_unstable();
+    assert!(starts.into_iter().eq(2..GROUPS));
+    Ok(())
+}
+
+/// Nobody is at fault when a peer does not implement range streams. The task goes on without
+/// it, and the session stays open for whatever else the peer supports.
+#[tokio::test]
+async fn an_unsupported_source_is_dropped_without_a_failure() -> TestResult {
+    let net = Network::new().await?;
+    let data = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    let mut task = net.files.task("a", &net.a.watch, net.binding)?;
+    let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
+    swarm.offer(&link, whole(0))?;
+    let refusal = async {
+        let (mut stream, _) = asked(&remote).await?;
+        stream.reset(AppErrorCode::Unsupported)?;
+        TestResult::Ok(())
+    };
+    let (failure, ()) = timeout(LIMIT, async {
+        tokio::try_join!(pull(&mut swarm, &data), refusal)
+    })
+    .await??;
+    let (peer, error) = failure.ok_or("the refusal was not reported")?;
+    assert_eq!(peer, link.remote());
+    assert!(matches!(
+        error,
+        StreamError::RemoteReset(AppErrorCode::Unsupported)
+    ));
+    // Its stale hint is gone, and a fresh one does not bring it back.
+    assert!(matches!(swarm.next_peer().await, Err(SwarmError::NoSource)));
+    assert!(matches!(
+        swarm.offer(&link, whole(1)),
+        Err(SwarmError::Offer)
+    ));
+    let mut origin = |request| net.files.origin(request, Duration::ZERO);
+    while let Some(item) = timeout(LIMIT, swarm.next(&mut origin)).await?? {
+        assert!(matches!(item.commit(&index)?, Progress::Committed(_)));
+    }
+    let done = swarm.contribution();
+    assert_eq!((done.direct_bytes, done.peer_failures), (0, 0));
+    assert_eq!(done.origin_bytes, net.binding.content_id.total_bytes);
+    assert!(net.audit.bad_proofs.lock().map_err(|_| "audit")?.is_empty());
+    net.a.session.ticket()?;
+    net.b.session.ticket()?;
+    Ok(())
+}
+
 /// The expected completion time counts what the peer delivered since a request was
 /// opened. Counting earlier bytes as well would delay the race for the last range.
 #[tokio::test]
@@ -709,9 +912,10 @@ async fn a_stalled_last_request_is_late_after_its_own_queue() -> TestResult {
     let net = Network::new().await?;
     let other = Network::with_responder([43; 32]).await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let holder = Exchange::new(&net.a.session, &audit)?;
-    let spare = Exchange::new(&other.a.session, &audit)?;
+    let holder = Exchange::new(&net.a.session)?;
+    let spare = Exchange::new(&other.a.session)?;
+    let remote = net.b.session.content()?;
+    let spare_remote = other.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, Duration::from_millis(20)))?;
     swarm.offer(&holder, whole(0))?;
@@ -719,11 +923,11 @@ async fn a_stalled_last_request_is_late_after_its_own_queue() -> TestResult {
     let start = Instant::now();
     let served = async {
         for _ in 1..GROUPS {
-            let one = asked(&net.b.session).await?;
+            let one = asked(&remote).await?;
             sleep(SERVICE).await;
             answer(one, &data).await?;
         }
-        asked(&net.b.session).await
+        asked(&remote).await
     };
     let commits = async {
         for _ in 1..GROUPS {
@@ -741,7 +945,7 @@ async fn a_stalled_last_request_is_late_after_its_own_queue() -> TestResult {
     let raced = timeout(LIMIT, async {
         tokio::select! {
             _ = pull(&mut swarm, &data) => Err("the race ended early".into()),
-            raced = asked(&other.b.session) => raced,
+            raced = asked(&spare_remote) => raced,
         }
     })
     .await??;
@@ -755,14 +959,14 @@ async fn a_stalled_last_request_is_late_after_its_own_queue() -> TestResult {
 async fn a_lost_session_ends_its_whole_pipeline_as_one_failure() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
     let departing = async {
-        let held = hold_pipeline(&net.b.session, &data).await?;
-        drop(held);
+        let remote = net.b.session.content()?;
+        let held = hold_pipeline(&remote, &data).await?;
+        drop((held, remote));
         drop(net.b);
         TestResult::Ok(())
     };
@@ -788,13 +992,13 @@ async fn a_lost_session_ends_its_whole_pipeline_as_one_failure() -> TestResult {
 async fn a_bad_proof_ends_the_whole_pipeline_and_is_reported_once() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
     let corrupt = async {
-        let mut held = hold_pipeline(&net.b.session, &data).await?;
+        let mut held = hold_pipeline(&remote, &data).await?;
         let (mut stream, request) = held.pop().ok_or("no request")?;
         let (_, index) = compute_outboard(&data)?;
         let mut reply = encode_validated_range(&data, &index, &request)?.to_vec();
@@ -817,7 +1021,7 @@ async fn a_bad_proof_ends_the_whole_pipeline_and_is_reported_once() -> TestResul
     timeout(LIMIT, finish_from_origin(&mut swarm, &net.files, &data)).await??;
     assert_eq!(held.len(), DEPTH - 1);
     assert_eq!(
-        audit.0.lock().map_err(|_| "audit")?.as_slice(),
+        net.audit.bad_proofs.lock().map_err(|_| "audit")?.as_slice(),
         &[link.remote()]
     );
     Ok(())
@@ -828,26 +1032,27 @@ async fn a_revocation_stops_every_queued_request() -> TestResult {
     let net = Network::new().await?;
     let probe = Network::with_responder([43; 32]).await?;
     let data = net.files.read("origin")?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    let probing = Exchange::new(&probe.a.session)?;
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
     swarm.offer(&link, whole(0))?;
     let held = timeout(LIMIT, async {
         tokio::select! {
             _ = pull(&mut swarm, &data) => Err("the download ended early".into()),
-            held = hold_pipeline(&net.b.session, &data) => held,
+            held = hold_pipeline(&remote, &data) => held,
         }
     })
     .await??;
-    assert_eq!(free_slots(&probe, "before").await?, SLOTS - DEPTH);
+    assert_eq!(free_slots(&probe, &probing, "before").await?, SLOTS - DEPTH);
     net.set_script_rule(2, true)?;
     assert!(matches!(
         timeout(LIMIT, swarm.next_peer()).await?,
         Err(SwarmError::Task(XferError::ContentRevoked))
     ));
     // The coordinator still exists, but none of its requests does.
-    assert_eq!(free_slots(&probe, "after").await?, SLOTS);
+    assert_eq!(free_slots(&probe, &probing, "after").await?, SLOTS);
     assert_eq!(swarm.contribution().direct_bytes, CHUNK_GROUP_SIZE_BYTES);
     assert!(net.b.session.ticket().is_err());
     drop(held);
@@ -870,9 +1075,10 @@ async fn a_resetting_peer_yields_the_range_to_a_healthy_one() -> TestResult {
     let flaky = Network::with_responder(low).await?;
     let healthy = Network::with_responder(high).await?;
     let data = healthy.files.read("origin")?;
-    let audit = Audit::default();
-    let bad = Exchange::new(&flaky.a.session, &audit)?;
-    let good = Exchange::new(&healthy.a.session, &audit)?;
+    let bad = Exchange::new(&flaky.a.session)?;
+    let good = Exchange::new(&healthy.a.session)?;
+    let refusing = flaky.b.session.content()?;
+    let serving = healthy.b.session.content()?;
     assert!(bad.remote() < good.remote());
     let mut task = healthy.files.task("a", &healthy.a.watch, healthy.binding)?;
     let mut swarm = Swarm::new(&mut task, options(8, NEVER))?;
@@ -880,13 +1086,13 @@ async fn a_resetting_peer_yields_the_range_to_a_healthy_one() -> TestResult {
     swarm.offer(&good, whole(0))?;
     let resets = async {
         loop {
-            let (mut stream, _) = asked(&flaky.b.session).await?;
+            let (mut stream, _) = asked(&refusing).await?;
             stream.reset(AppErrorCode::Unavailable)?;
         }
     };
     let replies = async {
         loop {
-            answer(asked(&healthy.b.session).await?, &data).await?;
+            answer(asked(&serving).await?, &data).await?;
         }
     };
     let download = async {
@@ -923,8 +1129,8 @@ async fn touching_window_pieces_can_race_the_last_origin_range() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
     let (id, index) = compute_outboard(&data)?;
-    let audit = Audit::default();
-    let link = Exchange::new(&net.a.session, &audit)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
     let started = Notify::new();
     let mut task = net.files.task("a", &net.a.watch, net.binding)?;
     let mut swarm = Swarm::new(&mut task, options(8, NEVER))?;
@@ -948,7 +1154,7 @@ async fn touching_window_pieces_can_race_the_last_origin_range() -> TestResult {
         },
     )?;
     let upload = async {
-        let one = asked(&net.b.session).await?;
+        let one = asked(&remote).await?;
         assert_eq!(one.1.byte_range()?, 0..id.total_bytes);
         answer(one, &data).await
     };
@@ -971,17 +1177,19 @@ async fn race(challenger_wins: bool) -> TestResult {
     let spare = Network::with_responder([47; 32]).await?;
     let data = holder.files.read("origin")?;
     let total = holder.binding.content_id.total_bytes;
-    let audit = Audit::default();
-    let first = Exchange::new(&holder.a.session, &audit)?;
-    let second = Exchange::new(&challenger.a.session, &audit)?;
-    let third = Exchange::new(&spare.a.session, &audit)?;
+    let first = Exchange::new(&holder.a.session)?;
+    let second = Exchange::new(&challenger.a.session)?;
+    let third = Exchange::new(&spare.a.session)?;
+    let holding = holder.b.session.content()?;
+    let challenging = challenger.b.session.content()?;
+    let idle = spare.b.session.content()?;
     let mut task = holder.files.task("a", &holder.a.watch, holder.binding)?;
     let mut swarm = Swarm::new(&mut task, options(8, Duration::from_millis(20)))?;
     swarm.offer(&first, whole(0))?;
     let held = timeout(LIMIT, async {
         tokio::select! {
             _ = pull(&mut swarm, &data) => Err("the holder did not stall".into()),
-            held = asked(&holder.b.session) => held,
+            held = asked(&holding) => held,
         }
     })
     .await??;
@@ -989,7 +1197,7 @@ async fn race(challenger_wins: bool) -> TestResult {
     let raced = timeout(LIMIT, async {
         tokio::select! {
             _ = pull(&mut swarm, &data) => Err("the race ended early".into()),
-            raced = asked(&challenger.b.session) => raced,
+            raced = asked(&challenging) => raced,
         }
     })
     .await??;
@@ -999,7 +1207,7 @@ async fn race(challenger_wins: bool) -> TestResult {
     timeout(LIMIT, async {
         tokio::select! {
             _ = pull(&mut swarm, &data) => Err("the race ended early"),
-            _ = asked(&spare.b.session) => Err("a third copy was requested"),
+            _ = asked(&idle) => Err("a third copy was requested"),
             () = sleep(Duration::from_millis(200)) => Ok(()),
         }
     })
@@ -1054,10 +1262,9 @@ async fn a_downlink_target_limits_the_peers_of_a_task() -> TestResult {
     for seed in 60..69 {
         nets.push(Network::with_responder([seed; 32]).await?);
     }
-    let audit = Audit::default();
     let links = nets
         .iter()
-        .map(|net| Exchange::new(&net.a.session, &audit))
+        .map(|net| Exchange::new(&net.a.session))
         .collect::<Result<Vec<_>, _>>()?;
     let net = nets.first().ok_or("no network")?;
     let (ninth, eight) = links.split_last().ok_or("no peer")?;
@@ -1097,8 +1304,9 @@ async fn a_downlink_target_limits_the_peers_of_a_task() -> TestResult {
         ));
         // The first sample shows that eight peers cannot reach the target.
         let second = nets.get(1).ok_or("no second network")?;
+        let remote = second.b.session.content()?;
         fill(&mut swarm).await?;
-        answer(timeout(LIMIT, asked(&second.b.session)).await??, &data).await?;
+        answer(timeout(LIMIT, asked(&remote)).await??, &data).await?;
         let item = timeout(LIMIT, swarm.next_peer()).await??;
         let progress = item.ok_or("no response")?.commit(&index)?;
         assert!(matches!(progress, Progress::Committed(_)));
@@ -1118,29 +1326,29 @@ async fn queued_requests_cannot_starve_another_task() -> TestResult {
     let probe = Network::with_responder([43; 32]).await?;
     let data = net.files.read("origin")?;
     let (_, index) = compute_outboard(&data)?;
-    let audit = Audit::default();
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    let probing = Exchange::new(&probe.a.session)?;
     // Slots are shared by the process, so one peer in each of sixteen tasks competes
     // like sixteen peers of one task. The fixture file is too small for the latter.
-    let mut links = Vec::new();
     let mut tasks = Vec::new();
     for id in 0..PEERS {
-        links.push(Exchange::new(&net.a.session, &audit)?);
         tasks.push(
             net.files
                 .task(&format!("t{id}"), &net.a.watch, net.binding)?,
         );
     }
     let mut swarms = Vec::new();
-    for (task, link) in tasks.iter_mut().zip(&links) {
+    for task in &mut tasks {
         let mut swarm = Swarm::new(task, options(1, NEVER))?;
-        swarm.offer(link, whole(0))?;
+        swarm.offer(&link, whole(0))?;
         fill(&mut swarm).await?;
         swarms.push(swarm);
     }
     // Each peer proves its rate while the others hold their first request.
     let mut first = VecDeque::new();
     while first.len() < PEERS {
-        first.push_back(timeout(LIMIT, asked(&net.b.session)).await??);
+        first.push_back(timeout(LIMIT, asked(&remote)).await??);
     }
     for swarm in &mut swarms {
         answer(first.pop_front().ok_or("no request")?, &data).await?;
@@ -1149,26 +1357,25 @@ async fn queued_requests_cannot_starve_another_task() -> TestResult {
         assert!(matches!(progress, Progress::Committed(_)));
         fill(swarm).await?;
     }
-    assert_eq!(free_slots(&probe, "probe").await?, RESERVED);
+    assert_eq!(free_slots(&probe, &probing, "probe").await?, RESERVED);
 
     // Other sources take the remaining slots. The joining task has to wait.
     let mut other = probe.files.task("other", &probe.a.watch, probe.binding)?;
     let mut started = Vec::new();
     while started.len() < RESERVED {
         let lease = other.begin_range(0, 1)?;
-        let mut fetch = Box::pin(fetch_range(&probe.a.session, lease));
+        let mut fetch = Box::pin(probing.fetch(lease));
         assert!(poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx).is_pending())).await);
         started.push(fetch);
     }
-    let late = Exchange::new(&net.a.session, &audit)?;
     let mut task = net.files.task("late", &net.a.watch, net.binding)?;
     let mut joining = Swarm::new(&mut task, options(1, NEVER))?;
-    joining.offer(&late, whole(0))?;
+    joining.offer(&link, whole(0))?;
     fill(&mut joining).await?;
 
     // One request of a full pipeline ends. Its owner has every chance to refill first.
     let owner = swarms.first_mut().ok_or("no task")?;
-    let one = timeout(LIMIT, asked(&net.b.session)).await??;
+    let one = timeout(LIMIT, asked(&remote)).await??;
     answer(one, &data).await?;
     let item = timeout(LIMIT, owner.next_peer()).await??;
     let progress = item.ok_or("no response")?.commit(&index)?;
@@ -1176,7 +1383,7 @@ async fn queued_requests_cannot_starve_another_task() -> TestResult {
     fill(owner).await?;
     let replies = async {
         loop {
-            answer(asked(&net.b.session).await?, &data).await?;
+            answer(asked(&remote).await?, &data).await?;
         }
     };
     let failure = timeout(LIMIT, async {

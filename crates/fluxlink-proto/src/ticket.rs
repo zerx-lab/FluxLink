@@ -7,12 +7,17 @@ use crate::codec::{
     bounded_count, ensure_exhausted, put_len_prefixed, take, take_array, take_domain, take_i64,
     take_len_prefixed, take_str, take_u8, take_u16, take_u32, take_u64,
 };
-use crate::control::{CONTENT_ID_WIRE_LEN, ContentId};
+use crate::control::{CONTENT_ID_WIRE_LEN, ContentId, MAX_CONTENT_BYTES};
+use crate::registry::AppScope;
 
 use crate::ProtoError;
 
 pub const PROTOCOL_VERSION: u8 = 2;
+/// Longest encoded ticket, including its signature.
+pub const MAX_TICKET_BYTES: usize = 16 * 1024;
 const TICKET_SIGN_DOMAIN: &[u8] = b"fluxlink-ticket-v2";
+/// Starts the P2SP claims that name the responder's app, a big-endian `u32`.
+const RESPONDER_APP_CLAIM: u8 = 0x01;
 
 /// Signed governance keys independent of the host's private claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,8 +128,12 @@ pub struct TicketPayload {
     /// Unique ticket identifier for bounded replay/quota ledger tracking.
     pub ticket_id: TicketId,
     /// Trace ID correlating control-plane issuance, relay audit logs, and client receipts.
+    ///
+    /// A renewed ticket keeps the trace ID of the ticket it replaces, and a new match gets a
+    /// new one. One trace allows one transfer, whichever of its tickets is used.
     pub audit_trace_id: AuditTraceId,
-    /// Registered host application ID (`1=FluxDown`, `2=fluxlink-node`, `>=1000` third-party).
+    /// Registered application ID of the initiator (`1=FluxDown`, `2=fluxlink-node`, `>=1000`
+    /// third-party). [`Self::responder_app_id`] returns the responder's.
     pub app_id: u32,
     /// Community governance policy epoch at issuance time.
     pub policy_epoch: u64,
@@ -148,17 +157,35 @@ pub struct TicketPayload {
     pub issued_at: i64,
     /// Expiry time (Unix epoch seconds).
     pub expires_at: i64,
-    /// Application namespace scope (`1=P2SP`, `2=DeviceLink`, `3=Mesh`, `4=PrivateDist`).
-    pub app_scope: u16,
-    /// Opaque host-specific claims validated by `SessionAuthorizer`.
+    /// What the ticket authorizes.
+    pub app_scope: AppScope,
+    /// For [`AppScope::P2SP`] either empty or the responder's application ID, see
+    /// [`Self::responder_app_id`]. For every other scope they are opaque and validated by the
+    /// host's `SessionAuthorizer`.
     pub app_claims: Vec<u8>,
 }
 
+/// P2SP claims of a ticket between users of these apps, as read by
+/// [`TicketPayload::responder_app_id`].
+pub(crate) fn p2sp_claims(app_id: u32, responder_app_id: u32) -> Vec<u8> {
+    if app_id == responder_app_id {
+        return Vec::new();
+    }
+    let mut claims = Vec::with_capacity(5);
+    claims.put_u8(RESPONDER_APP_CLAIM);
+    claims.put_u32(responder_app_id);
+    claims
+}
+
 impl TicketPayload {
-    /// Validates the target, content binding, peer pair and ticket validity window.
+    /// Validates the version, application ID, target, content binding, peer pair and ticket
+    /// validity window. Ignores the claims, so relays do not depend on their format.
     pub fn validate_window(&self) -> Result<(), ProtoError> {
         if self.version != PROTOCOL_VERSION {
             return Err(ProtoError::UnsupportedVersion(self.version));
+        }
+        if self.app_id == 0 {
+            return Err(ProtoError::InvalidAppId);
         }
         if matches!(self.relay_target, RelayTarget::Direct) {
             if self.relay_instance != [0; 16]
@@ -172,10 +199,18 @@ impl TicketPayload {
         } else if self.relay_instance == [0; 16] {
             return Err(ProtoError::MissingBinding);
         }
-        if (self.app_scope == 1 && self.binding.is_none())
+        if (self.app_scope == AppScope::P2SP && self.binding.is_none())
             || matches!(self.binding, Some(b) if b.mapping_id == [0; 16])
         {
             return Err(ProtoError::MissingBinding);
+        }
+        if self.app_scope == AppScope::P2SP
+            && let Some(ContentBinding { content_id, .. }) = self.binding
+            && !(1..=MAX_CONTENT_BYTES).contains(&content_id.total_bytes)
+        {
+            return Err(ProtoError::InvalidContentLength {
+                total_bytes: content_id.total_bytes,
+            });
         }
         if self.initiator_pk == self.responder_pk {
             return Err(ProtoError::InvalidPeerPair);
@@ -188,6 +223,28 @@ impl TicketPayload {
             });
         }
         Ok(())
+    }
+
+    /// The responder's application ID. It differs from `app_id`, the initiator's, only in a
+    /// P2SP ticket between two linked apps.
+    ///
+    /// Fails if P2SP claims are neither empty nor the ID of another application. An endpoint
+    /// must then refuse the ticket, because [`Self::validate_window`] ignores the claims.
+    pub fn responder_app_id(&self) -> Result<u32, ProtoError> {
+        if self.app_scope != AppScope::P2SP {
+            return Ok(self.app_id);
+        }
+        match *self.app_claims.as_slice() {
+            [] => Ok(self.app_id),
+            [RESPONDER_APP_CLAIM, a, b, c, d] => {
+                let app_id = u32::from_be_bytes([a, b, c, d]);
+                if app_id == 0 || app_id == self.app_id {
+                    return Err(ProtoError::InvalidClaims);
+                }
+                Ok(app_id)
+            }
+            _ => Err(ProtoError::InvalidClaims),
+        }
     }
 
     /// Returns `true` if `now_unix_secs` falls within `[issued_at, expires_at)`.
@@ -259,7 +316,7 @@ impl TicketPayload {
         buf.put_u16(self.punch_budget);
         buf.put_i64(self.issued_at);
         buf.put_i64(self.expires_at);
-        buf.put_u16(self.app_scope);
+        buf.put_u16(self.app_scope.get());
         put_len_prefixed(&mut buf, &self.app_claims);
         buf.freeze()
     }
@@ -348,7 +405,7 @@ fn decode_payload_fields(src: &mut &[u8]) -> Result<TicketPayload, ProtoError> {
         punch_budget: take_u16(src)?,
         issued_at: take_i64(src)?,
         expires_at: take_i64(src)?,
-        app_scope: take_u16(src)?,
+        app_scope: AppScope::new(take_u16(src)?)?,
         app_claims: take_len_prefixed(src)?.to_vec(),
     })
 }
@@ -380,6 +437,12 @@ impl SignedTicket {
     /// Structural only: call [`Self::verify`] (or [`Self::verify_key_bytes`]) before trusting any
     /// field, and treat the result as untrusted input.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtoError> {
+        if bytes.len() > MAX_TICKET_BYTES {
+            return Err(ProtoError::TicketTooLarge {
+                max: MAX_TICKET_BYTES,
+                actual: bytes.len(),
+            });
+        }
         let mut src = bytes;
         take_domain(&mut src, TICKET_SIGN_DOMAIN)?;
         let key_id = take_str(&mut src)?.to_owned();
@@ -449,8 +512,8 @@ mod tests {
             punch_budget: 64,
             issued_at: 1_700_000_000,
             expires_at: 1_700_000_180,
-            app_scope: 1,
-            app_claims: b"content-claim".to_vec(),
+            app_scope: AppScope::P2SP,
+            app_claims: p2sp_claims(1, 1000),
         }
     }
 
@@ -648,6 +711,196 @@ mod tests {
             self_pair.validate_window(),
             Err(ProtoError::InvalidPeerPair)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn p2sp_claims_are_empty_or_name_another_app() -> Result<(), Box<dyn std::error::Error>> {
+        let responder = |scope, claims: &[u8]| -> Result<u32, ProtoError> {
+            let payload = TicketPayload {
+                app_id: 1000,
+                app_scope: scope,
+                app_claims: claims.to_vec(),
+                ..direct_payload()
+            };
+            // Relays accept the ticket whatever its claims say.
+            payload.validate_window()?;
+            payload.responder_app_id()
+        };
+        assert_eq!(p2sp_claims(1000, 1000), b"");
+        assert_eq!(p2sp_claims(1000, 0x0102_0304), [1, 1, 2, 3, 4]);
+        assert_eq!(responder(AppScope::P2SP, &[])?, 1000);
+        assert_eq!(responder(AppScope::P2SP, &[1, 1, 2, 3, 4])?, 0x0102_0304);
+        for (invalid, why) in [
+            ([1, 0, 0, 0, 0].as_slice(), "app zero"),
+            (&[1, 0, 0, 0x03, 0xE8], "the initiator's own app"),
+            (&[0, 0, 0, 0, 1], "wrong tag"),
+            (&[2, 0, 0, 0, 1], "wrong tag"),
+            (&[1], "no app"),
+            (&[1, 0, 0, 1], "short"),
+            (&[0, 0, 0, 1], "no tag"),
+            (&[1, 0, 0, 0, 1, 0], "long"),
+        ] {
+            assert_eq!(
+                responder(AppScope::P2SP, invalid),
+                Err(ProtoError::InvalidClaims),
+                "{why}"
+            );
+            // Other scopes define their own claims.
+            assert_eq!(responder(AppScope::DEVICE_LINK, invalid)?, 1000, "{why}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn application_zero_is_rejected_even_when_signed() -> Result<(), Box<dyn std::error::Error>> {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let verify = |app_id| {
+            let payload = TicketPayload {
+                app_id,
+                app_claims: Vec::new(),
+                ..direct_payload()
+            };
+            SignedTicket::sign("issuer".into(), payload, &issuer).verify(&issuer.verifying_key())
+        };
+        for app_id in [1, 999, 1000, u32::MAX] {
+            verify(app_id)?;
+        }
+        assert_eq!(verify(0), Err(ProtoError::InvalidAppId));
+        Ok(())
+    }
+
+    #[test]
+    fn tickets_decode_every_scope_except_the_two_invalid_ones()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let ticket = SignedTicket::sign("issuer".into(), direct_payload(), &issuer);
+        let wire = ticket.encode();
+        // The scope is followed by the claims with their length, and by the signature.
+        let at = wire
+            .len()
+            .checked_sub(2 + 4 + ticket.payload.app_claims.len() + 64)
+            .ok_or("short ticket")?;
+        let with_scope = |raw: u16| -> Result<Vec<u8>, &'static str> {
+            let mut wire = wire.to_vec();
+            wire.get_mut(at..at + 2)
+                .ok_or("no scope")?
+                .copy_from_slice(&raw.to_be_bytes());
+            Ok(wire)
+        };
+        assert_eq!(with_scope(1)?, wire);
+        // Reserved, unassigned and experimental scopes pass a relay that does not know them.
+        for raw in [1, 2, 3, 4, 5, 6, 0xFEFF, 0xFF00, 0xFFFE] {
+            let bytes = with_scope(raw)?;
+            let decoded = SignedTicket::decode(&bytes)?;
+            assert_eq!(decoded.payload.app_scope, AppScope::new(raw)?);
+            decoded.payload.validate_window()?;
+            assert_eq!(decoded.encode(), bytes, "{raw:#06X}");
+        }
+        for raw in [0, 0xFFFF] {
+            assert_eq!(
+                SignedTicket::decode(&with_scope(raw)?),
+                Err(ProtoError::InvalidAppScope { raw })
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_ticket_beyond_16_kib_is_refused_before_it_is_parsed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let issuer = SigningKey::from_bytes(&[7; 32]);
+        let sign = |claims| {
+            let payload = TicketPayload {
+                app_scope: AppScope::DEVICE_LINK,
+                app_claims: vec![7; claims],
+                ..direct_payload()
+            };
+            SignedTicket::sign("issuer".into(), payload, &issuer)
+        };
+        let room = MAX_TICKET_BYTES
+            .checked_sub(sign(0).encode().len())
+            .ok_or("no room for claims")?;
+        let largest = sign(room);
+        let mut wire = largest.encode().to_vec();
+        assert_eq!(wire.len(), MAX_TICKET_BYTES);
+        assert_eq!(SignedTicket::decode(&wire)?, largest);
+        wire.push(0);
+        assert_eq!(
+            SignedTicket::decode(&wire),
+            Err(ProtoError::TicketTooLarge {
+                max: MAX_TICKET_BYTES,
+                actual: MAX_TICKET_BYTES + 1
+            })
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn p2sp_content_has_1_to_2_pow_62_bytes() -> Result<(), Box<dyn std::error::Error>> {
+        let validate = |app_scope, total_bytes| {
+            let mut payload = TicketPayload {
+                app_scope,
+                ..direct_payload()
+            };
+            if let Some(binding) = &mut payload.binding {
+                binding.content_id.total_bytes = total_bytes;
+            }
+            payload.validate_window()
+        };
+        for total_bytes in [1, 1 << 62] {
+            validate(AppScope::P2SP, total_bytes)?;
+        }
+        for total_bytes in [0, (1 << 62) + 1, u64::MAX] {
+            assert_eq!(
+                validate(AppScope::P2SP, total_bytes),
+                Err(ProtoError::InvalidContentLength { total_bytes })
+            );
+            // Other scopes decide for themselves what they bind.
+            validate(AppScope::DEVICE_LINK, total_bytes)?;
+        }
+        Ok(())
+    }
+
+    // Deployed relays verify exactly these bytes. A change needs a new ticket version.
+    #[test]
+    fn signing_bytes_of_assigned_scopes_are_fixed() -> Result<(), Box<dyn std::error::Error>> {
+        for raw in 1..=4_u8 {
+            let payload = TicketPayload {
+                app_scope: AppScope::new(u16::from(raw))?,
+                ..direct_payload()
+            };
+            let expected = [
+                b"fluxlink-ticket-v2\0\0\0\x06issuer".as_slice(),
+                // Version, ticket, trace, application, policy epoch and flags.
+                &[2],
+                &[1; 16],
+                &[2; 16],
+                &[0, 0, 0, 1],
+                &[0, 0, 0, 0, 0, 0, 0, 10],
+                &[0, 0x20],
+                // Initiator, responder, direct route and no relay instance.
+                &[0x11; 32],
+                &[0x22; 32],
+                &[2],
+                &[0; 16],
+                // Content root, size and mapping.
+                &[1],
+                &[4; 32],
+                &[0, 0, 0, 0, 0, 0, 0, 64],
+                &[5; 16],
+                // Relay quota, punch budget, issue time and expiry.
+                &[0; 8],
+                &[0, 64],
+                &[0, 0, 0, 0, 0x65, 0x53, 0xF1, 0x00],
+                &[0, 0, 0, 0, 0x65, 0x53, 0xF1, 0xB4],
+                // Scope and claims.
+                &[0, raw],
+                &[0, 0, 0, 5, 1, 0, 0, 0x03, 0xE8],
+            ]
+            .concat();
+            assert_eq!(payload.canonical_sign_bytes("issuer"), expected);
+        }
         Ok(())
     }
 

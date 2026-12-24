@@ -22,10 +22,10 @@ P2SP 从陌生对端拉取数据替代/补充官方源站，最严重的风险�
 |---|---|---|
 |Verified|用户独立给出的强摘要、经过认证的发布者签名，或可信 HTTPS 端点提供且覆盖同一完整表示的 [Repr-Digest](https://www.rfc-editor.org/rfc/rfc9530.html)|允许加速，强制独立终验。直接信任 BLAKE3 根时同时绑定大小|
 |ProtocolVerified|可信原协议元数据和逐片校验|仅限普通公共 BT 任务，由原协议引擎验完整 Piece，不能将 v1 SHA-1 提升为跨协议强锚|
-|CommunityAttested|账号、网络多样性、纯回源声明、见证日志与抽查|仅辅助发现、冲突检测和审计，默认纯回源|
+|CommunityAttested|账号、网络多样性、纯回源声明、见证日志与抽查|允许互助，但不得显示为已验证。运营方要求独立证据的文件类别仍然纯回源|
 |Unverified|未知来源、未认证的 HTTP/FTP 自报摘要、孤立 MD5 或 ED2K MD4|纯回源|
 
-公开池只接受 SHA-256、SHA-512、BLAKE3 等强算法作为独立终验依据。发布者签名必须覆盖内容、大小、映射与版本，并验证发布权限和撤销状态。可执行文件、安装包、脚本、容器镜像、模型权重以及风险未知的对象一律要求 Verified。分类综合来源、内容类型、文件特征和用途，不依赖后缀。所有等级仍须满足隐私门禁。
+公开池只接受 SHA-256、SHA-512、BLAKE3 等强算法作为独立终验依据。发布者签名必须覆盖内容、大小、映射与版本，并验证发布权限和撤销状态。哪些文件类别必须达到 Verified 由社区运营方决定：控制面在 `verifiedOnlyClasses` 中列出，默认为空，宿主据此计算 `high_risk`。所有等级仍须满足隐私门禁。
 
 ### 2.1 共识与透明日志的证据边界
 
@@ -74,7 +74,7 @@ TicketPayload {
   version: u8,
   ticket_id: [u8; 16],          // 全局唯一标识，用于中继内存防重放与配额账本
   audit_trace_id: [u8; 16],     // 全链路可观测追踪 ID（串联控制面签票、中继日志与客户端 TransferReceipt）
-  app_id: u32,                  // 宿主应用登记 ID（如 1=FluxDown, 2=fluxlink-node, >=1000=第三方社区宿主）
+  app_id: u32,                  // 发起方的宿主应用登记 ID（如 1=FluxDown, 2=fluxlink-node, >=1000=第三方社区宿主）
   policy_epoch: u64,            // 签票时的社区治理策略版本（PolicyGuard 拒收低于最低允许版本的陈旧票据）
   flags: TicketFlags,           // 传输行为能力位图
   initiator_pk: [u8; 32],       // 发起方 Ed25519 公钥
@@ -86,8 +86,8 @@ TicketPayload {
   punch_budget: u16,            // 允许的最大探测次数上限
   issued_at: i64,
   expires_at: i64,              // 短有效期（如 120–300 秒；长会话走在线续期）
-  app_scope: u16,               // 业务命名空间 ID（例: 1=P2SP, 2=DeviceLink, 3=Mesh, 4=PrivateDist）
-  app_claims: Vec<u8>,          // 附加宿主声明，不能覆盖标准授权字段
+  app_scope: AppScope,          // 应用范围，线上为 u16；编号登记在 docs/10 §4.1
+  app_claims: Vec<u8>,          // P2SP：空，或响应方所属的关联应用；其他范围由宿主解释。不能覆盖标准授权字段
 }
 SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 ```
@@ -100,7 +100,7 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 - 签名域为 `fluxlink-ticket-v2` 和 `fluxlink-policy-envelope-v2`，使用 `canonical_sign_bytes` 所定义的大端整数、定长字段、显式可选标签与长度前缀。只通过本地可信密钥表选择 `key_id`。先发布新公钥再切签发，保留旧验证密钥至租约排空。紧急吊销同时作用于在途会话。
 - 每个账本生命周期绑定唯一 `relay_instance`。原生 RV 通过激活连接的 TLS exporter 绑定 `rv_id` 派生该值，成员中继以同样方式绑定完整目标（公钥与静态端点），控制员核对 `activate` 返回的 `instance`，签票端原样写入票据，不得另行分配。其他中继适配器可由可信签发端分配，并在激活时绑定同一代次。禁止多副本共用同一个代次。重启、迁移或账本丢失后重新注册、获得最新策略水位并重新签票，旧票失效。有效记录不得因容量压力逐出。配额按双向内层字节累计，单独统计线上开销。P2SP 即便只经中继握手也须授权有限字节的加密载荷，不能从密文识别用途。
 - 控制适配器须绑定双方已验证身份、地址及相互独立的会话密钥。只有 `ALLOW_ROLE_REVERSAL` 允许交换发起角色。成员中继另要求 `ALLOW_PEER_RELAY`，静态端点按 [02 §6](02-nat-traversal-and-punch.md) 校验。数据包不能自行改绑，须由已认证控制通道验证新地址可达并递增路径代次。
-- 建连凭证、业务访问租约与中继额度分别检查。每张票有效期 `1..=300s`，区间左闭右开。`ALLOW_REFRESH` 允许同一授权范围获取新票，禁止延长旧票或复用旧票 ID。该标志由签票方经 `Grant::renewable` 决定；每张新票都重新经过准入与签发检查，再由 `NativeSession::renew` 原地换用。没有该标志时，新票须重新建连并验签。`ALLOW_TCP_FALLBACK` 由签票方经 `Route::Relay::tunnel` 授予，仅适用于 RV 中继。同票重连继承剩余中继额度。到期未续、权限收窄或策略失效时停止相关流，只有相同且有效的内容快照可恢复。
+- 建连凭证、业务访问租约与中继额度分别检查。每张票有效期 `1..=300s`，区间左闭右开。`ALLOW_REFRESH` 允许同一授权范围获取新票，禁止延长旧票或复用旧票 ID。该标志由签票方经 `Grant::renewable` 决定；每张新票都重新经过准入与签发检查，再由 `NativeSession::renew` 原地换用。没有该标志时，新票须重新建连并验签。`ALLOW_TCP_FALLBACK` 由签票方经 `Route::Relay::tunnel` 授予，仅适用于 RV 中继。同票重连继承剩余中继额度，但已经开始过传输的 `P2SP` 票据不能再用，中断后须取得新票（[协议规范](10-protocol-specification.md)第 3.1 节）。到期未续、权限收窄或策略失效时停止相关流，只有相同且有效的内容快照可恢复。
 
 ---
 
@@ -109,7 +109,7 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 | 威胁 | 攻击面 | 缓解措施 |
 |---|---|---|
 | 链路窃听 / 中间人篡改 | 运营商/局域网路径 | QUIC TLS 1.3 + 双向 RFC 7250 Raw Public Key 钉扎；私密/组网场景可启 `pq-hybrid`（`X25519MLKEM768`，须 `noq >= 1.7.0`） |
-| 坏块投毒 / 供应链替换 | 恶意做种者 / 被攻破索引 | 按 §2 独立验真，高风险对象强制 Verified |
+| 坏块投毒 / 供应链替换 | 恶意做种者 / 被攻破索引 | 按 §2 独立验真。社区运营方可以要求某些文件类别必须达到 Verified，默认不要求 |
 | 做种方本地文件被改/坏道致误封 | 正常做种者磁盘损坏 | 发送端默认启用 `bao_tree::encode_ranges_validated`，发前自检捕获异常后以专用 `RESET_STREAM` 错误码 `ERR_LOCAL_DATA_CHANGED` 优雅中止并下架，下载方重调度且**不误拉黑** `peer_pk` |
 | 枚举他人下载历史或内网拓扑 | 恶意发起方试探响应方 | 经中继 `SessionAttach` 握手前预钉扎；直拨走受限隔离槽（1 流/2s/禁 0-RTT）验票后才放行；**对端之间**永不传递私密 URL 或本地路径（仅凭经社区登记授权的 `content_id` 交互） |
 | 会合节点 / Peer Relay / 企业代理被入侵或 SSRF | 被攻破中继、恶意静态端点或企业 TLS 代理 | 内层始终为双向 RFC 7250 RPK 端到端加密 QUIC，微探测 MAC 密钥严禁由明文票据派生、只由端到端 `export_keying_material`/X25519 导出；Peer Relay 必须凭 `ALLOW_PEER_RELAY` 票据鉴权，且 `static_endpoints` 签票前经控制面主动签名挑战并禁私网/云元数据段 |
@@ -138,7 +138,7 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 
 FluxDown 社区数据流例外仍待 D7 审批。批准前不得启用，批准后须满足以下约束。
 - **默认关闭**，开启前 UI 显式披露加入社区后的信息流向（含社区可管可查审计元信息范围）、IP 暴露与运营商上行风险，须用户主动同意；
-- 关闭即立刻停止公告、停止接受入站、清空待上报队列与内存做种索引；
+- 关闭即立刻停止公告、停止接受入站、清空待上报的内容与内存做种索引，已有票据的回执仍须提交；
 - 官网与社区隐私政策新增专项章节完整披露；
 - 与 `analytics_enabled` 完全解耦。
 

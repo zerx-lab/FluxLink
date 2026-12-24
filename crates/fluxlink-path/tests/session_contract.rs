@@ -8,12 +8,13 @@ use fluxlink_path::native::{NativeError, SessionGuards};
 use fluxlink_path::relay_control::{HostedRelay, join_hosted};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, ConnectionPath, OpenTunnel, PathError, PathEvent, PathStatus, PeerConn,
-    PeerConnConfig, PeerPair, PolicyDecision, PolicyGuard, ProtocolVersion, RelayTransport,
-    SessionAuthorization, SessionAuthorizer, SessionPolicy,
+    AuthDecision, ConnectionPath, ObservabilitySink, OpenTunnel, PathError, PathEvent, PathStatus,
+    PeerConn, PeerConnConfig, PeerPair, PolicyDecision, PolicyGuard, ProtocolVersion,
+    RelayTransport, SessionAuthorization, SessionAuthorizer, SessionEvents, SessionPolicy,
 };
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::ContentId;
+use fluxlink_proto::control::{ContentId, ObservabilityEvent, TransferReceipt};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -114,7 +115,7 @@ fn ticket_payload(id: u8, mapping: u8, issued_at: i64, expires_at: i64) -> Ticke
         punch_budget: 0,
         issued_at,
         expires_at,
-        app_scope: 1,
+        app_scope: AppScope::DEVICE_LINK,
         binding: Some(ContentBinding {
             content_id: ContentId {
                 blake3_root_hash: [9; 32],
@@ -199,6 +200,58 @@ fn direct_connection_gates_bytes_on_renewal_expiry_and_revocation() -> TestResul
             ..
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn renewal_keeps_the_claims() -> TestResult {
+    let governance = Governance::default();
+    let network = DefaultNetworkPolicy;
+    // The claims name the responder's app, here 2.
+    let linked: &[u8] = &[1, 0, 0, 0, 2];
+    let changes: [&[u8]; 2] = [&[], &[1, 0, 0, 0, 3]];
+    let claiming = |id, issued_at: i64, claims: &[u8]| {
+        sign_ticket(TicketPayload {
+            app_scope: AppScope::P2SP,
+            app_claims: claims.to_vec(),
+            ..ticket_payload(id, 1, issued_at, issued_at.saturating_add(100))
+        })
+    };
+    let mut conn = PeerConn::new(
+        PeerConnConfig::default(),
+        authorize(claiming(1, 10, linked)?, 10, &governance)?,
+        ConnectionPath::Direct,
+        Some(1_400),
+        10,
+        &network,
+        &governance,
+    )?;
+    for changed in changes {
+        let replacement = claiming(2, 99, changed)?;
+        assert!(
+            conn.renew_authorization(0, replacement, 100, &governance, &governance)
+                .is_err()
+        );
+    }
+    let replacement = claiming(2, 99, linked)?;
+    conn.renew_authorization(0, replacement, 100, &governance, &governance)?;
+
+    // Neither does a new connection for the same session change them.
+    conn.mark_disconnected(0)?;
+    let PathEvent::ReconnectRequired(next) =
+        conn.begin_reconnect(ConnectionPath::Direct, &network)?
+    else {
+        return Err("reconnect required".into());
+    };
+    let mut reconnect = |claims: &[u8]| -> TestResult<bool> {
+        let lease = authorize(claiming(3, 99, claims)?, 100, &governance)?;
+        let result = conn.finish_reconnect(next, lease, Some(1_400), 100, &network, &governance);
+        Ok(result.is_ok())
+    };
+    for changed in changes {
+        assert!(!reconnect(changed)?);
+    }
+    assert!(reconnect(linked)?);
     Ok(())
 }
 
@@ -366,6 +419,8 @@ struct Egress {
     attempts: AtomicU8,
     /// Loses its permission during the attempt, which then takes forever.
     revoked: Option<Arc<Governance>>,
+    /// The event source of the host that joins.
+    events: Option<Arc<SessionEvents>>,
 }
 
 impl Egress {
@@ -374,10 +429,12 @@ impl Egress {
             available,
             attempts: AtomicU8::new(0),
             revoked,
+            events: None,
         }
     }
 
     /// Why a proxy-only host fails to join on this ticket, and the number of attempts so far.
+    /// The host is the initiator if the ticket names the remote peer as the responder.
     async fn join(
         &self,
         governance: &Arc<Governance>,
@@ -385,8 +442,14 @@ impl Egress {
     ) -> TestResult<(NativeError, u8)> {
         let identity = Identity::from_seed([7; 32])?;
         let issued_at = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        let (initiator_pk, responder_pk) = if payload.responder_pk == PEERS.remote {
+            (identity.peer_id(), PEERS.remote)
+        } else {
+            (PEERS.remote, identity.peer_id())
+        };
         let ticket = sign_ticket(TicketPayload {
-            responder_pk: identity.peer_id(),
+            initiator_pk,
+            responder_pk,
             issued_at,
             expires_at: issued_at.saturating_add(100),
             ..payload
@@ -396,7 +459,7 @@ impl Egress {
             policy: Arc::<Governance>::clone(governance),
             authorizer: Arc::<Governance>::clone(governance),
             min_policy_epoch: 7,
-            events: None,
+            events: self.events.clone(),
         };
         let relay = HostedRelay {
             rv_id: "test",
@@ -548,6 +611,56 @@ async fn a_tunnel_needs_a_full_grant_and_an_available_egress_but_no_udp() -> Tes
     assert_eq!(attempts, 0);
 
     let (error, attempts) = egress.join(&governance, grant()).await?;
+    assert!(
+        matches!(&error, NativeError::Io(error) if error.kind() == io::ErrorKind::ConnectionRefused),
+        "{error:?}"
+    );
+    assert_eq!(attempts, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn relayed_p2sp_without_an_event_sink_is_refused_on_both_sides() -> TestResult {
+    let governance = Arc::new(Governance::default());
+    let egress = Egress::new(true, None);
+    for responder_pk in [PEERS.responder, PEERS.remote] {
+        let payload = TicketPayload {
+            responder_pk,
+            app_scope: AppScope::P2SP,
+            ..ticket_payload(1, 1, 0, 0)
+        };
+        let (error, attempts) = egress.join(&governance, payload).await?;
+        assert!(matches!(error, NativeError::EventSinkRequired), "{error:?}");
+        // Not even the relay hears of it.
+        assert_eq!(attempts, 0);
+    }
+    Ok(())
+}
+
+struct Silent;
+
+impl ObservabilitySink for Silent {
+    fn emit(&self, _: &ObservabilityEvent) {}
+
+    fn emit_receipt(&self, _: &TransferReceipt) {}
+}
+
+/// Attaching to a relay is not yet a session with the peer. Only that session needs a match
+/// that has not had its transfer.
+#[tokio::test]
+async fn a_claimed_match_can_still_attach_to_its_relay() -> TestResult {
+    let governance = Arc::new(Governance::default());
+    let payload = TicketPayload {
+        app_scope: AppScope::P2SP,
+        ..ticket_payload(1, 1, 0, 0)
+    };
+    let events = SessionEvents::new(Arc::new(Silent));
+    events.restore_claims([(payload.audit_trace_id, i64::MAX)]);
+    let egress = Egress {
+        events: Some(Arc::new(events)),
+        ..Egress::new(true, None)
+    };
+    let (error, attempts) = egress.join(&governance, payload).await?;
     assert!(
         matches!(&error, NativeError::Io(error) if error.kind() == io::ErrorKind::ConnectionRefused),
         "{error:?}"

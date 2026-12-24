@@ -202,6 +202,10 @@ impl PolicyState {
     }
 
     /// Policy evaluation only. Admission must authenticate the ticket separately.
+    ///
+    /// Compares a revoked app only with the initiator's, as every relay does. An endpoint must
+    /// also ask [`Self::check_member`] about [`TicketPayload::responder_app_id`]: a direct
+    /// ticket gets no target of its own when the responder's app is revoked.
     pub fn check_ticket(&self, ticket: &SignedTicket, now: i64) -> Result<(), PolicyError> {
         self.check_lease(&ticket.payload, &ticket.key_id, now)
     }

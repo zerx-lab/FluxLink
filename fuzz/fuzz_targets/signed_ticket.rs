@@ -1,7 +1,9 @@
 #![no_main]
-//! `SignedTicket`: canonical wire form, window rules and rejection of any changed bit.
+//! `SignedTicket`: canonical wire form, window, content and claims rules, and rejection of any
+//! changed bit.
 
 use fluxlink_fuzz::{ISSUER, flip_bit, selector};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{RelayTarget, SignedTicket, TicketFlags};
 use libfuzzer_sys::fuzz_target;
 
@@ -39,6 +41,22 @@ fuzz_target!(|data: &[u8]| {
     if payload.relay_target == RelayTarget::Direct {
         assert_eq!(payload.relay_quota_bytes, 0);
         assert!(!payload.flags.contains(TicketFlags::ALLOW_RELAY_DATA));
+    }
+    if payload.app_scope == AppScope::P2SP {
+        let binding = payload.binding.expect("content of a P2SP ticket");
+        assert!((1..=1 << 62).contains(&binding.content_id.total_bytes));
+    }
+    let responder_app = payload.responder_app_id();
+    if payload.app_scope != AppScope::P2SP {
+        assert_eq!(responder_app, Ok(payload.app_id));
+    } else if let Ok(app_id) = responder_app {
+        assert_ne!(app_id, 0);
+        let claims = if app_id == payload.app_id {
+            Vec::new()
+        } else {
+            [&[1], app_id.to_be_bytes().as_slice()].concat()
+        };
+        assert_eq!(payload.app_claims, claims, "two forms of the same claims");
     }
 
     let mut damaged = signed.encode().to_vec();

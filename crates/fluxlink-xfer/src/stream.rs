@@ -1,5 +1,6 @@
-//! P2SP (ticket scope 1) on authenticated native QUIC. Each stream carries exactly
-//! one request and one Bao response, delimited by FIN in their respective directions.
+//! Range streams of a P2SP session. The opener sends the type byte [`StreamKind::Range`] and
+//! exactly one request. The answer is one Bao response without a type byte. FIN ends each
+//! direction. Hosts use them through [`Exchange`](crate::swarm::Exchange).
 
 use std::fmt;
 use std::future::poll_fn;
@@ -9,11 +10,10 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use fluxlink_path::PathError;
-use fluxlink_path::native::{
-    NativeError, NativeSession, NativeStream, SessionCheck, SessionTicket,
-};
+use fluxlink_path::native::{Content, NativeError, NativeStream, SessionCheck, SessionTicket};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
+use fluxlink_proto::registry::StreamKind;
 use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket};
 use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
@@ -25,8 +25,12 @@ use crate::{
     XferError,
 };
 
-const P2SP_SCOPE: u16 = 1;
 const RANGE_TIMEOUT: Duration = Duration::from_secs(30);
+// A peer occupies an upload slot while it withholds its request or does not take the reply.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// As much of a reply as the peer has to take within [`WRITE_TIMEOUT`].
+const WRITE_BATCH: usize = 64 * 1024;
 
 // Bound buffers across sessions, including slow sends, detached blocking reads and
 // downloaded responses waiting for the host's write barrier. Never queue for a slot.
@@ -45,6 +49,10 @@ const FIRST_REQUEST_SLOTS: usize = 8;
 pub enum StreamError {
     #[error("peer reset the range stream: {0}")]
     RemoteReset(AppErrorCode),
+    /// The peer opened a stream of a kind that this library does not implement. That stream
+    /// has been reset with [`AppErrorCode::Unsupported`], and the session goes on.
+    #[error("peer opened a stream of an unsupported kind")]
+    UnsupportedKind,
     #[error(transparent)]
     Native(NativeError),
     #[error(transparent)]
@@ -75,6 +83,7 @@ impl StreamError {
     fn reset_code(&self) -> AppErrorCode {
         match self {
             Self::Native(NativeError::Path(PathError::AuthorizationDenied { code, .. })) => *code,
+            Self::UnsupportedKind => AppErrorCode::Unsupported,
             Self::Busy
             | Self::Worker(_)
             | Self::Timeout
@@ -83,6 +92,7 @@ impl StreamError {
                 | XferError::OriginChanged
                 | XferError::Published
                 | XferError::FinalRootMismatch
+                | XferError::RootContradicted
                 | XferError::UnverifiedRange
                 | XferError::Io { .. },
             ) => AppErrorCode::Unavailable,
@@ -92,49 +102,55 @@ impl StreamError {
     }
 }
 
-fn authorize(
-    session: &NativeSession,
-    binding: ContentBinding,
-) -> Result<SessionTicket, StreamError> {
-    let ticket = session.ticket()?;
-    let payload = &ticket.payload;
-    if payload.app_scope != P2SP_SCOPE {
-        return Err(XferError::PolicyDenied.into());
-    }
-    if payload.binding != Some(binding) {
+/// `binding` is what the host transfers. The ticket's own never changes in a session.
+fn authorize(content: &Content<'_>, binding: ContentBinding) -> Result<SessionTicket, StreamError> {
+    let ticket = content.session().ticket()?;
+    if binding != content.binding() {
         return Err(XferError::BindingMismatch.into());
     }
     Ok(ticket)
 }
 
-/// Serve one P2SP (scope 1) request for the host-selected mapping. Waiting for a stream
-/// and the exchange on it each have a 30-second deadline, so a request that arrives late
-/// in the wait still gets its full time. Drop the future to cancel the exchange.
-/// A successful return means the response was submitted to QUIC, not acknowledged.
-pub async fn serve_range(
-    session: &NativeSession,
-    seed: Arc<FileSeed>,
-    binding: ContentBinding,
-) -> Result<RangeRequest, StreamError> {
-    serve(session, Upload::Complete(seed), binding).await
-}
-
-/// Serve one request from this exact live task. The same deadlines, stream budget,
-/// session authorization and proof format apply as for [`serve_range`].
-pub async fn serve_partial_range(
-    session: &NativeSession,
-    seed: Arc<PartialSeed<'_>>,
-) -> Result<RangeRequest, StreamError> {
-    let binding = seed.binding();
-    serve(session, Upload::Partial(seed), binding).await
-}
-
-enum Upload<'a> {
+/// What an [`Exchange`](crate::swarm::Exchange) serves: a complete file, or the verified part
+/// of a download that is still running.
+#[derive(Debug)]
+pub enum Upload<'a> {
     Complete(Arc<FileSeed>),
     Partial(Arc<PartialSeed<'a>>),
 }
 
+impl From<Arc<FileSeed>> for Upload<'_> {
+    fn from(seed: Arc<FileSeed>) -> Self {
+        Self::Complete(seed)
+    }
+}
+
+impl<'a> From<Arc<PartialSeed<'a>>> for Upload<'a> {
+    fn from(seed: Arc<PartialSeed<'a>>) -> Self {
+        Self::Partial(seed)
+    }
+}
+
 impl Upload<'_> {
+    /// A complete file has no mapping of its own, so it takes the ticket's `mapping_id`.
+    fn binding(&self, mapping_id: [u8; 16]) -> ContentBinding {
+        match self {
+            Self::Complete(seed) => ContentBinding {
+                content_id: seed.content_id(),
+                mapping_id,
+            },
+            Self::Partial(seed) => seed.binding(),
+        }
+    }
+
+    /// Only the task behind a partial file can end before the session does.
+    fn check(&self, ticket: &SignedTicket) -> Result<(), XferError> {
+        match self {
+            Self::Complete(_) => Ok(()),
+            Self::Partial(seed) => seed.check_upload(Some(ticket)),
+        }
+    }
+
     // Stop even when blocked in accept, read, the blocking pool, or QUIC flow
     // control. Check the borrowed guard again on wake before polling any I/O.
     async fn guarded<T>(
@@ -197,21 +213,29 @@ impl Upload<'_> {
     }
 }
 
-async fn serve(
-    session: &NativeSession,
-    seed: Upload<'_>,
-    binding: ContentBinding,
+/// Serve the next stream. Waiting for it and the exchange on it each have a deadline, so a
+/// request that arrives late in the wait still gets its full time.
+pub(crate) async fn serve(
+    content: &Content<'_>,
+    seed: &Upload<'_>,
 ) -> Result<RangeRequest, StreamError> {
-    let seed = &seed;
-    let accept = seed.guarded(None, async { Ok(session.accept_bi().await?) });
+    if let Upload::Partial(partial) = seed
+        && let Err(error) = partial.check_upload(None)
+    {
+        // Hosts call this in a loop, and an ended seed fails every call. Without a wait that
+        // loop would never yield, and the peer's streams would get no answer.
+        if let Ok(refused) = timeout(RANGE_TIMEOUT, decline(content)).await {
+            refused?;
+        }
+        return Err(error.into());
+    }
+    let accept = seed.guarded(None, async { Ok(content.accept_bi().await?) });
     accept_then(RANGE_TIMEOUT, accept, |mut stream| async move {
-        let result = match authorize(session, binding) {
+        let binding = seed.binding(content.binding().mapping_id);
+        let result = match authorize(content, binding) {
             Ok(ticket) => {
-                seed.guarded(
-                    Some(&ticket),
-                    respond(session, &mut stream, seed, binding, &ticket),
-                )
-                .await
+                seed.guarded(Some(&ticket), respond(content, &mut stream, seed, &ticket))
+                    .await
             }
             Err(error) => Err(error),
         };
@@ -223,6 +247,18 @@ async fn serve(
         result
     })
     .await
+}
+
+/// Refuse the next stream, whatever it asks for. Only the end of the session is an error.
+pub(crate) async fn decline(content: &Content<'_>) -> Result<(), StreamError> {
+    let mut stream = content.accept_bi().await?;
+    let kind = timeout(REQUEST_TIMEOUT, stream.read_kind()).await;
+    // Reading the type byte has already refused an unknown kind.
+    if !matches!(kind, Ok(Ok(None))) {
+        // The next call reports a session that has ended meanwhile.
+        let _reset = stream.reset(AppErrorCode::Unavailable);
+    }
+    Ok(())
 }
 
 /// Bounds the wait and the exchange separately. One shared deadline would leave a
@@ -283,56 +319,68 @@ impl Drop for UploadSlot {
 }
 
 async fn respond(
-    session: &NativeSession,
+    content: &Content<'_>,
     stream: &mut NativeStream<'_>,
     seed: &Upload<'_>,
-    binding: ContentBinding,
     ticket: &SignedTicket,
 ) -> Result<RangeRequest, StreamError> {
-    if let Upload::Complete(file) = seed
-        && file.content_id() != binding.content_id
-    {
+    let session = content.session();
+    let content_id = content.binding().content_id;
+    // Count accepted streams even while a peer withholds the type byte or the request's FIN.
+    let slot = upload_slot(session.peers().remote, content_id).ok_or(StreamError::Busy)?;
+    let request = timeout(REQUEST_TIMEOUT, read_request(stream))
+        .await
+        .map_err(|_| StreamError::Timeout)??;
+    if request.content_id != content_id {
         return Err(XferError::BindingMismatch.into());
     }
-    // Count accepted streams even while a peer withholds the request's FIN.
-    let slot = upload_slot(session.peers().remote, binding.content_id).ok_or(StreamError::Busy)?;
-    let request = RangeRequest::decode(&stream.read_to_end(RANGE_REQUEST_WIRE_LEN).await?)?;
-    if request.content_id != binding.content_id {
-        return Err(XferError::BindingMismatch.into());
-    }
+    let range = request.byte_range()?;
 
     let (mut encoded, _slot) = seed
         .encode(session.authorization_check(), ticket, request, slot)
         .await?;
-    if let Upload::Partial(partial) = seed {
-        // A write can complete multiple batches without yielding. Check task policy
-        // between them as well as on every wake and before committing FIN.
-        const BATCH: usize = 64 * 1024;
-        while encoded.len() > BATCH {
-            partial.check_upload(Some(ticket))?;
-            stream.write_bytes(encoded.split_to(BATCH)).await?;
-        }
-        partial.check_upload(Some(ticket))?;
+    let mut uncounted = range.end.saturating_sub(range.start);
+    while !encoded.is_empty() {
+        // Writes can complete without yielding. Check task policy before each one as well
+        // as on every wake and before committing FIN.
+        seed.check(ticket)?;
+        let batch = encoded.split_to(encoded.len().min(WRITE_BATCH));
+        // The proof is part of the reply, but only the requested payload counts.
+        let payload = uncounted.min(batch.len() as u64);
+        uncounted = uncounted.saturating_sub(payload);
+        content.count_sent(payload);
+        timeout(WRITE_TIMEOUT, stream.write_bytes(batch))
+            .await
+            .map_err(|_| StreamError::Timeout)??;
     }
-    stream.write_bytes(encoded).await?;
-    if let Upload::Partial(partial) = seed {
-        partial.check_upload(Some(ticket))?;
-    }
+    seed.check(ticket)?;
     stream.finish()?;
     Ok(request)
+}
+
+/// The type byte and the request up to its FIN.
+async fn read_request(stream: &mut NativeStream<'_>) -> Result<RangeRequest, StreamError> {
+    match stream.read_kind().await? {
+        Some(StreamKind::Range) => {}
+        None => return Err(StreamError::UnsupportedKind),
+    }
+    let request = stream.read_to_end(RANGE_REQUEST_WIRE_LEN).await?;
+    Ok(RangeRequest::decode(&request)?)
 }
 
 /// A bounded, still unverified reply. Only [`Self::commit`] exposes progress.
 /// Dropping the reply abandons the lease without writing any data.
 #[must_use = "commit the response at the task's write barrier or drop it to cancel"]
-pub struct PeerResponse {
+pub struct PeerResponse<'x> {
     lease: RangeLease,
     authorization: SessionCheck,
     encoded: Vec<u8>,
+    /// Counts the reply once it is committed.
+    content: &'x Content<'x>,
     _slot: SemaphorePermit<'static>,
 }
 
-impl fmt::Debug for PeerResponse {
+impl fmt::Debug for PeerResponse<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PeerResponse")
             .field("encoded_len", &self.encoded.len())
@@ -340,22 +388,18 @@ impl fmt::Debug for PeerResponse {
     }
 }
 
-impl PeerResponse {
+impl PeerResponse<'_> {
     /// Run on the host's serialized, blocking write path. Recheck the receiving
     /// connection, then verify and sync through the task's original mapping lease.
+    /// Only a committed range counts on the receipt.
     pub fn commit(self, task: &mut DownloadTask<'_>) -> Result<CommittedRange, StreamError> {
-        task.commit_session_peer(&self.lease, &self.authorization, &self.encoded)
+        let range = self.lease.request().byte_range()?;
+        let committed =
+            task.commit_session_peer(&self.lease, &self.authorization, &self.encoded)?;
+        self.content
+            .count_verified(range.end.saturating_sub(range.start));
+        Ok(committed)
     }
-}
-
-/// Fetch one P2SP (scope 1) range under the lease's exact mapping. Opening the
-/// stream, writing and reading share a 30-second deadline. Dropping this future
-/// cancels the request and releases the lease. Do not count bytes before commit.
-pub async fn fetch_range(
-    session: &NativeSession,
-    lease: RangeLease,
-) -> Result<PeerResponse, StreamError> {
-    fetch_reserved(session, lease, None).await
 }
 
 /// `queued` tells whether the peer already holds another request of the same task.
@@ -366,23 +410,24 @@ pub(crate) fn download_slot(queued: bool) -> Option<SemaphorePermit<'static>> {
     DOWNLOADS.try_acquire().ok()
 }
 
-pub(crate) async fn fetch_reserved(
-    session: &NativeSession,
+/// Fetch one range under the lease's exact mapping. Opening the stream, writing and reading
+/// share one deadline.
+pub(crate) async fn fetch<'x>(
+    content: &'x Content<'x>,
     mut lease: RangeLease,
     reserved: Option<SemaphorePermit<'static>>,
-) -> Result<PeerResponse, StreamError> {
+) -> Result<PeerResponse<'x>, StreamError> {
     if lease.is_cancelled() {
         return Err(XferError::StaleRange.into());
     }
-    authorize(session, lease.binding())?;
+    authorize(content, lease.binding())?;
     let limit = lease.request().max_response_bytes()?;
     let slot = reserved
         .or_else(|| download_slot(false))
         .ok_or(StreamError::Busy)?;
     let request = lease.request().encode();
     let exchange = async {
-        let mut stream = session.open_bi().await?;
-        stream.write_all(&request).await?;
+        let mut stream = content.open_bi(StreamKind::Range, &request).await?;
         stream.finish()?;
         stream.read_to_end(limit).await
     };
@@ -393,8 +438,9 @@ pub(crate) async fn fetch_reserved(
     };
     Ok(PeerResponse {
         lease,
-        authorization: session.authorization_check(),
+        authorization: content.session().authorization_check(),
         encoded,
+        content,
         _slot: slot,
     })
 }

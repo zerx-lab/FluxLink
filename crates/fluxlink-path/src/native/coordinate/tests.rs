@@ -10,16 +10,14 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::nat::{MappingBehavior, PortAllocation};
-use fluxlink_proto::ticket::{PROTOCOL_VERSION, SignedTicket};
-use noq::{AsyncUdpSocket, Connection, ConnectionError, Endpoint, Incoming, VarInt};
+use fluxlink_proto::ticket::{MAX_TICKET_BYTES, PROTOCOL_VERSION, SignedTicket};
+use noq::{AsyncUdpSocket, Connection, ConnectionError, Endpoint, Incoming, VarInt, WriteError};
 
 use super::*;
 use crate::nat_probe::{NatProbeObserver, PROBE_MESSAGE_LEN, ProbeMode, ProbeOffer};
 use crate::native::socket::Guarded;
 use crate::native::tests::{allow_all, ticket};
-use crate::native::{
-    Admission, Message, NativeEndpoint, NativeSession, TICKET_LIMIT, quarantine_transport,
-};
+use crate::native::{Admission, Message, NativeEndpoint, NativeSession, quarantine_transport};
 use crate::relay_control::gate::DirectGate;
 use crate::relay_control::{PEER, PeerAddress};
 use crate::rpk::Identity;
@@ -430,7 +428,7 @@ impl Attacker {
     async fn message(&self, limit: Duration) -> Test<(u8, Vec<u8>)> {
         let reading = async {
             let mut recv = self.connection.accept_uni().await?;
-            Test::Ok(recv.read_to_end(TICKET_LIMIT).await?)
+            Test::Ok(recv.read_to_end(MAX_TICKET_BYTES).await?)
         };
         let message = timeout(limit, reading).await??;
         let (kind, body) = message.split_first().ok_or("an empty message")?;
@@ -676,6 +674,10 @@ async fn a_violation_ends_the_session_of_a_responder() -> Test {
     let tail = no_budget.len().saturating_sub(2);
     no_budget.truncate(tail);
     no_budget.extend_from_slice(&[0; 2]);
+    let mut too_long = vec![0; MAX_TICKET_BYTES + 2];
+    if let Some(kind) = too_long.first_mut() {
+        *kind = RENEW;
+    }
     let cases: [(&str, Vec<u8>); 12] = [
         ("the same number", wire(&survey(1))),
         ("a lower number", wire(&survey(0))),
@@ -686,8 +688,8 @@ async fn a_violation_ends_the_session_of_a_responder() -> Test {
         ("trailing bytes", vec![3, 0, 0, 0, 9, 0]),
         ("an unknown reason", vec![7, 0, 0, 0, 9, 7]),
         ("a proposal without budget", no_budget),
-        ("an unknown kind", vec![8, 0, 0, 0, 9]),
-        ("kind zero", vec![0, 0, 0, 0, 9]),
+        ("an unreadable renewal", vec![RENEW, 0]),
+        ("a renewal above the limit", too_long),
         ("nothing", Vec::new()),
     ];
     for (name, message) in cases {
@@ -696,6 +698,35 @@ async fn a_violation_ends_the_session_of_a_responder() -> Test {
         attacker.send_raw(&message).await?;
         assert!(attacker.is_expelled().await?, "{name}");
         assert!(honest.ticket().is_err(), "{name}");
+    }
+    Ok(())
+}
+
+/// An unknown message is refused at its type byte. It may have any length or never end, and
+/// must not hold up the renewals behind it.
+#[tokio::test]
+async fn an_unknown_control_message_is_discarded() -> Test {
+    let relay = FakeRelay::truthful()?;
+    let traversal = relay.measured(counting())?;
+    let (honest, peer) = relay.surveyed(&traversal).await?;
+    let unsupported = VarInt::from_u32(AppErrorCode::Unsupported.as_u32());
+    let cases = [
+        vec![0, 0, 0, 0, 9],
+        vec![8, 0, 0, 0, 9],
+        vec![u8::MAX],
+        vec![8; 2 * MAX_TICKET_BYTES],
+    ];
+    for message in cases {
+        let mut unfinished = peer.connection.open_uni().await?;
+        match unfinished.write_all(&message).await {
+            Ok(()) | Err(WriteError::Stopped(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Streams are read in order, so an answered renewal means that this one is dealt with.
+        peer.settle().await?;
+        let stopped = timeout(SOON, unfinished.stopped()).await??;
+        assert_eq!(stopped, Some(unsupported));
+        honest.ticket()?;
     }
     Ok(())
 }

@@ -18,6 +18,7 @@ use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{
     ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
     TicketPayload,
@@ -434,7 +435,7 @@ fn ticket(id: u8, instance: [u8; 16], issued_at: i64, expires_at: i64) -> Signed
             punch_budget: 0,
             issued_at,
             expires_at,
-            app_scope: 2,
+            app_scope: AppScope::DEVICE_LINK,
             app_claims: Vec::new(),
         },
         &SigningKey::from_bytes(&[1; 32]),

@@ -6,13 +6,16 @@ use crate::codec::{
     take_str, take_u8, take_u32, take_u64,
 };
 use crate::nat::CandidateKind;
-use crate::ticket::{AuditTraceId, PeerId, TicketId};
+use crate::ticket::{AuditTraceId, PeerId, TicketId, TicketPayload};
 use crate::{AppErrorCode, ProtoError};
 
 const POLICY_ENVELOPE_SIGN_DOMAIN: &[u8] = b"fluxlink-policy-envelope-v2";
 
 /// Wire length of [`ContentId`] (`32B blake3_root_hash + 8B total_bytes`).
 pub const CONTENT_ID_WIRE_LEN: usize = 40;
+
+/// Longest content that can be exchanged. Keeps rounded Bao tree offsets within `u64`.
+pub const MAX_CONTENT_BYTES: u64 = 1 << 62;
 
 /// Protocol-agnostic primary key for immutable verifiable content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -492,6 +495,14 @@ pub enum ObservabilityEventKind {
         /// Path that carries the session from now on.
         path: SessionPath,
     },
+    /// An established session goes on under a renewed ticket, which keeps the trace ID. Both
+    /// ends emit it, so that a host can store the later expiry of its claim on the trace.
+    SessionRenewed {
+        /// ID of the new ticket.
+        ticket_id: TicketId,
+        /// Expiry of the new ticket (Unix epoch seconds).
+        expires_at: i64,
+    },
     /// An established session ended. Emitted once for each `SessionEstablished`.
     SessionClosed {
         /// Path that carried the session.
@@ -566,14 +577,33 @@ pub struct ObservabilityEvent {
     pub kind: ObservabilityEventKind,
 }
 
+/// Terminal code of a receipt by an end that asked for no data under the ticket and sent
+/// none, see [`TransferReceipt::unused`]. The prefix `OK_` means that nothing went wrong.
+pub const TERMINAL_UNUSED: &str = "OK_UNUSED";
+
+/// Terminal code of a receipt by an end that tried to connect under the ticket, while no
+/// session was ever established, see [`TransferReceipt::unreachable`].
+pub const TERMINAL_UNREACHABLE: &str = "ERR_UNREACHABLE";
+
+/// Terminal code of a receipt for a transfer that the host dropped without finishing it.
+pub const TERMINAL_ABORTED: &str = "ERR_ABORTED";
+
+/// Terminal code of a receipt that was signed after the process lost the state of the
+/// transfer. Its byte counts are lower bounds.
+pub const TERMINAL_RECOVERED: &str = "ERR_RECOVERED";
+
 /// A reporter's statement. Even corroboration does not prove the content of a direct transfer.
+///
+/// Each end makes at most one for a ticket and its renewals, which share one trace ID, and must
+/// not use any of them afterwards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferReceipt {
     /// End-to-end audit trace identifier.
     pub audit_trace_id: AuditTraceId,
-    /// Capability ticket identifier.
+    /// Ticket that the session was admitted with. A renewal does not change it, so both ends
+    /// name the same one.
     pub ticket_id: TicketId,
-    /// Host application ID.
+    /// Application ID of the ticket: the initiator's, also in the responder's receipt.
     pub app_id: u32,
     /// Local peer public key.
     pub local_peer: PeerId,
@@ -583,12 +613,77 @@ pub struct TransferReceipt {
     pub content_id: Option<ContentId>,
     /// Payload bytes received from `remote_peer`, verified and committed locally.
     pub verified_bytes: u64,
-    /// Payload bytes sent to `remote_peer` and accepted by QUIC.
+    /// Payload bytes sent to `remote_peer`, each write counted before it starts. Only in a
+    /// [`TERMINAL_RECOVERED`] receipt can this be less than `remote_peer` verified.
     pub sent_bytes: u64,
-    /// Session duration in milliseconds.
+    /// Session duration in milliseconds, 0 if the ticket carried no transfer.
     pub duration_ms: u64,
-    /// Optional terminal error/governance code label.
+    /// Label of the [`AppErrorCode`] that ended the session, a `TERMINAL_*` code, or one that
+    /// the host defines. 1 to 64 visible ASCII characters. [`TERMINAL_UNUSED`] and
+    /// [`TERMINAL_UNREACHABLE`] deny any transfer, so both byte counts must be 0.
     pub terminal_code: Option<String>,
+}
+
+impl TransferReceipt {
+    /// Statement of `local`, a party of `ticket`, that it asked for no data under the ticket
+    /// and sent none: it never tried to connect, or a session was established but no transfer
+    /// started. A responder to which nobody connected states this as well.
+    ///
+    /// An end that asked for data must not state it, even if none arrived: the other end counts
+    /// a write before it starts, and one counted byte makes this a dispute. Its receipt comes
+    /// from the transfer, with zero bytes. Use [`Self::unreachable`] if `local` tried and no
+    /// session was established, and [`Self::recovered`] if the process lost its state and
+    /// cannot tell.
+    pub fn unused(ticket: &TicketPayload, local: PeerId) -> Result<Self, ProtoError> {
+        Self::empty(ticket, local, TERMINAL_UNUSED)
+    }
+
+    /// Statement of `local`, a party of `ticket`, that it tried to connect under the ticket,
+    /// but no session was ever established, whatever the reason. The other end may not have
+    /// noticed any attempt and state [`Self::unused`].
+    pub fn unreachable(ticket: &TicketPayload, local: PeerId) -> Result<Self, ProtoError> {
+        Self::empty(ticket, local, TERMINAL_UNREACHABLE)
+    }
+
+    /// Statement of `local`, a party of `ticket`, after the process lost the state of the
+    /// transfer, for example in a crash. Pass the counts that were stored last, or 0 if there
+    /// are none. They are lower bounds, see
+    /// [`SignedReceipt::reconcile`](crate::admission::SignedReceipt::reconcile).
+    pub fn recovered(
+        ticket: &TicketPayload,
+        local: PeerId,
+        verified_bytes: u64,
+        sent_bytes: u64,
+        duration_ms: u64,
+    ) -> Result<Self, ProtoError> {
+        Ok(Self {
+            verified_bytes,
+            sent_bytes,
+            duration_ms,
+            ..Self::empty(ticket, local, TERMINAL_RECOVERED)?
+        })
+    }
+
+    /// Zero counts under this terminal code. Fails if `local` is not a party of `ticket`.
+    fn empty(ticket: &TicketPayload, local: PeerId, code: &str) -> Result<Self, ProtoError> {
+        let remote_peer = match (local == ticket.initiator_pk, local == ticket.responder_pk) {
+            (true, false) => ticket.responder_pk,
+            (false, true) => ticket.initiator_pk,
+            _ => return Err(ProtoError::InvalidReceipt),
+        };
+        Ok(Self {
+            audit_trace_id: ticket.audit_trace_id,
+            ticket_id: ticket.ticket_id,
+            app_id: ticket.app_id,
+            local_peer: local,
+            remote_peer,
+            content_id: ticket.binding.map(|binding| binding.content_id),
+            verified_bytes: 0,
+            sent_bytes: 0,
+            duration_ms: 0,
+            terminal_code: Some(code.to_owned()),
+        })
+    }
 }
 
 #[cfg(test)]

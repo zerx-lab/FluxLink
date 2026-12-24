@@ -55,7 +55,7 @@
   - **统一出口**：agent 全部公网 HTTPS 请求走 `native/agent/src/egress.rs`；P2SP daemon 默认构建不含任何公网 HTTP/WebSocket 客户端。
   - **未来复用（Phase 6）**：`native/agent/src/link.rs` 的 L2 跨网设备直连复用同一套 `fluxlink-path`，切为 `SessionPolicy::Persistent`（Path 0 转 `PathStatus::Backup` 热备 + 在线续期票据）并按需开启 `pq-hybrid` 混合后量子密钥交换；企业代理环境下由 agent 经 `egress.rs` 注入 `RelayTransport` 提供合规的 HTTPS WebSocket 443 隧道。
 
-**接入门禁**由 agent 在首次目录请求前检查授权、公开性和全部重定向，在路由、解析或凭据变化时重新评估。禁止以摘要查询绕开隐私条件。daemon 按 v2 校验票据与 `binding`，直连后仍由 agent 续业务授权。策略全量与增量按 [07 §3.2](07-community-governance-and-protocol-extensibility.md) 同步。`audit.drain` 只交付待签声明，agent 用对应端点密钥生成 `SignedReceipt`，回执队列去重、限制容量并在用户关闭时清空。D7 未批准前禁止实际社区数据流。
+**接入门禁**由 agent 在首次目录请求前检查授权、公开性和全部重定向，在路由、解析或凭据变化时重新评估。禁止以摘要查询绕开隐私条件。daemon 按 v2 校验票据与 `binding`，直连后仍由 agent 续业务授权。策略全量与增量按 [07 §3.2](07-community-governance-and-protocol-extensibility.md) 同步。`audit.drain` 只交付待签声明，agent 用对应端点密钥生成 `SignedReceipt`，回执队列去重并限制容量，用户关闭后仍须交完已有票据的回执。D7 未批准前禁止实际社区数据流。
 
 ### 2.2 平台与编译期门控
 

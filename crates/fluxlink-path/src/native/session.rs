@@ -10,26 +10,24 @@ use std::time::Duration;
 use bytes::Bytes;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEventKind, SessionCloseReason, SessionPath};
-use fluxlink_proto::ticket::{SignedTicket, TicketId};
+use fluxlink_proto::registry::{AppScope, StreamKind};
+use fluxlink_proto::ticket::{MAX_TICKET_BYTES, SignedTicket, TicketId};
 use noq::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use super::coordinate::{self, Signal, TraversalState};
+use super::renewal::{RENEW, RENEWED, RenewalMessage};
 use super::{
-    Message, NativeError, RelayLink, SessionGuards, StreamPair, TICKET_LIMIT, application_code,
-    close_denied, denial_code, relay_end, unix_time, upgrade,
+    Content, Message, NativeError, RelayLink, SessionGuards, StreamPair, application_code,
+    close_denied, denial_code, relay_end, renewal, unix_time, upgrade,
 };
 use crate::authorization::deny;
 use crate::events::EventKeys;
 use crate::{ConnectionPath, PathError, PeerConn, PeerPair, SessionAuthorization, relay_control};
 
 const WRITE_BATCH: usize = 64 * 1024;
-/// Prefix of a control stream with one canonical ticket that is to replace the current one.
-const RENEW: u8 = 1;
-/// Prefix of the answer: ticket ID, then a big-endian `u32` with zero or the refusal code.
-const RENEWED: u8 = 2;
 const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
 /// From a refusal to the next renewal. It bounds the signature checks that a peer can cause.
 const RENEW_BACKOFF: Duration = Duration::from_secs(1);
@@ -43,6 +41,10 @@ pub(super) struct Live {
     pub(super) guards: Arc<SessionGuards>,
     retired: AtomicBool,
     ended: OnceLock<SessionCloseReason>,
+    /// The latest `expires_at` of all tickets that the session has had or was offered. A claim
+    /// on its content lasts until then. Locked before the record of the claims, so that a
+    /// claim and a renewal at the same time cannot miss each other.
+    last_expiry: Mutex<i64>,
     /// Admits one local renewal at a time.
     renewing: tokio::sync::Mutex<()>,
     /// The renewal that waits for the peer's answer.
@@ -174,7 +176,8 @@ impl Live {
         Ok(lease)
     }
 
-    /// Checks `ticket` as the successor of `current`, without installing it.
+    /// Checks `ticket` as the successor of `current`, without installing it. A claim on the
+    /// content covers it from now on, before the relay or the peer can hear of it.
     fn successor(
         &self,
         current: &SessionAuthorization,
@@ -201,10 +204,21 @@ impl Live {
             .ok_or(PathError::StaleConnection)?
             .route
             .check(self.guards.network.as_ref(), &next)?;
+        {
+            let mut end = self
+                .last_expiry
+                .lock()
+                .map_err(|_| PathError::StaleConnection)?;
+            *end = next.expires_at().max(*end);
+            if let Some(events) = &self.guards.events {
+                events.extend(next.payload().audit_trace_id, *end);
+            }
+        }
         Ok(Arc::new(next))
     }
 
-    /// Both ends may renew at once. Losing to the same ticket is a success.
+    /// Both ends may renew at once. Losing to the same ticket is a success, which the winner
+    /// has reported.
     fn install(
         &self,
         current: &Arc<SessionAuthorization>,
@@ -213,12 +227,21 @@ impl Live {
         if self
             .peer
             .send_if_modified(|peer| peer.install_lease(current, Arc::clone(next)))
-            || self.lease().ticket() == next.ticket()
         {
-            Ok(())
-        } else {
-            Err(PathError::StaleConnection.into())
+            // In the name of the replaced ticket, under which the host knows the session.
+            self.guards.emit(EventKeys::from(current.payload()), || {
+                let ticket = next.payload();
+                ObservabilityEventKind::SessionRenewed {
+                    ticket_id: ticket.ticket_id,
+                    expires_at: ticket.expires_at,
+                }
+            });
+            return Ok(());
         }
+        if self.lease().ticket() == next.ticket() {
+            return Ok(());
+        }
+        Err(PathError::StaleConnection.into())
     }
 
     /// The order is relay, peer, this side. Each step accepts a repeated ticket, so a caller
@@ -231,10 +254,7 @@ impl Live {
         }
         let next = self.successor(&current, ticket)?;
         let ticket = next.ticket();
-        let encoded = ticket.encode();
-        if encoded.len() > TICKET_LIMIT {
-            return Err(NativeError::TooLong);
-        }
+        let request = renewal::request(ticket)?;
         // On a direct path the session may have outlived its relay allocation.
         if let Some(relay) = &self.relay
             && relay.control.close_reason().is_none()
@@ -246,7 +266,7 @@ impl Live {
             .unanswered
             .lock()
             .map_err(|_| PathError::StaleConnection)? = Some((ticket.payload.ticket_id, reply));
-        self.send_control(RENEW, encoded).await?;
+        self.send_control(RENEW, request).await?;
         accepted(answer.await.map_err(|_| PathError::StaleConnection)?)?;
         self.install(&current, &next)
     }
@@ -268,7 +288,8 @@ impl Live {
     }
 
     /// Serves the peer's control streams until the connection closes. An error is a protocol
-    /// violation. A refused renewal is not: the session stays on its ticket.
+    /// violation. A refused renewal is not: the session stays on its ticket. Neither is a
+    /// message of an unknown kind, which a later version may send.
     async fn serve_control(&self) -> Result<(), NativeError> {
         let mut refused_until: Option<Instant> = None;
         loop {
@@ -276,55 +297,62 @@ impl Live {
                 self.connection.closed().await;
                 return Ok(());
             };
-            let message = match recv.read_to_end(TICKET_LIMIT.saturating_add(1)).await {
-                Ok(message) => message,
+            let mut kind = [0];
+            match recv.read(&mut kind).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Err(NativeError::Quarantine),
+                // The peer gave up on this message, or the connection was lost.
+                Err(_) => continue,
+            }
+            let [kind] = kind;
+            if !matches!(kind, RENEW | RENEWED) && !Signal::KINDS.contains(&kind) {
+                // The messages behind this one must not wait for its end.
+                let code = VarInt::from_u32(AppErrorCode::Unsupported.as_u32());
+                let _closed = recv.stop(code);
+                continue;
+            }
+            let body = match recv.read_to_end(MAX_TICKET_BYTES).await {
+                Ok(body) => body,
                 Err(noq::ReadToEndError::TooLong) => return Err(NativeError::TooLong),
-                // The peer gave up on this request, or the connection was lost.
                 Err(noq::ReadToEndError::Read(_)) => continue,
             };
-            match message.split_first() {
-                Some((&RENEW, body)) => {
+            match RenewalMessage::decode_body(kind, &body)? {
+                Some(RenewalMessage::Renew(ticket)) => {
                     if let Some(until) = refused_until.take() {
                         sleep_until(until).await;
                     }
-                    let ticket = SignedTicket::decode(body)?;
                     let id = ticket.payload.ticket_id;
                     let refusal = self
-                        .accept_renewal(ticket)
+                        .accept_renewal(*ticket)
                         .err()
                         .map(|error| denial_code(&error).as_u32());
-                    let mut answer = Vec::with_capacity(20);
-                    answer.extend_from_slice(&id.0);
-                    answer.extend_from_slice(&refusal.unwrap_or(0).to_be_bytes());
-                    let _closed = self.send_control(RENEWED, answer.into()).await;
+                    let answer = renewal::answer(id, refusal.unwrap_or(0));
+                    let _closed = self.send_control(RENEWED, answer).await;
                     if refusal.is_some() {
                         refused_until = Instant::now().checked_add(RENEW_BACKOFF);
                     }
                 }
-                Some((&RENEWED, body)) => self.answered(body)?,
-                Some((&kind, body)) => {
-                    let signal = Signal::decode(kind, body).ok_or(NativeError::Quarantine)?;
+                Some(RenewalMessage::Renewed { ticket_id, code }) => {
+                    self.answered(ticket_id, code)?;
+                }
+                None => {
+                    let signal = Signal::decode(kind, &body).ok_or(NativeError::Quarantine)?;
                     // The coordinator always listens. Only a flood fills its queue.
                     self.signals
                         .try_send(signal)
                         .map_err(|_| NativeError::Quarantine)?;
                 }
-                None => return Err(NativeError::Quarantine),
             }
         }
     }
 
     /// Ignores a late answer to a renewal that the caller has given up.
-    fn answered(&self, body: &[u8]) -> Result<(), NativeError> {
-        let (id, code) = body
-            .split_first_chunk::<16>()
-            .and_then(|(id, code)| Some((id, u32::from_be_bytes(code.try_into().ok()?))))
-            .ok_or(NativeError::Quarantine)?;
+    fn answered(&self, ticket: TicketId, code: u32) -> Result<(), NativeError> {
         let mut unanswered = self
             .unanswered
             .lock()
             .map_err(|_| PathError::StaleConnection)?;
-        if let Some((_, reply)) = unanswered.take_if(|(pending, _)| pending.0 == *id) {
+        if let Some((_, reply)) = unanswered.take_if(|(pending, _)| *pending == ticket) {
             // The caller may have been cancelled just now.
             let _cancelled = reply.send(code);
         }
@@ -426,6 +454,7 @@ pub struct PacketCount {
 pub struct NativeSession {
     pub(super) live: Arc<Live>,
     first: Mutex<Option<StreamPair>>,
+    admitted: Arc<SessionAuthorization>,
     monitor: JoinHandle<()>,
 }
 
@@ -456,6 +485,7 @@ impl NativeSession {
         first: Option<StreamPair>,
     ) -> Self {
         let (signals, inbox) = mpsc::channel(coordinate::INBOX);
+        let admitted = peer.lease();
         let live = Arc::new(Live {
             endpoint: endpoint.clone(),
             connection,
@@ -464,6 +494,7 @@ impl NativeSession {
             guards,
             retired: AtomicBool::new(false),
             ended: OnceLock::new(),
+            last_expiry: Mutex::new(admitted.expires_at()),
             renewing: tokio::sync::Mutex::new(()),
             unanswered: Mutex::new(None),
             network_changed: Notify::new(),
@@ -480,6 +511,7 @@ impl NativeSession {
         Self {
             live,
             first: Mutex::new(first),
+            admitted,
             monitor,
         }
     }
@@ -487,6 +519,12 @@ impl NativeSession {
     /// Recheck time, current network permission and revocations before returning the ticket.
     pub fn ticket(&self) -> Result<SessionTicket, NativeError> {
         self.live.ticket().map(SessionTicket)
+    }
+
+    /// The ticket with which this session was admitted. The transfer receipt names this one,
+    /// even after a renewal, and so must a receipt for a transfer that a crash interrupted.
+    pub fn admission_ticket(&self) -> &SignedTicket {
+        self.admitted.ticket()
     }
 
     /// Continues this session on a fresh ticket with the same parties and business scope and
@@ -574,9 +612,50 @@ impl NativeSession {
         .await
     }
 
+    /// The only way to move data on a P2SP session. It works once per match, which is a ticket
+    /// with all of its renewals: this claims the match in the host's
+    /// [`SessionEvents`](crate::SessionEvents). From then on no other session of the match is
+    /// admitted. One that exists already stays open, but is of no use.
+    pub fn content(&self) -> Result<Content<'_>, NativeError> {
+        let ticket = self.ticket()?;
+        let payload = &ticket.payload;
+        let binding = payload
+            .binding
+            .filter(|_| payload.app_scope == AppScope::P2SP)
+            .ok_or_else(|| deny("ticket does not authorize content"))?;
+        let events = self.live.guards.events.as_deref();
+        let events = events.ok_or(NativeError::EventSinkRequired)?;
+        {
+            let end = self.live.last_expiry.lock();
+            let end = end.map_err(|_| PathError::StaleConnection)?;
+            events.claim(payload.audit_trace_id, *end)?;
+        }
+        Ok(Content::new(self, events, binding))
+    }
+
+    /// A P2SP ticket never authorizes host data. No renewal can change the scope.
+    fn require_general(&self) -> Result<(), NativeError> {
+        if self.ticket()?.payload.app_scope == AppScope::P2SP {
+            return Err(NativeError::ContentOnly);
+        }
+        Ok(())
+    }
+
     /// Open a stream. As in QUIC, the peer sees it only after a write, FIN or reset.
+    /// A P2SP session refuses it, see [`Self::content`].
     pub async fn open_bi(&self) -> Result<NativeStream<'_>, NativeError> {
-        self.ticket()?;
+        self.require_general()?;
+        self.open().await
+    }
+
+    /// A P2SP session refuses this, see [`Self::content`].
+    pub async fn accept_bi(&self) -> Result<NativeStream<'_>, NativeError> {
+        self.require_general()?;
+        self.accept().await
+    }
+
+    /// The caller has checked the ticket.
+    pub(super) async fn open(&self) -> Result<NativeStream<'_>, NativeError> {
         let reserved = self
             .first
             .lock()
@@ -589,7 +668,7 @@ impl NativeSession {
         Ok(NativeStream::new(self, pair))
     }
 
-    pub async fn accept_bi(&self) -> Result<NativeStream<'_>, NativeError> {
+    pub(super) async fn accept(&self) -> Result<NativeStream<'_>, NativeError> {
         let pair = self.guarded(self.live.connection.accept_bi()).await?;
         Ok(NativeStream::new(self, pair))
     }
@@ -614,8 +693,20 @@ impl NativeSession {
         self.datagram_limit()
     }
 
+    /// A P2SP session refuses this, see [`Self::content`].
     pub fn send_datagram(&self, data: Bytes) -> Result<(), NativeError> {
-        self.ticket()?;
+        self.require_general()?;
+        self.queue_datagram(data)
+    }
+
+    /// A P2SP session refuses this, see [`Self::content`].
+    pub async fn read_datagram(&self) -> Result<Bytes, NativeError> {
+        self.require_general()?;
+        self.next_datagram().await
+    }
+
+    /// The caller has checked the ticket.
+    pub(super) fn queue_datagram(&self, data: Bytes) -> Result<(), NativeError> {
         let max = self
             .datagram_limit()
             .ok_or(PathError::DatagramsUnavailable)?;
@@ -629,7 +720,7 @@ impl NativeSession {
         Ok(self.live.connection.send_datagram(data)?)
     }
 
-    pub async fn read_datagram(&self) -> Result<Bytes, NativeError> {
+    pub(super) async fn next_datagram(&self) -> Result<Bytes, NativeError> {
         self.guarded(self.live.connection.read_datagram()).await
     }
 }
@@ -696,6 +787,28 @@ impl<'a> NativeStream<'a> {
         self.send.finish()?;
         self.finished = true;
         Ok(())
+    }
+
+    /// Read the type byte of a stream from [`Content::accept_bi`]. `None` is a kind that this
+    /// library does not implement, or none at all: both directions have been reset with
+    /// [`AppErrorCode::Unsupported`], and the session goes on.
+    ///
+    /// The peer can withhold the byte. Bound this like any other read.
+    pub async fn read_kind(&mut self) -> Result<Option<StreamKind>, NativeError> {
+        let mut byte = [0];
+        let read = self.session.guarded(self.recv.read(&mut byte)).await?;
+        let [byte] = byte;
+        if read.is_some() {
+            self.received = add(self.received, 1);
+            if let Some(kind) = StreamKind::from_u8(byte) {
+                return Ok(Some(kind));
+            }
+        }
+        // The peer may have given up either direction already.
+        let code = VarInt::from_u32(AppErrorCode::Unsupported.as_u32());
+        let _closed = (self.recv.stop(code), self.send.reset(code));
+        self.finished = true;
+        Ok(None)
     }
 
     /// Read one FIN-delimited response, checking the bound before growing the result.

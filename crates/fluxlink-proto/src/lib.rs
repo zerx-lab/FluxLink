@@ -12,6 +12,7 @@ pub mod error;
 pub mod governance;
 pub mod nat;
 pub mod policy;
+pub mod registry;
 pub mod revocation;
 pub mod ticket;
 pub mod transparency;

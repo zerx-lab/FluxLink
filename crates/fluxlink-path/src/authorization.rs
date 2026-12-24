@@ -17,6 +17,17 @@ pub struct PeerPair {
     pub remote: PeerId,
 }
 
+impl PeerPair {
+    /// The identity with which this endpoint authenticated itself.
+    pub fn local(&self) -> PeerId {
+        if self.remote == self.initiator {
+            self.responder
+        } else {
+            self.initiator
+        }
+    }
+}
+
 /// A denial, and whether the ticket's identifiers may be trusted for correlation.
 #[derive(Debug)]
 pub(crate) struct Refusal {
@@ -158,6 +169,7 @@ impl SessionAuthorization {
             || old.app_scope != new.app_scope
             || old.binding != new.binding
             || old.app_claims != new.app_claims
+            || old.audit_trace_id != new.audit_trace_id
         {
             return Err(deny(
                 "replacement must extend the lease without changing its business scope",

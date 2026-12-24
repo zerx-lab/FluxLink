@@ -1,3 +1,4 @@
+use std::future::poll_fn;
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroUsize;
@@ -12,11 +13,13 @@ use fluxlink_path::native::{NativeEndpoint, NativeError, SessionGuards};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
     AuthDecision, ConnectionPath, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
-    SessionAuthorizer, build_endpoint_config, build_transport_config, rpk_sni_for_peer,
+    QuarantineConfig, SessionAuthorizer, build_endpoint_config, build_transport_config,
+    rpk_sni_for_peer,
 };
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::nat::{Candidate, CandidateKind};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -25,7 +28,9 @@ use fluxlink_sock::socket::bind_udp_socket;
 use fluxlink_sock::{InterfaceAddr, InterfaceInfo, NetworkPolicy};
 use noq::udp::RecvMeta;
 use noq::{AsyncUdpSocket, Runtime, UdpSender};
+use socket2::{Domain, Socket, Type};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -60,7 +65,7 @@ impl NetworkPolicy for Policy {
 
 impl PolicyGuard for Policy {
     fn check_ticket(&self, ticket: &SignedTicket) -> PolicyDecision {
-        if ticket.payload.app_id == 1 && ticket.payload.app_scope == 1 {
+        if ticket.payload.app_id == 1 && ticket.payload.app_scope == AppScope::DEVICE_LINK {
             PolicyDecision::Allow
         } else {
             PolicyDecision::Deny {
@@ -139,7 +144,7 @@ fn ticket_for(initiator: u8, id: u8, budget: u16) -> TestResult<SignedTicket> {
             punch_budget: budget,
             issued_at: now,
             expires_at: now.saturating_add(120),
-            app_scope: 1,
+            app_scope: AppScope::DEVICE_LINK,
             app_claims: b"direct".to_vec(),
             binding: Some(ContentBinding {
                 content_id: ContentId {
@@ -1043,6 +1048,74 @@ async fn accept_queue_and_responder_punch_coexist() -> TestResult {
     assert_eq!(direct.ticket()?.payload.ticket_id, TicketId([20; 16]));
     assert_eq!(accepted.ticket()?.payload.ticket_id, TicketId([21; 16]));
     assert_eq!(unrelated.ticket()?.payload.ticket_id, TicketId([21; 16]));
+    Ok(())
+}
+
+/// Completing a handshake takes no ticket, so one address must not hold all calls of a host.
+#[tokio::test]
+async fn one_source_network_cannot_hold_every_accept_call() -> TestResult {
+    /// Calls that one source network may hold.
+    const SHARE: usize = 4;
+    let policy = Arc::new(Policy::default());
+    // One dual-stack listener gives the two sources distinct loopback addresses. Windows makes
+    // IPv6 sockets IPv6-only by default.
+    let wildcard = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+    wildcard.set_only_v6(false)?;
+    wildcard.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    let b = NativeEndpoint::from_udp(
+        wildcard.into(),
+        Identity::from_seed([B; 32])?,
+        guards(&policy),
+        PeerConnConfig {
+            // Longer than this test, so that no silent peer loses its call meanwhile.
+            quarantine: QuarantineConfig {
+                auth_timeout_ms: 5_000,
+                ..QuarantineConfig::default()
+            },
+            ..PeerConnConfig::default()
+        },
+    )?;
+    let port = b.local_addr()?.port();
+
+    let silent = noq::Endpoint::new(
+        build_endpoint_config(),
+        None,
+        UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))?,
+        Arc::new(noq::TokioRuntime),
+    )?;
+    let identity = Identity::from_seed([A; 32])?;
+    let sni = rpk_sni_for_peer(peer(B))?;
+    let mut attempts = JoinSet::new();
+    for _ in 0..=SHARE {
+        let transport = build_transport_config(true, ConnectionPath::Direct)?;
+        let tls = identity.client_config(peer(B), transport)?;
+        let target = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        attempts.spawn(silent.connect_with(tls, target, &sni.to_str())?);
+    }
+    let dial = async {
+        let mut held = Vec::new();
+        while held.len() < SHARE {
+            held.push(attempts.join_next().await.ok_or("no attempt left")???);
+        }
+        // Not refused either: an honest peer behind the same address tries again by itself.
+        let last = timeout(Duration::from_millis(300), attempts.join_next()).await;
+        assert!(last.is_err(), "{last:?}");
+        let honest = endpoint(A, &policy)?;
+        let target = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let session = honest.connect(target, peer(B), ticket(80, 0)?).await?;
+        TestResult::Ok((session, held))
+    };
+    let mut calls: Vec<_> = (0..=SHARE).map(|_| Box::pin(b.accept())).collect();
+    let first = poll_fn(|cx| {
+        calls
+            .iter_mut()
+            .map(|call| call.as_mut().poll(cx))
+            .find(Poll::is_ready)
+            .unwrap_or(Poll::Pending)
+    });
+    let (accepted, dialed) = timeout(LIMIT, async { tokio::join!(first, dial) }).await?;
+    let (client, _held) = dialed?;
+    assert_eq!(accepted?.ticket()?, client.ticket()?);
     Ok(())
 }
 

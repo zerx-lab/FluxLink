@@ -146,25 +146,22 @@ async fn moved(moves: &mut watch::Receiver<Moves>, own: u32) {
     }
 }
 
-fn is_global(ip: IpAddr) -> bool {
+/// Whether `ip` has a meaning only within one network, but beyond a single host.
+pub(super) fn is_internal(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
             // 100.64.0.0/10 is shared between the customers of a carrier.
             let shared = a == 100 && (64..128).contains(&b);
-            !(v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || shared)
+            v4.is_private() || v4.is_link_local() || shared
         }
-        IpAddr::V6(v6) => {
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local())
-        }
+        IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
     }
+}
+
+fn is_global(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    !(is_internal(ip) || ip.is_loopback() || ip.is_unspecified())
 }
 
 /// Whether a search is worth its cost. An unknown NAT is not a low chance, so that comes first.

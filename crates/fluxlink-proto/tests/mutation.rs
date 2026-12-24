@@ -9,6 +9,7 @@ use fluxlink_proto::control::{
     ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
     TransferReceipt,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -128,8 +129,9 @@ fn payload(relay_target: RelayTarget) -> TicketPayload {
         punch_budget: 64,
         issued_at: 1_700_000_000,
         expires_at: 1_700_000_180,
-        app_scope: 1,
-        app_claims: b"content-claim".to_vec(),
+        app_scope: AppScope::P2SP,
+        // The responder uses app 1000.
+        app_claims: vec![1, 0, 0, 0x03, 0xE8],
     }
 }
 
@@ -208,7 +210,7 @@ fn mutated_receipts_are_never_credited() -> TestResult {
             terminal_code: Some("ERR_CONTENT_REVOKED".into()),
         },
         &initiator(),
-    );
+    )?;
     survives(&receipt.encode(), |bytes| {
         let receipt = SignedReceipt::decode(bytes).ok()?;
         let credited = receipt.reconcile(&issued, None).is_ok();

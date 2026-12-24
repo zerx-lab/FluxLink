@@ -16,6 +16,7 @@ use fluxlink_path::{
 use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, TransferReceipt,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -142,7 +143,7 @@ fn ticket(expires_at: i64, flags: TicketFlags) -> SignedTicket {
             ticket_id: TicketId([1; 16]),
             audit_trace_id: AuditTraceId([2; 16]),
             app_id: 1,
-            app_scope: 1,
+            app_scope: AppScope::DEVICE_LINK,
             app_claims: b"allowed".to_vec(),
             policy_epoch: 7,
             flags,
@@ -535,7 +536,7 @@ async fn relay_refusals_reach_the_host_before_contacting_rv() -> TestResult {
         let log = Arc::new(Log::default());
         let sink = Arc::clone(&log);
         let mut guards = trust.guards();
-        guards.events = Some(SessionEvents::new(sink));
+        guards.events = Some(Arc::new(SessionEvents::new(sink)));
         let relay = RelayEndpoint {
             role: RelayRole::Rv { rv_id: "rv" },
             instance: [9; 16],

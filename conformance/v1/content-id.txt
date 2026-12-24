@@ -1,0 +1,35 @@
+# Content IDs. Byte i of the content is i mod 251.
+
+case = one-byte
+expect = accept
+root_hash = 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213
+total_bytes = 1
+bytes = 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e2130000000000000001
+
+case = one-full-group
+expect = accept
+root_hash = f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4
+total_bytes = 16384
+bytes = f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde40000000000004000
+
+case = one-byte-over-a-group
+expect = accept
+root_hash = 1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f
+total_bytes = 16385
+bytes = 1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f0000000000004001
+
+case = three-groups
+expect = accept
+root_hash = efa61b933a8f94648b273d5a1370588c048486293c555c899b463a428a638a43
+total_bytes = 33268
+bytes = efa61b933a8f94648b273d5a1370588c048486293c555c899b463a428a638a4300000000000081f4
+
+case = truncated
+expect = reject
+refused_at = decode
+bytes = 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e21300000000000000
+
+case = trailing-byte
+expect = reject
+refused_at = decode
+bytes = 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213000000000000000100

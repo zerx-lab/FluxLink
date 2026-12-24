@@ -17,6 +17,9 @@ pub enum AppErrorCode {
     MappingRevoked = 0x464C_0004,
     /// The seeder lacks this range or has no free upload slot. Try another source.
     Unavailable = 0x464C_0005,
+    /// The peer does not implement this [`StreamKind`](crate::registry::StreamKind). Only the
+    /// stream ends, and nobody is penalized. Do not use the kind again in this session.
+    Unsupported = 0x464C_0006,
 }
 
 impl AppErrorCode {
@@ -33,6 +36,7 @@ impl AppErrorCode {
             0x464C_0003 => Some(Self::PolicyDenied),
             0x464C_0004 => Some(Self::MappingRevoked),
             0x464C_0005 => Some(Self::Unavailable),
+            0x464C_0006 => Some(Self::Unsupported),
             _ => None,
         }
     }
@@ -46,6 +50,7 @@ impl fmt::Display for AppErrorCode {
             Self::PolicyDenied => f.write_str("ERR_POLICY_DENIED"),
             Self::MappingRevoked => f.write_str("ERR_MAPPING_REVOKED"),
             Self::Unavailable => f.write_str("ERR_UNAVAILABLE"),
+            Self::Unsupported => f.write_str("ERR_UNSUPPORTED"),
         }
     }
 }
@@ -88,14 +93,46 @@ pub enum ProtoError {
         /// Actual inner payload bytes.
         actual: usize,
     },
+    /// Encoded ticket exceeds [`MAX_TICKET_BYTES`](crate::ticket::MAX_TICKET_BYTES).
+    #[error("encoded ticket too large: max {max} bytes, got {actual}")]
+    TicketTooLarge {
+        /// Maximum allowed encoded length.
+        max: usize,
+        /// Actual encoded length.
+        actual: usize,
+    },
     /// Unknown or reserved flag bits were set in `TicketFlags`.
     #[error("unknown ticket flag bits set: 0x{raw:04X}")]
     UnknownTicketFlags {
         /// Raw flag bits containing unsupported bits.
         raw: u16,
     },
-    #[error("receipt is inconsistent with the authorized endpoints or content")]
+    /// The number is 0 or 0xFFFF, which never name a scope.
+    #[error("invalid application scope 0x{raw:04X}")]
+    InvalidAppScope {
+        /// Number found in the ticket.
+        raw: u16,
+    },
+    /// Application ID 0 names no application.
+    #[error("ticket application ID must not be zero")]
+    InvalidAppId,
+    /// The claims of a P2SP ticket are neither empty nor the ID of another application.
+    #[error("invalid claims in a P2SP ticket")]
+    InvalidClaims,
+    /// A P2SP ticket names empty content, or more than
+    /// [`MAX_CONTENT_BYTES`](crate::control::MAX_CONTENT_BYTES).
+    #[error("invalid content length in a P2SP ticket: {total_bytes} bytes")]
+    InvalidContentLength {
+        /// Length found in the content binding.
+        total_bytes: u64,
+    },
+    /// A receipt does not fit its ticket or the other receipt, or it denies any transfer but
+    /// counts bytes.
+    #[error("receipt contradicts its ticket, the other receipt or itself")]
     InvalidReceipt,
+    /// The terminal code of a receipt is empty, too long, or not visible ASCII.
+    #[error("terminal code must be 1 to 64 visible ASCII characters")]
+    InvalidTerminalCode,
     /// Length-prefixed string field was not valid UTF-8.
     #[error("wire string field is not valid UTF-8")]
     InvalidUtf8,
@@ -144,4 +181,18 @@ pub enum ProtoError {
     /// Ed25519 signature verification failed.
     #[error("ed25519 signature verification failed")]
     InvalidSignature,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsupported_stream_kind_has_its_own_code() -> Result<(), Box<dyn std::error::Error>> {
+        let code = AppErrorCode::from_u32(0x464C_0006).ok_or("unknown code")?;
+        assert_eq!(code, AppErrorCode::Unsupported);
+        assert_eq!(code.as_u32(), 0x464C_0006);
+        assert_eq!(code.to_string(), "ERR_UNSUPPORTED");
+        Ok(())
+    }
 }

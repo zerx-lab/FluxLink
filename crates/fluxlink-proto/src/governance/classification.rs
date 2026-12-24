@@ -556,6 +556,7 @@ pub struct Enrollment {
     mapping_id: [u8; 16],
     source: SourceKind,
     classification: Classification,
+    trust: Trust,
 }
 
 impl Enrollment {
@@ -572,6 +573,12 @@ impl Enrollment {
 
     pub const fn classification(self) -> Classification {
         self.classification
+    }
+
+    /// [`Trust::Verified`] or [`Trust::CommunityAttested`]. It belongs to the mapping, so
+    /// mirrors of one content can differ.
+    pub const fn trust(self) -> Trust {
+        self.trust
     }
 }
 
@@ -590,19 +597,24 @@ pub struct Review<'a> {
 }
 
 impl Review<'_> {
-    /// Accept only an active, public, consented mapping with independent evidence whose
-    /// length, and BLAKE3 digest if it has one, match the classified content.
+    /// Accept only an active, public, consented mapping with verified or community evidence
+    /// whose length, and BLAKE3 digest if it has one, match the classified content.
+    /// [`Rules::verified_only`](super::Rules::verified_only) decides later for which classes
+    /// community evidence is enough.
     pub fn validate(&self) -> Result<Enrollment, GovernanceError> {
         let id = self.classification.id;
         if self.mapping_id == [0; 16]
             || self.status != ContentStatus::Active
-            || admit_resource(
-                self.resource,
-                self.consent,
-                self.visibility,
-                self.trust,
-                true,
-            ) != Admission::IndependentVerification
+            || !matches!(
+                admit_resource(
+                    self.resource,
+                    self.consent,
+                    self.visibility,
+                    self.trust,
+                    false,
+                ),
+                Admission::IndependentVerification | Admission::CommunityEvidence
+            )
         {
             return Err(GovernanceError::Ineligible);
         }
@@ -630,6 +642,7 @@ impl Review<'_> {
             mapping_id: self.mapping_id,
             source,
             classification: self.classification,
+            trust: self.trust,
         })
     }
 }

@@ -11,12 +11,14 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use fluxlink_proto::control::ObservabilityEventKind;
+use fluxlink_proto::registry::AppScope;
 use fluxlink_sock::MappedAddr;
 use fluxlink_sock::policy::collect_host_candidates;
 use futures_core::Stream;
 use noq::{FourTuple, NetworkChangeHint, Path, PathEvent, PathId, PathStatus, VarInt};
 use tokio::time::{Instant, sleep_until};
 
+use super::coordinate::is_internal;
 use super::session::Live;
 use super::{RelayLink, canonical};
 use crate::{ConnectionPath, SessionPolicy, relay_control};
@@ -73,6 +75,19 @@ async fn next<S: Stream + Unpin>(stream: &mut S) -> S::Item {
 
 fn after(delay: Duration) -> Option<Instant> {
     Instant::now().checked_add(delay)
+}
+
+/// The candidates that the peer may learn. The peer of a P2SP session is a stranger, so this
+/// side keeps the addresses of its own network to itself.
+fn offered(scope: AppScope, candidates: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut offered = Vec::new();
+    for address in candidates {
+        let withheld = scope == AppScope::P2SP && is_internal(address.ip());
+        if !withheld && offered.len() < usize::from(MAX_ADDRESSES) && !offered.contains(&address) {
+            offered.push(address);
+        }
+    }
+    offered
 }
 
 fn set_timers(path: &Path, idle: Option<Duration>, keep_alive: Option<Duration>) {
@@ -208,7 +223,8 @@ impl Paths<'_> {
         }
     }
 
-    /// Offers the current addresses of the shared socket and withdraws those that are gone.
+    /// Offers the current addresses of the shared socket, as far as the peer may learn them, and
+    /// withdraws those that are gone.
     async fn advertise(&mut self, external: Option<SocketAddr>) {
         let (local, network) = (
             self.relay.gate.local(),
@@ -218,12 +234,9 @@ impl Paths<'_> {
             tokio::task::spawn_blocking(move || collect_host_candidates(local, network.as_ref()))
                 .await
                 .unwrap_or_default();
-        let mut current: Vec<SocketAddr> = external.into_iter().collect();
-        for host in hosts {
-            if current.len() < usize::from(MAX_ADDRESSES) && !current.contains(&host.addr) {
-                current.push(host.addr);
-            }
-        }
+        let scope = self.live.peer.borrow().authorization().payload().app_scope;
+        let hosts = hosts.into_iter().map(|host| host.addr);
+        let current = offered(scope, external.into_iter().chain(hosts));
         let connection = &self.live.connection;
         // An error means that the peer does not support this or that the session has ended.
         // Then the session stays on the relay.
@@ -435,5 +448,38 @@ impl Paths<'_> {
             self.live
                 .report(|path| ObservabilityEventKind::SessionPathChanged { path });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{AddrParseError, SocketAddr};
+
+    use fluxlink_proto::registry::AppScope;
+
+    use super::{MAX_ADDRESSES, offered};
+
+    #[test]
+    fn a_p2sp_session_withholds_the_addresses_of_its_own_network() -> Result<(), AddrParseError> {
+        let internal = [
+            "10.0.0.5:7",
+            "192.168.1.23:7",
+            "169.254.0.1:7",
+            "100.64.0.1:7",
+            "[fd00::1]:7",
+        ];
+        let public = ["8.8.8.8:7", "[2001:db8::1]:7"];
+        let parse = |list: &[&str]| -> Result<Vec<SocketAddr>, AddrParseError> {
+            list.iter().map(|address| address.parse()).collect()
+        };
+        let (internal, public) = (parse(&internal)?, parse(&public)?);
+        // The external address comes first. It is an internal one if the relay is nearby.
+        let all = || internal.iter().chain(&public).copied();
+        assert_eq!(offered(AppScope::P2SP, all()), public);
+        assert!(offered(AppScope::DEVICE_LINK, all()).into_iter().eq(all()));
+        // Withheld addresses do not take the place of others.
+        let many = (0..=MAX_ADDRESSES).map(|host| SocketAddr::from(([10, 0, 0, host], 7)));
+        assert_eq!(offered(AppScope::P2SP, many.chain(all())), public);
+        Ok(())
     }
 }

@@ -65,7 +65,7 @@ flowchart TB
 
 | Crate | 定位 | 核心内容 | 依赖约束 |
 |---|---|---|---|
-| `fluxlink-proto` | 线协议、审计票据与治理 Schema | RFC 9443 私有帧（`0x04..=0x0F`）、NAT 画像、候选集合、审计增强型通用票据（`app_id` / `policy_epoch` / `audit_trace_id` / 不透明 `app_claims` / `RelayTarget`）、`ResourceKey` / `PolicyEnvelope` / `ObservabilityEvent` / `TransferReceipt` 纯类型 | 纯类型，零 I/O，零 `unsafe` |
+| `fluxlink-proto` | 线协议、审计票据与治理 Schema | RFC 9443 私有帧（`0x04..=0x0F`）、NAT 画像、候选集合、审计增强型通用票据（`app_id` / `policy_epoch` / `audit_trace_id` / 对中继不透明的 `app_claims` / `RelayTarget`）、`ResourceKey` / `PolicyEnvelope` / `ObservabilityEvent` / `TransferReceipt` 纯类型 | 纯类型，零 I/O，零 `unsafe` |
 | `fluxlink-sock` | 底层套接字抽象 | `MagicSock`（实现 `noq::AsyncUdpSocket`、虚拟 `MappedAddr` 映射表规避 `noq#738` 并支持多 OS socket、IPv4/IPv6 双主 socket、生日攻击池、RAII 串行多 TTL 预热、RFC 9443 零歧义分流）、受控 TCP 兜底句柄、宿主 `NetworkPolicy` 跨平台绑卡/过滤 | 零 `unsafe`（`socket2` `"all"` / `noq-udp` / `netdev` 安全接口）；**默认零公网 HTTP/WS 客户端** |
 | `fluxlink-relay` | 共享中继引擎库 | 17B 认证 `0x0C` 轻帧转发状态机（防伪造配额 DoS + NAT 重绑定热更新）、`ticket_id` 有界 TTL 防重放账本、速率限制器、`SessionAttach` 编排、`RevocationStore` 热撤销阻断与结构化中继 `AuditSink` | 无业务 DB 依赖，零 `unsafe`；由 `fluxlink-rv` 使用，官方中继与成员中继共用同一实现 |
 | `fluxlink-path` | 通用穿透与连接引擎 | 候选收集（`netdev` RFC 8981 过滤 / RFC 7050 NAT64 / Static Endpoints / 多观测点 QAD / 可注入 `PortMapper`）、主动 NAT 画像、Trickle ICE 错峰并行竞速 + 14 级穿透策略、运行时 UDP QoS 逃逸、自定义 `Controller` 动态限速与 LEDBAT++ 让路、`PolicyGuard` 实时策略守卫、`ObservabilitySink` 全生命周期事件输出、`noq >= 1.7.0`；输出双模 `PeerConn` | 协议无关，不含具体控制面域名；中继策略可配（`Ephemeral` vs `Persistent`）；代理中继由宿主注入 |
@@ -93,16 +93,19 @@ flowchart TB
 | [`docs/04-security-integrity-and-privacy.md`](docs/04-security-integrity-and-privacy.md) | BLAKE3 流式校验、多协议 `ResourceKey` 分层信任模型、TLS 1.3 RPK 与 `pq-hybrid`（`noq >= 1.7.0`）、审计增强型通用离线能力票据（`app_id` / `policy_epoch` / `audit_trace_id` / `RelayTarget`）、多协议准入红线（含非匿名 FTP 与 PT `private=1` 禁入）、威胁模型与合规边界 |
 | [`docs/05-fluxdown-and-fluxcloud-integration.md`](docs/05-fluxdown-and-fluxcloud-integration.md) | FluxDown（首个旗舰宿主）与 FluxCloud（社区控制面早期共部署载体）现有代码精确坐标、完整依赖审计、单文件多协议（HTTP/FTP）与 BT（`rqbit` 外部源）接入位、`PolicyGuard`/`ObservabilitySink` 挂载与硬不变式核对 |
 | [`docs/06-roadmap-and-decisions.md`](docs/06-roadmap-and-decisions.md) | Phase 0–7 实施计划与量化门禁（含多协议扩展与开放社区生态）、已定案 ADR（D1–D5、D12–D13）与待拍板项（D6–D11）、多协议与跨协议互助收益校准及未来组网演进基线 |
-| [`docs/07-community-governance-and-protocol-extensibility.md`](docs/07-community-governance-and-protocol-extensibility.md) | **P2P 社区四层边界、多协议 `ResourceKey` 扩展模型、跨协议互助规范、五大可管可查资产台账、三道内容可控技术闭环、核心库治理/审计原语与开放多宿主接入契约** |
+| [`docs/07-community-governance-and-protocol-extensibility.md`](docs/07-community-governance-and-protocol-extensibility.md) | **P2P 社区四层边界、多协议 `ResourceKey` 扩展模型、跨协议互助规范、五大可管可查资产台账、三道内容可控技术闭环、核心库治理/审计原语** |
 | [`docs/08-relay-coordinated-traversal.md`](docs/08-relay-coordinated-traversal.md) | **经中继协调的困难 NAT 打洞：宿主接口、协议、安全约束与资源上限** |
+| [`docs/10-protocol-specification.md`](docs/10-protocol-specification.md) | **协议规范：票据授权、编号登记、消息字节格式、未知值处理、上限、版本与变更流程、未决问题** |
+| [`docs/11-host-integration.md`](docs/11-host-integration.md) | **宿主接入规范：接入步骤、带编号的要求与强制方、控制面接口、验收清单、违规后果** |
+| [`conformance/`](conformance/README.md) | 一致性向量：其他软件用来核对编码、解码与拒绝行为的字节样例 |
 
 ---
 
 ## 状态说明
 
-工作区包含七个 crate。`fluxlink_path::native::NativeEndpoint` 在宿主提供的 UDP socket 上建立双向 Ed25519 RPK 认证的 QUIC 连接，协商应用协议 `fluxlink/2`。宿主通过 `SessionGuards` 注入网络许可、验票与治理策略。`NativeSession` 支持双向流和有容量上限的 DATAGRAM。双方已有同一张中继票时，可各自调用 `fluxlink_path::relay_control::join`，由中继转发端到端加密的 QUIC 数据。
+工作区包含七个 crate。`fluxlink_path::native::NativeEndpoint` 在宿主提供的 UDP socket 上建立双向 Ed25519 RPK 认证的 QUIC 连接，协商应用协议 `fluxlink/2`。宿主通过 `SessionGuards` 注入网络许可、验票与治理策略。P2SP 会话只经 `NativeSession::content` 交换票据绑定的内容；其他范围可以使用通用的双向流和有容量上限的 DATAGRAM。双方已有同一张中继票时，可各自调用 `fluxlink_path::relay_control::join`，由中继转发端到端加密的 QUIC 数据。
 
-`fluxlink_xfer::FileSeed` 从宿主打开的文件核验可信根并建立索引。上传端用 `stream::serve_range` 服务一个区间。下载端用 `DownloadTask::begin_range` 取得租约，经 `stream::fetch_range` 收取响应，在宿主串行写入端调用 `PeerResponse::commit` 验证证明并提交。全部区间完成后调用 `publish` 做终验和同目录原子发布。真实回环用例见 `crates/fluxlink-lab/tests/direct_ranges.rs` 和 `crates/fluxlink-lab/tests/rv_transport.rs`。
+`fluxlink_xfer::FileSeed` 从宿主打开的文件核验可信根并建立索引。上传端用 `Exchange::serve` 服务一个区间。下载端用 `DownloadTask::begin_range` 取得租约，经 `Exchange::fetch` 收取响应，在宿主串行写入端调用 `PeerResponse::commit` 验证证明并提交。全部区间完成后调用 `publish` 做终验和同目录原子发布。真实回环用例见 `crates/fluxlink-lab/tests/direct_ranges.rs` 和 `crates/fluxlink-lab/tests/rv_transport.rs`。
 
 ### 会话连续性、穿透与兜底
 
@@ -117,7 +120,7 @@ flowchart TB
 
 1. **控制面**：宿主把独立审核结果交给 `fluxlink_proto::governance::Directory`。`Rules::denied_classes` 按内容封禁所有镜像，`denied_sources` 只冻结对应来源。发布完整的已签策略并分发至双方和服务节点；公告、发现和签票分别经过 `admit`、`select` 和 `issue`。`Route::Direct` 不申请中继。用户没有同意、证据不足或文件类型未知时，保留原协议下载。
 2. **会合和直连**：`CommunityGuard` 验证独立钉扎的策略和票据，双方用同一张票。在各自的 `NativeEndpoint` 上调用 `rendezvous` 获取对方的观测地址，再调用 `punch` 竞速受信候选。会合只交换地址。已有授权候选时可直接调用 `punch`。不通时可换其他节点或保留回源；使用中继必须另获授权。
-3. **协作**：为每个任务用 `CommunityGuard::watch` 固定映射。根和大小经独立认证后，可用 `import_outboard` 装入宿主提供的 Bao 证明索引。`DownloadTask::partial_seed` 只开放已经验真并同步到暂存文件的区间。通过 `availability::announce` 通告进度，`Swarm::follow` 接收提示，`Exchange::serve` 响应对方的拉取。`Swarm::next` 同时调度原始源和对端，宿主在写入线程调用 `Pending::commit`，最后由 `DownloadTask::publish` 终验。完整示例见 `crates/fluxlink-lab/tests/cooperative.rs`。
+3. **协作**：为每个任务用 `CommunityGuard::watch` 固定映射。根和大小经独立认证后，可用 `import_outboard` 装入宿主提供的 Bao 证明索引。根只有社区证据时，先与来源核对大小，再以 `RootTrust::Community` 建立任务。`DownloadTask::partial_seed` 只开放已经验真并同步到暂存文件的区间。通过 `Exchange::announce` 通告进度，`Swarm::follow` 接收提示，`Exchange::serve` 响应对方的拉取。`Swarm::next` 同时调度原始源和对端，宿主在写入线程调用 `Pending::commit`，最后由 `DownloadTask::publish` 终验。完整示例见 `crates/fluxlink-lab/tests/cooperative.rs`。
 4. **撤销**：两端 `CommunityGuard::apply` 同步安装新策略，撤销的任务不能通过解禁原地恢复。受影响的对端会话关闭，晚到响应不得提交。`Exchange::finish` 将本端计量交给 `ObservabilitySink`，宿主使用端点密钥签名并上报。此接口不代替业务侧的身份认证、持久台账、策略推送和管理界面。
 
 ### 启用受控 UDP 会合与中继

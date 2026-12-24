@@ -12,12 +12,15 @@ use fluxlink_path::relay_control::{RelayEndpoint, RelayRole, join};
 use fluxlink_path::rendezvous::rendezvous;
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, PathError, PeerConnConfig, PolicyDecision, PolicyGuard, SessionAuthorizer,
+    AuthDecision, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
+    SessionAuthorizer, SessionEvents,
 };
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{
-    ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
+    ContentId, ObservabilityEvent, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget,
+    RevocationEntry, TransferReceipt,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -28,7 +31,8 @@ use fluxlink_rv::{
     ServiceError,
 };
 use fluxlink_sock::{DefaultNetworkPolicy, bind_udp_socket};
-use fluxlink_xfer::stream::{fetch_range, serve_range};
+use fluxlink_xfer::stream::StreamError;
+use fluxlink_xfer::swarm::Exchange;
 use fluxlink_xfer::{
     DownloadPolicyGuard, DownloadSnapshot, DownloadTask, FileSeed, RootTrust, compute_outboard,
 };
@@ -105,6 +109,8 @@ struct Grant {
     issued_at: i64,
     revoked: Arc<AtomicBool>,
     binding: ContentBinding,
+    /// Most tests move raw bytes, which only a device link may carry.
+    scope: AppScope,
     id: u8,
     quota: u64,
     issuer: &'static str,
@@ -122,6 +128,7 @@ impl Grant {
                 content_id,
                 mapping_id: [17; 16],
             },
+            scope: AppScope::DEVICE_LINK,
             id: 1,
             quota: 2_000_000,
             issuer: ISSUER,
@@ -147,7 +154,7 @@ impl Grant {
             punch_budget: 0,
             issued_at,
             expires_at: issued_at.saturating_add(120),
-            app_scope: 1,
+            app_scope: self.scope,
             app_claims: Vec::new(),
         }
     }
@@ -172,12 +179,13 @@ impl Grant {
     fn guards(&self) -> SessionGuards {
         let host = Arc::new(self.host());
         let authorizer = Arc::clone(&host);
+        let sink = Arc::clone(&host);
         SessionGuards {
             network: Arc::new(DefaultNetworkPolicy),
             policy: host,
             authorizer,
             min_policy_epoch: 1,
-            events: None,
+            events: Some(Arc::new(SessionEvents::new(sink))),
         }
     }
 
@@ -193,6 +201,7 @@ impl Grant {
     fn host(&self) -> Host {
         Host {
             binding: self.binding,
+            scope: self.scope,
             revoked: Arc::clone(&self.revoked),
             key: signer(self.key).verifying_key(),
             issuer: self.issuer,
@@ -202,6 +211,7 @@ impl Grant {
 
 struct Host {
     binding: ContentBinding,
+    scope: AppScope,
     revoked: Arc<AtomicBool>,
     key: VerifyingKey,
     issuer: &'static str,
@@ -244,7 +254,7 @@ impl SessionAuthorizer for Host {
         if ticket.key_id == self.issuer
             && ticket.verify(&self.key).is_ok()
             && ticket.payload.binding == Some(self.binding)
-            && ticket.payload.app_scope == 1
+            && ticket.payload.app_scope == self.scope
             && [ticket.payload.initiator_pk, ticket.payload.responder_pk].contains(&presented)
         {
             AuthDecision::Allow
@@ -256,6 +266,11 @@ impl SessionAuthorizer for Host {
             }
         }
     }
+}
+
+impl ObservabilitySink for Host {
+    fn emit(&self, _: &ObservabilityEvent) {}
+    fn emit_receipt(&self, _: &TransferReceipt) {}
 }
 
 type Records = Arc<Mutex<Vec<(RelayAuditOutcome, u64)>>>;
@@ -786,13 +801,11 @@ async fn controller_pin_activation_rotation_gap_and_restart_isolate_ledger() -> 
 }
 
 #[tokio::test]
-async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -> Test {
+async fn relayed_datagrams_leave_room_for_the_relay_header() -> Test {
     let service = Service::start().await?;
     let active = service.admin.activate(&activation()?).await?;
-    let data = (0_u8..=250).cycle().take(65_609).collect::<Vec<_>>();
-    let grant = Grant::new(active, &data)?;
+    let grant = Grant::new(active, b"datagrams")?;
     let (alice, bob) = service.pair(&grant).await?;
-    service.denied(&grant).await?;
     let limit = alice.max_datagram_size().ok_or("datagrams unavailable")?;
     assert!(limit <= 1152);
     assert!(matches!(
@@ -809,6 +822,19 @@ async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -
         timeout(DEADLINE, alice.read_datagram()).await??.as_ref(),
         b"reply"
     );
+    drop((alice, bob));
+    service.stop().await
+}
+
+#[tokio::test]
+async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -> Test {
+    let service = Service::start().await?;
+    let active = service.admin.activate(&activation()?).await?;
+    let data = (0_u8..=250).cycle().take(65_609).collect::<Vec<_>>();
+    let mut grant = Grant::new(active, &data)?;
+    grant.scope = AppScope::P2SP;
+    let (alice, bob) = service.pair(&grant).await?;
+    service.denied(&grant).await?;
     let dir = std::env::temp_dir().join(format!(
         "fluxlink-rv-{}-{}",
         std::process::id(),
@@ -835,13 +861,11 @@ async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -
         dir.join("stage"),
         &dest,
     )?;
+    let (downloader, uploader) = (Exchange::new(&alice)?, Exchange::new(&bob)?);
     let lease = task.begin_range(0, 5)?;
     let start = Instant::now();
     let (response, request) = timeout(DEADLINE, async {
-        tokio::join!(
-            fetch_range(&alice, lease),
-            serve_range(&bob, seed, grant.binding)
-        )
+        tokio::join!(downloader.fetch(lease), uploader.serve(Arc::clone(&seed)))
     })
     .await?;
     let elapsed = start.elapsed();
@@ -851,9 +875,6 @@ async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -
     task.publish()?;
     drop(task);
     assert_eq!(fs::read(&dest)?, data);
-    fs::remove_file(dest)?;
-    fs::remove_file(source)?;
-    fs::remove_dir(dir)?;
     let forwarded = service.stats.forwarded_packets();
     assert!(forwarded >= 55);
     println!(
@@ -871,7 +892,11 @@ async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -
     )?;
     let status = service.admin.apply(active.instance, &denied).await?;
     assert_eq!(status.active_sessions, 0);
-    assert!(timeout(DEADLINE, alice.read_datagram()).await?.is_err());
+    let ended = timeout(DEADLINE, uploader.serve(seed)).await?;
+    assert!(matches!(ended, Err(StreamError::Native(_))), "{ended:?}");
+    let total = grant.binding.content_id.total_bytes;
+    assert_eq!(downloader.finish(None).verified_bytes, total);
+    assert_eq!(uploader.finish(None).sent_bytes, total);
     assert!(
         service
             .records
@@ -884,6 +909,9 @@ async fn relay_stream_publishes_verified_tail_and_revocation_interrupts_data() -
             )
     );
     service.denied(&grant).await?;
+    fs::remove_file(dest)?;
+    fs::remove_file(source)?;
+    fs::remove_dir(dir)?;
     service.stop().await
 }
 

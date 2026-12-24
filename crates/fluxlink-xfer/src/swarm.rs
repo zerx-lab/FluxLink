@@ -21,7 +21,7 @@ use fluxlink_proto::ticket::PeerId;
 use tokio::time::sleep;
 
 use crate::availability::Availability;
-use crate::stream::{PeerResponse, StreamError, download_slot, fetch_reserved};
+use crate::stream::{PeerResponse, StreamError, download_slot};
 use crate::{
     CHUNK_GROUP_SIZE_BYTES, CommittedRange, DownloadTask, MAX_RANGE_GROUPS, RangeLease,
     RangeRequest, XferError,
@@ -86,7 +86,8 @@ impl OriginBlock {
 }
 
 /// Unique verified payload committed by this coordinator. No duplicate, failed,
-/// restored, announced, framing or proof bytes are credited.
+/// restored, announced, framing or proof bytes are credited. What peers sent no
+/// longer counts once the origin contradicts a community root.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Contribution {
     pub origin_bytes: u64,
@@ -99,6 +100,9 @@ pub struct Contribution {
 #[derive(Debug)]
 pub enum Progress {
     Committed(CommittedRange),
+    /// The origin contradicted the community root. What peers sent is void, and so is every
+    /// checkpoint of this task, later ones included. The next calls use the origin only.
+    RootContradicted,
     /// The failed range is eligible for another source on the next call. A
     /// remote error is not evidence of a local policy change or a bad proof.
     Retry {
@@ -123,7 +127,7 @@ pub enum SwarmError {
 
 enum Response<'s> {
     Origin(RangeLease, io::Result<OriginBlock>),
-    Peer(&'s Exchange<'s>, Result<PeerResponse, StreamError>),
+    Peer(&'s Exchange<'s>, Result<PeerResponse<'s>, StreamError>),
 }
 
 struct Flight<'s> {
@@ -151,8 +155,8 @@ impl Flight<'_> {
 }
 
 /// Up to [`Options::origin_requests`] at the origin, and up to four per peer once its rate
-/// is known. Peer offers are hints, not permission to upload; only exact-ticket
-/// `fetch_range` responses can commit.
+/// is known. Peer offers are hints, not permission to upload; only responses under the
+/// exact ticket can commit.
 pub struct Swarm<'s, 'guard> {
     task: &'s mut DownloadTask<'guard>,
     options: Options,
@@ -206,8 +210,12 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     }
 
     /// How many peers this task accepts now. A host need not connect to more. The limit
-    /// follows measured rates; when it falls, peers already accepted stay.
+    /// follows measured rates; when it falls, peers already accepted stay. It is 0 once the
+    /// origin has contradicted a community root.
     pub fn peer_limit(&self) -> usize {
+        if self.task.origin_only() {
+            return 0;
+        }
         let supplies = || self.peers.values().map(|peer| &peer.supply);
         let idle = supplies().filter(|supply| !supply.usable()).count();
         let rates = supplies().filter_map(Supply::rate);
@@ -223,7 +231,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         window: Availability,
     ) -> Result<(), SwarmError> {
         self.task.check_policy()?;
-        if link.binding != self.task.snapshot().binding || link.session.ticket().is_err() {
+        if !link.can_fetch(self.task.snapshot().binding) {
             return Err(SwarmError::Offer);
         }
         let peer = link.remote();
@@ -249,8 +257,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     pub fn follow(&mut self, link: &'s Exchange<'s>) -> Result<(), SwarmError> {
         self.task.check_policy()?;
         let peer = link.remote();
-        if link.binding != self.task.snapshot().binding
-            || link.session.ticket().is_err()
+        if !link.can_fetch(self.task.snapshot().binding)
             || self.peers.contains_key(&peer)
             || !self.task.admits_peer(peer)
             || self.peers.len() >= self.peer_limit()
@@ -268,6 +275,15 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     pub fn disconnect(&mut self, peer: PeerId) {
         self.flights.retain(|flight| flight.peer != Some(peer));
         self.peers.remove(&peer);
+    }
+
+    /// The task has dropped what peers sent. Start over from what the origin delivered.
+    fn drop_peers(&mut self) {
+        self.flights.retain(|flight| flight.peer.is_none());
+        self.peers.clear();
+        self.gaps = Gaps::new(self.task, self.options);
+        self.contribution.direct_bytes = 0;
+        self.contribution.relay_bytes = 0;
     }
 
     /// Poll every active source concurrently. A shorter peer timeout does not
@@ -445,7 +461,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                 behind: held > 0,
                 paused: self.paused,
                 response: Box::pin(async move {
-                    let reply = fetch_reserved(link.session, lease, Some(slot)).await;
+                    let reply = link.fetch_reserved(lease, Some(slot)).await;
                     (start.elapsed(), Response::Peer(link, reply))
                 }),
             });
@@ -488,6 +504,11 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             return;
         }
         let peer = link.remote();
+        if matches!(error, StreamError::RemoteReset(AppErrorCode::Unsupported)) {
+            // Nobody is at fault. `Exchange::can_fetch` keeps the peer out for this session.
+            self.disconnect(peer);
+            return;
+        }
         if error.should_penalize_peer() {
             self.task.isolate_peer(peer);
             self.disconnect(peer);
@@ -602,11 +623,14 @@ impl Pending<'_, '_, '_> {
         let bytes = range.end.saturating_sub(range.start);
         let (committed, credit) = match self.response {
             Response::Origin(lease, block) => {
-                let block = block?;
-                let synced =
-                    owner
-                        .task
-                        .commit_origin(&lease, block.revision, &block.data, outboard)?;
+                let OriginBlock { revision, data } = block?;
+                let synced = match owner.task.commit_origin(&lease, revision, &data, outboard) {
+                    Err(XferError::RootContradicted) => {
+                        owner.drop_peers();
+                        return Ok(Progress::RootContradicted);
+                    }
+                    synced => synced?,
+                };
                 owner.origin.measured(
                     bytes,
                     self.flight.delivered,
@@ -642,7 +666,6 @@ impl Pending<'_, '_, '_> {
                         self.elapsed,
                     );
                 owner.next_turn(link.remote(), self.flight.start, owner.paused);
-                link.committed(bytes);
                 let counter = if link.direct {
                     &mut owner.contribution.direct_bytes
                 } else {

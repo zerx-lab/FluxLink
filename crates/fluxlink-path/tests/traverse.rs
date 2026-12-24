@@ -18,6 +18,7 @@ use fluxlink_path::{
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::nat::{MappingBehavior, NatFinding, PortAllocation};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -110,7 +111,7 @@ fn ticket(id: u8, budget: u16) -> TestResult<SignedTicket> {
             punch_budget: budget,
             issued_at: now,
             expires_at: now.saturating_add(120),
-            app_scope: 1,
+            app_scope: AppScope::DEVICE_LINK,
             app_claims: Vec::new(),
             binding: Some(ContentBinding {
                 content_id: ContentId {

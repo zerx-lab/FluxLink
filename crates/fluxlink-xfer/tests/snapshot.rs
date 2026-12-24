@@ -11,6 +11,8 @@ use fluxlink_xfer::{
     RootTrust, XferError, compute_outboard, encode_validated_range,
 };
 
+#[path = "snapshot/community_root.rs"]
+mod community_root;
 #[path = "snapshot/partial_seed.rs"]
 mod partial_seed;
 

@@ -17,6 +17,7 @@ use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, TransferReceipt,
 };
 use fluxlink_proto::nat::{Candidate, CandidateKind};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -70,7 +71,7 @@ impl Trust {
             policy,
             network: Arc::new(DefaultNetworkPolicy),
             min_policy_epoch: 2,
-            events: Some(SessionEvents::new(sink)),
+            events: Some(Arc::new(SessionEvents::new(sink))),
         }
     }
 }
@@ -138,7 +139,7 @@ fn ticket(issuer: u8) -> TestResult<SignedTicket> {
             punch_budget: 1,
             issued_at: now.saturating_sub(1),
             expires_at: now.saturating_add(120),
-            app_scope: 1,
+            app_scope: AppScope::P2SP,
             app_claims: b"permitted".to_vec(),
             binding: Some(ContentBinding {
                 content_id: ContentId {

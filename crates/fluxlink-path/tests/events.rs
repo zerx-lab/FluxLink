@@ -28,6 +28,7 @@ use fluxlink_proto::control::{
     TransferReceipt,
 };
 use fluxlink_proto::nat::{Candidate, CandidateKind};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -128,9 +129,9 @@ impl Host {
         }
     }
 
-    fn events(self: &Arc<Self>) -> SessionEvents {
+    fn events(self: &Arc<Self>) -> Arc<SessionEvents> {
         let sink = Arc::clone(self);
-        SessionEvents::new(sink)
+        Arc::new(SessionEvents::new(sink))
     }
 
     fn revoke(&self, code: AppErrorCode) {
@@ -184,6 +185,14 @@ fn now() -> TestResult<i64> {
 }
 
 fn ticket(lifetime: i64, punch_budget: u16) -> TestResult<SignedTicket> {
+    scoped_ticket(AppScope::P2SP, lifetime, punch_budget)
+}
+
+fn scoped_ticket(
+    app_scope: AppScope,
+    lifetime: i64,
+    punch_budget: u16,
+) -> TestResult<SignedTicket> {
     let now = now()?;
     Ok(SignedTicket::sign(
         "issuer".into(),
@@ -192,7 +201,7 @@ fn ticket(lifetime: i64, punch_budget: u16) -> TestResult<SignedTicket> {
             ticket_id: TICKET,
             audit_trace_id: TRACE,
             app_id: 1,
-            app_scope: 1,
+            app_scope,
             app_claims: Vec::new(),
             policy_epoch: 3,
             flags: TicketFlags::ALLOW_RELAY_DATA,
@@ -322,7 +331,8 @@ async fn refused(
 
 #[tokio::test]
 async fn each_stream_reports_what_both_directions_delivered() -> TestResult {
-    let ([near, far], (a, b)) = connected(ticket(90, 0)?).await?;
+    let signed = scoped_ticket(AppScope::DEVICE_LINK, 90, 0)?;
+    let ([near, far], (a, b)) = connected(signed).await?;
     let request = vec![1; 150_000];
     let mut asking = a.open_bi().await?;
     asking.write_all(&request).await?;
@@ -370,6 +380,41 @@ async fn release_is_reported_once_by_each_end_with_its_path() -> TestResult {
             lifecycle(path, SessionCloseReason::PeerClosed(None))
         );
     }
+    Ok(())
+}
+
+/// Each host learns of the new ticket once, however many calls install it. The event belongs to
+/// the replaced ticket, under which the host knows the session.
+#[tokio::test]
+async fn a_renewal_is_reported_once_by_each_end() -> TestResult {
+    const NEXT: TicketId = TicketId([10; 16]);
+    let mut payload = ticket(60, 0)?.payload;
+    payload.flags = payload.flags.union(TicketFlags::ALLOW_REFRESH);
+    let sign = |payload| SignedTicket::sign("issuer".into(), payload, &signer(ISSUER));
+    let expires_at = payload.expires_at.saturating_add(30);
+    let next = sign(TicketPayload {
+        ticket_id: NEXT,
+        expires_at,
+        ..payload.clone()
+    });
+    let ([near, far], (a, b)) = connected(sign(payload)).await?;
+    timeout(LIMIT, async {
+        tokio::try_join!(a.renew(next.clone()), b.renew(next.clone()))
+    })
+    .await??;
+    // The same ticket once more replaces nothing.
+    timeout(LIMIT, a.renew(next)).await??;
+    let expected = [
+        ObservabilityEventKind::SessionEstablished {
+            path: SessionPath::Direct,
+        },
+        ObservabilityEventKind::SessionRenewed {
+            ticket_id: NEXT,
+            expires_at,
+        },
+    ];
+    assert_eq!(near.kinds()?, expected);
+    assert_eq!(far.kinds()?, expected);
     Ok(())
 }
 
@@ -430,7 +475,8 @@ async fn withdrawn_udp_permission_is_a_denial_with_and_without_traffic() -> Test
             },
         )?;
         let server = endpoint(SERVER, far.guards())?;
-        let sessions = pair(&client, &server, ticket(90, 0)?).await?;
+        let signed = scoped_ticket(AppScope::DEVICE_LINK, 90, 0)?;
+        let sessions = pair(&client, &server, signed).await?;
         withdrawn.0.store(true, Ordering::Release);
         if traffic {
             // This fails the socket before the session's next periodic check.

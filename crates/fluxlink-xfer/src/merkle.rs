@@ -282,12 +282,13 @@ fn decode_error(error: DecodeError) -> XferError {
     }
 }
 
-/// Checks raw bytes with an outboard without allocating or emitting a wire response.
-pub(crate) fn verify_raw_range(
+/// Whether raw bytes are those that the content root describes, without allocating or emitting
+/// a wire response. An error means that the outboard cannot tell.
+pub(crate) fn raw_range_matches(
     data: impl ReadAt,
     outboard: &impl Outboard,
     req: &RangeRequest,
-) -> Result<(), XferError> {
+) -> Result<bool, XferError> {
     let range = req.byte_range()?;
     if !matches_outboard(outboard, &req.content_id) {
         return Err(XferError::UnverifiedRange);
@@ -299,7 +300,9 @@ pub(crate) fn verify_raw_range(
         short_index: io::ErrorKind::UnexpectedEof,
     };
     match encode_ranges_validated(data, index, &chunk_ranges, io::sink()) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
+        // The proof above a leaf is checked before the leaf.
+        Err(EncodeError::LeafHashMismatch(_)) => Ok(false),
         Err(EncodeError::Io(error)) if error.kind() != io::ErrorKind::UnexpectedEof => {
             Err(error.into())
         }

@@ -1,12 +1,13 @@
 //! Pinned community authorization for native sessions and long-lived downloads.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use ed25519_dalek::VerifyingKey;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ContentId, PolicyEnvelope};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::revocation::{PolicyError, PolicyState};
 use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket, TicketId};
 
@@ -40,6 +41,8 @@ impl std::fmt::Debug for Community {
 
 struct LivePolicy {
     policy: PolicyState,
+    /// The other apps that the host accepts tickets with.
+    linked_apps: BTreeSet<u32>,
     watches: Vec<Weak<Registration>>,
     // Only caches signature verification for exactly equal tickets. Time, scope and
     // governance are evaluated against live state on every I/O poll, including hits.
@@ -120,10 +123,22 @@ impl CommunityGuard {
             clock: Clock::default(),
             state: RwLock::new(LivePolicy {
                 policy: PolicyState::new(min_sequence, min_epoch),
+                linked_apps: BTreeSet::new(),
                 watches: Vec::new(),
                 verified: HashMap::new(),
             }),
         }))
+    }
+
+    /// The other apps whose users this host helps and is helped by. The operator must have
+    /// linked them to its own app as well. Empty by default. Each call replaces the list, and
+    /// sessions with an app that is no longer on it end.
+    pub fn accept_linked_apps(&self, apps: impl IntoIterator<Item = u32>) {
+        let apps = apps.into_iter().collect();
+        // A poisoned lock already refuses every ticket.
+        if let Ok(mut state) = self.0.state.write() {
+            state.linked_apps = apps;
+        }
     }
 
     /// Install a revision and latch affected tasks in the same exclusive transition.
@@ -213,7 +228,15 @@ impl LivePolicy {
         if ticket.payload.policy_epoch > self.policy.last_sequence() {
             return Err(PolicyError::PolicyUnavailable);
         }
-        self.policy.check_ticket(ticket, now)
+        self.policy.check_ticket(ticket, now)?;
+        // The ticket check covers only `app_id`, the initiator's app.
+        let p = &ticket.payload;
+        let responder_app = p.responder_app_id()?;
+        if responder_app != p.app_id {
+            self.policy
+                .check_member(responder_app, p.responder_pk, now)?;
+        }
+        Ok(())
     }
 
     fn apply(
@@ -293,12 +316,18 @@ impl Community {
     /// Sets `verified` once the issuer signature is known to be valid.
     fn ticket(&self, ticket: &SignedTicket, verified: &mut bool) -> Result<(), PolicyError> {
         let p = &ticket.payload;
+        let responder_app = p.responder_app_id()?;
+        // Equals this app unless the ticket is one between linked apps.
+        let other_app = if self.app_id == p.app_id {
+            responder_app
+        } else {
+            p.app_id
+        };
         if self.app_id == 0
-            || p.app_id != self.app_id
+            || (self.app_id != p.app_id && self.app_id != responder_app)
             || self.issuer_id.is_empty()
             || ticket.key_id != self.issuer_id
-            || p.app_scope != 1
-            || !p.app_claims.is_empty()
+            || p.app_scope != AppScope::P2SP
         {
             return Err(PolicyError::Unauthorized);
         }
@@ -308,6 +337,9 @@ impl Community {
                 .state
                 .read()
                 .map_err(|_| PolicyError::PolicyUnavailable)?;
+            if other_app != self.app_id && !state.linked_apps.contains(&other_app) {
+                return Err(PolicyError::Unauthorized);
+            }
             if state.verified(ticket) {
                 *verified = true;
                 return state.check_ticket(ticket, self.clock.now()?);
@@ -352,12 +384,21 @@ fn validate_binding(binding: ContentBinding) -> Result<(), PolicyError> {
 impl SessionAuthorizer for CommunityGuard {
     fn authorize(&self, ticket: &SignedTicket, presented_peer: PeerId) -> AuthDecision {
         let p = &ticket.payload;
-        if presented_peer != p.initiator_pk && presented_peer != p.responder_pk {
-            return AuthDecision::Deny {
-                code: AppErrorCode::PolicyDenied,
-                ticket_verified: false,
-                reason: String::from("peer is not a party to this ticket"),
-            };
+        let refused = |reason: &str| AuthDecision::Deny {
+            code: AppErrorCode::PolicyDenied,
+            ticket_verified: false,
+            reason: reason.into(),
+        };
+        // The presented peer is the remote party. This app has to be that of the other one.
+        let local_app = if presented_peer == p.initiator_pk {
+            p.responder_app_id()
+        } else if presented_peer == p.responder_pk {
+            Ok(p.app_id)
+        } else {
+            return refused("peer is not a party to this ticket");
+        };
+        if local_app != Ok(self.0.app_id) {
+            return refused("ticket names another app for the local party");
         }
         let mut ticket_verified = false;
         match decision(self.0.ticket(ticket, &mut ticket_verified)) {
@@ -450,9 +491,9 @@ mod tests {
     use fluxlink_sock::DefaultNetworkPolicy;
 
     use super::*;
-    use crate::PeerConnConfig;
-    use crate::native::{NativeEndpoint, SessionGuards};
+    use crate::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
     use crate::rpk::Identity;
+    use crate::{ObservabilitySink, PathError, PeerConnConfig, SessionEvents};
 
     const BINDING: ContentBinding = ContentBinding {
         content_id: ContentId {
@@ -471,8 +512,12 @@ mod tests {
     }
 
     fn guard() -> CommunityGuard {
+        guard_of(1)
+    }
+
+    fn guard_of(app_id: u32) -> CommunityGuard {
         CommunityGuard::new(
-            1,
+            app_id,
             "issuer".into(),
             issuer().verifying_key(),
             "gov".into(),
@@ -527,13 +572,166 @@ mod tests {
             punch_budget: 5,
             issued_at: now,
             expires_at: now.saturating_add(120),
-            app_scope: 1,
+            app_scope: AppScope::P2SP,
             app_claims: Vec::new(),
+        }
+    }
+
+    /// The initiator uses app 1 and the responder app 2.
+    fn linked_payload(now: i64) -> TicketPayload {
+        TicketPayload {
+            app_claims: vec![1, 0, 0, 0, 2],
+            ..payload(now)
         }
     }
 
     fn sign(payload: TicketPayload) -> SignedTicket {
         SignedTicket::sign("issuer".into(), payload, &issuer())
+    }
+
+    struct Silent;
+
+    impl ObservabilitySink for Silent {
+        fn emit(&self, _: &fluxlink_proto::control::ObservabilityEvent) {}
+
+        fn emit_receipt(&self, _: &fluxlink_proto::control::TransferReceipt) {}
+    }
+
+    fn endpoint(
+        seed: u8,
+        guard: &Arc<CommunityGuard>,
+    ) -> Result<(NativeEndpoint, PeerId), Box<dyn std::error::Error>> {
+        let identity = Identity::from_seed([seed; 32])?;
+        let peer = identity.peer_id();
+        let policy = Arc::clone(guard);
+        let authorizer = Arc::clone(guard);
+        let endpoint = NativeEndpoint::from_udp(
+            std::net::UdpSocket::bind("127.0.0.1:0")?,
+            identity,
+            SessionGuards {
+                network: Arc::new(DefaultNetworkPolicy),
+                policy,
+                authorizer,
+                min_policy_epoch: 2,
+                events: Some(Arc::new(SessionEvents::new(Arc::new(Silent)))),
+            },
+            PeerConnConfig::default(),
+        )?;
+        Ok((endpoint, peer))
+    }
+
+    #[test]
+    fn linked_app_ticket_needs_the_opt_in() -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let ticket = sign(linked_payload(now));
+        let p = &ticket.payload;
+        for (app, other, remote) in [(1, 2, p.responder_pk), (2, 1, p.initiator_pk)] {
+            let guard = guard_of(app);
+            guard.apply(envelope(now, 3, None, None))?;
+            // Neither its own app nor a third one stands in for the app of the other party.
+            for accepted in [vec![], vec![app, 3], vec![3, other], vec![]] {
+                let expected = accepted.contains(&other);
+                guard.accept_linked_apps(accepted);
+                let authorized = guard.authorize(&ticket, remote) == AuthDecision::Allow;
+                let live = guard.check_ticket(&ticket) == PolicyDecision::Allow;
+                assert_eq!((authorized, live), (expected, expected), "app {app}");
+            }
+            let untouched = guard_of(app);
+            untouched.apply(envelope(now, 3, None, None))?;
+            assert!(matches!(
+                untouched.authorize(&ticket, remote),
+                AuthDecision::Deny { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn linked_app_ticket_is_refused_in_the_wrong_role() -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let ticket = sign(linked_payload(now));
+        let p = &ticket.payload;
+        for (app, remote) in [
+            (1, p.initiator_pk),
+            (2, p.responder_pk),
+            (3, p.initiator_pk),
+            (3, p.responder_pk),
+        ] {
+            let guard = guard_of(app);
+            guard.apply(envelope(now, 3, None, None))?;
+            guard.accept_linked_apps([1, 2]);
+            assert!(
+                matches!(guard.authorize(&ticket, remote), AuthDecision::Deny { .. }),
+                "app {app}"
+            );
+        }
+        Ok(())
+    }
+
+    type Side = (NativeEndpoint, NativeSession, Arc<CommunityGuard>);
+
+    /// An initiator of app 1 and a responder of app 2 that accept each other.
+    async fn linked_session() -> Result<[Side; 2], Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let [near, far] = [1, 2].map(|app| Arc::new(guard_of(app)));
+        for guard in [&near, &far] {
+            guard.apply(envelope(now, 3, None, None))?;
+            guard.accept_linked_apps([1, 2]);
+        }
+        let (client, initiator_pk) = endpoint(1, &near)?;
+        let (server, responder_pk) = endpoint(2, &far)?;
+        let ticket = sign(TicketPayload {
+            initiator_pk,
+            responder_pk,
+            ..linked_payload(now)
+        });
+        let address = server.local_addr()?;
+        let (initiator, responder) = tokio::try_join!(
+            client.connect(address, responder_pk, ticket),
+            server.accept()
+        )?;
+        Ok([(client, initiator, near), (server, responder, far)])
+    }
+
+    fn is_refused(session: &NativeSession) -> bool {
+        matches!(
+            session.ticket(),
+            Err(NativeError::Path(PathError::AuthorizationDenied { .. }))
+        )
+    }
+
+    #[tokio::test]
+    async fn revoking_either_app_cuts_a_linked_session() -> Result<(), Box<dyn std::error::Error>> {
+        for (revoked, at_initiator) in [(1, true), (1, false), (2, true), (2, false)] {
+            let [near, far] = linked_session().await?;
+            // Only one side learns of the revocation, so the other cannot end the session.
+            let (_, session, guard) = if at_initiator { &near } else { &far };
+            session.ticket()?;
+            guard.apply(envelope(
+                unix_time()?,
+                4,
+                Some(3),
+                Some(PolicyTarget::AppId(revoked)),
+            ))?;
+            assert!(
+                is_refused(session),
+                "app {revoked}, at the initiator: {at_initiator}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn removing_a_linked_app_ends_its_sessions() -> Result<(), Box<dyn std::error::Error>> {
+        for at_initiator in [true, false] {
+            let [near, far] = linked_session().await?;
+            // Only one side changes its list, so the other cannot end the session.
+            let (_, session, guard) = if at_initiator { &near } else { &far };
+            session.ticket()?;
+            guard.accept_linked_apps([]);
+            assert!(is_refused(session), "at the initiator: {at_initiator}");
+        }
+        Ok(())
     }
 
     #[test]
@@ -585,7 +783,7 @@ mod tests {
                 ..payload(now)
             }),
             sign(TicketPayload {
-                app_scope: 2,
+                app_scope: AppScope::DEVICE_LINK,
                 ..payload(now)
             }),
             sign(TicketPayload {
@@ -916,27 +1114,8 @@ mod tests {
         let now = unix_time()?;
         let community = Arc::new(guard());
         community.apply(envelope(now, 3, None, None))?;
-        let endpoint = |seed| -> Result<_, Box<dyn std::error::Error>> {
-            let policy = Arc::clone(&community);
-            let authorizer = Arc::clone(&community);
-            Ok(NativeEndpoint::from_udp(
-                std::net::UdpSocket::bind("127.0.0.1:0")?,
-                Identity::from_seed([seed; 32])?,
-                SessionGuards {
-                    network: Arc::new(DefaultNetworkPolicy),
-                    policy,
-                    authorizer,
-                    min_policy_epoch: 2,
-                    events: None,
-                },
-                PeerConnConfig::default(),
-            )?)
-        };
-        let [client, server] = [endpoint(1)?, endpoint(2)?];
-        let [initiator_pk, responder_pk] = [
-            Identity::from_seed([1; 32])?.peer_id(),
-            Identity::from_seed([2; 32])?.peer_id(),
-        ];
+        let (client, initiator_pk) = endpoint(1, &community)?;
+        let (server, responder_pk) = endpoint(2, &community)?;
         let ticket = sign(TicketPayload {
             initiator_pk,
             responder_pk,

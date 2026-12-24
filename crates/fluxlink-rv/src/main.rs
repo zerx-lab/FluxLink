@@ -432,6 +432,7 @@ mod tests {
     use fluxlink_proto::control::{
         ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
     };
+    use fluxlink_proto::registry::AppScope;
     use fluxlink_proto::ticket::{
         AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
         TicketPayload,
@@ -592,7 +593,7 @@ mod tests {
                 punch_budget: 0,
                 issued_at,
                 expires_at: issued_at.saturating_add(60),
-                app_scope: 2,
+                app_scope: AppScope::DEVICE_LINK,
                 app_claims: Vec::new(),
             },
             &SigningKey::from_bytes(&[signer; 32]),

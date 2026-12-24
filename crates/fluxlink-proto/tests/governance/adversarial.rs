@@ -1,8 +1,13 @@
 //! Attempts by a hostile publisher or node to get around classification, bans and evidence.
 
+use ed25519_dalek::Signer;
 use fluxlink_proto::ProtoError;
-use fluxlink_proto::admission::SignedReceipt;
-use fluxlink_proto::control::{BtInfoHash, RevocationEntry, StrongDigestAlgo, TransferReceipt};
+use fluxlink_proto::admission::{ReceiptEvidence, SignedReceipt};
+use fluxlink_proto::control::{
+    BtInfoHash, RevocationEntry, StrongDigestAlgo, TERMINAL_ABORTED, TERMINAL_RECOVERED,
+    TERMINAL_UNREACHABLE, TERMINAL_UNUSED, TransferReceipt,
+};
+use fluxlink_proto::ticket::TicketPayload;
 
 use super::*;
 
@@ -316,21 +321,19 @@ fn no_protocol_can_enroll_with_a_false_length_or_weak_trust() -> TestResult {
         }
     }
     for (mapping, resource) in (2..).zip(resources(id.total_bytes)) {
-        for trust in [
-            Trust::ProtocolVerified,
-            Trust::CommunityAttested,
-            Trust::Unverified,
-        ] {
-            assert!(matches!(
-                Review {
-                    trust,
-                    ..review(mapping, finding, &resource)
-                }
-                .validate(),
-                Err(GovernanceError::Ineligible)
-            ));
+        let enroll = |trust| {
+            Review {
+                trust,
+                ..review(mapping, finding, &resource)
+            }
+            .validate()
+        };
+        for weak in [Trust::ProtocolVerified, Trust::Unverified] {
+            assert!(matches!(enroll(weak), Err(GovernanceError::Ineligible)));
         }
-        review(mapping, finding, &resource).validate()?;
+        for trust in [Trust::Verified, Trust::CommunityAttested] {
+            assert_eq!(enroll(trust)?.trust(), trust);
+        }
     }
     for (digest, conflicting) in [(vec![9; 32], true), (vec![9; 31], false), (vec![], false)] {
         let resource = ResourceKey::StrongDigest {
@@ -486,12 +489,15 @@ fn an_envelope_with_hostile_lengths_or_extra_bytes_is_rejected() -> TestResult {
     Ok(())
 }
 
+fn id(key: &SigningKey) -> PeerId {
+    PeerId(key.verifying_key().to_bytes())
+}
+
 #[test]
 fn a_receipt_cannot_be_replayed_for_another_ticket_or_forged_with_a_weak_key() -> TestResult {
     let mut host = Community::new()?;
     host.publish(1, Rules::default())?;
     let [a, b, outsider] = [1, 2, 3].map(|seed| SigningKey::from_bytes(&[seed; 32]));
-    let id = |key: &SigningKey| PeerId(key.verifying_key().to_bytes());
     // The identity point: anyone can produce a signature that lax verifiers accept.
     let mut weak = [0; 32];
     if let Some(first) = weak.first_mut() {
@@ -508,7 +514,7 @@ fn a_receipt_cannot_be_replayed_for_another_ticket_or_forged_with_a_weak_key() -
         issue(2, id(&a))?,
         issue(3, PeerId(weak))?,
     ];
-    let report = |ticket: &fluxlink_proto::ticket::TicketPayload| TransferReceipt {
+    let report = |ticket: &TicketPayload| TransferReceipt {
         audit_trace_id: ticket.audit_trace_id,
         ticket_id: ticket.ticket_id,
         app_id: ticket.app_id,
@@ -520,7 +526,7 @@ fn a_receipt_cannot_be_replayed_for_another_ticket_or_forged_with_a_weak_key() -
         duration_ms: 1,
         terminal_code: None,
     };
-    let genuine = SignedReceipt::sign(report(&first), &a);
+    let genuine = SignedReceipt::sign(report(&first), &a)?;
     genuine.reconcile(&first, None)?;
     assert_eq!(
         genuine.reconcile(&second, None),
@@ -544,7 +550,7 @@ fn a_receipt_cannot_be_replayed_for_another_ticket_or_forged_with_a_weak_key() -
     to_self.remote_peer = to_self.local_peer;
     for (receipt, key) in [(other_content, &a), (third_party, &outsider), (to_self, &a)] {
         assert_eq!(
-            SignedReceipt::sign(receipt, key).reconcile(&first, None),
+            SignedReceipt::sign(receipt, key)?.reconcile(&first, None),
             Err(ProtoError::InvalidReceipt)
         );
     }
@@ -561,5 +567,214 @@ fn a_receipt_cannot_be_replayed_for_another_ticket_or_forged_with_a_weak_key() -
         forged.reconcile(&weak_ticket, None),
         Err(ProtoError::InvalidSignature)
     );
+    Ok(())
+}
+
+/// A ticket between users of two linked apps, with the keys of its initiator, its responder
+/// and a stranger.
+fn ticket_and_keys() -> Result<(TicketPayload, [SigningKey; 3]), Box<dyn std::error::Error>> {
+    let keys = [1, 2, 3].map(|seed| SigningKey::from_bytes(&[seed; 32]));
+    let [initiator, responder, _] = &keys;
+    let mut host = Community::new()?;
+    host.publish(1, linking(&[(1, 2)]))?;
+    let mut request = between(host.original, 1, (1, 2));
+    request.initiator.peer = id(initiator);
+    request.responder.peer = id(responder);
+    let ticket = host.issue(request)?.payload;
+    Ok((ticket, keys))
+}
+
+#[test]
+fn receipts_without_transfer_reconcile_for_each_party_and_for_nobody_else() -> TestResult {
+    let (ticket, [a, b, outsider]) = ticket_and_keys()?;
+    for key in [&a, &b] {
+        let unused = TransferReceipt::unused(&ticket, id(key))?;
+        let unreachable = TransferReceipt::unreachable(&ticket, id(key))?;
+        for (receipt, code) in [
+            (unused, TERMINAL_UNUSED),
+            (unreachable, TERMINAL_UNREACHABLE),
+        ] {
+            assert_eq!(receipt.terminal_code.as_deref(), Some(code));
+            assert_eq!((receipt.verified_bytes, receipt.sent_bytes), (0, 0));
+            assert_eq!(receipt.duration_ms, 0);
+            let signed = SignedReceipt::sign(receipt, key)?;
+            assert_eq!(
+                signed.reconcile(&ticket, None)?,
+                ReceiptEvidence::SingleReport
+            );
+        }
+    }
+    // The initiator tried in vain, and the responder never noticed an attempt.
+    let tried = SignedReceipt::sign(TransferReceipt::unreachable(&ticket, id(&a))?, &a)?;
+    let idle = SignedReceipt::sign(TransferReceipt::unused(&ticket, id(&b))?, &b)?;
+    assert_eq!(
+        tried.reconcile(&ticket, Some(&idle))?,
+        ReceiptEvidence::Corroborated
+    );
+    let stranger = id(&outsider);
+    for receipt in [
+        TransferReceipt::unused(&ticket, stranger),
+        TransferReceipt::unreachable(&ticket, stranger),
+        TransferReceipt::recovered(&ticket, stranger, 0, 0, 0),
+    ] {
+        assert_eq!(receipt, Err(ProtoError::InvalidReceipt));
+    }
+    Ok(())
+}
+
+/// Verified bytes, sent bytes and terminal code in the receipt of one end.
+type Statement = (u64, u64, Option<&'static str>);
+
+/// The result of comparing two receipts for one ticket, which must not depend on their order.
+fn compared(
+    initiator: Statement,
+    responder: Statement,
+) -> Result<ReceiptEvidence, Box<dyn std::error::Error>> {
+    let (ticket, [a, b, _]) = ticket_and_keys()?;
+    let sign = |key: &SigningKey, (verified, sent, code): Statement| {
+        let mut receipt = TransferReceipt::recovered(&ticket, id(key), verified, sent, 1)?;
+        receipt.terminal_code = code.map(str::to_owned);
+        SignedReceipt::sign(receipt, key)
+    };
+    let (initiator, responder) = (sign(&a, initiator)?, sign(&b, responder)?);
+    let evidence = initiator.reconcile(&ticket, Some(&responder))?;
+    assert_eq!(responder.reconcile(&ticket, Some(&initiator))?, evidence);
+    Ok(evidence)
+}
+
+#[test]
+fn a_recovered_receipt_excuses_only_bytes_beyond_its_own_counts() -> TestResult {
+    use ReceiptEvidence::{Corroborated, Disputed, SingleReport};
+    let lost = Some(TERMINAL_RECOVERED);
+    let (ticket, [a, ..]) = ticket_and_keys()?;
+    let receipt = TransferReceipt::recovered(&ticket, id(&a), 2, 3, 4)?;
+    assert_eq!(receipt.terminal_code.as_deref(), lost);
+    let counts = (
+        receipt.verified_bytes,
+        receipt.sent_bytes,
+        receipt.duration_ms,
+    );
+    assert_eq!(counts, (2, 3, 4));
+    for (initiator, responder, expected) in [
+        ((100, 0, None), (0, 100, lost), Corroborated),
+        // Nobody confirms the last byte, but the responder may have forgotten it.
+        ((101, 0, None), (0, 100, lost), SingleReport),
+        ((101, 0, lost), (0, 100, lost), SingleReport),
+        ((1, 0, None), (0, 0, lost), SingleReport),
+        // Whoever states another code answers for its counts.
+        ((101, 0, None), (0, 100, None), Disputed),
+        ((101, 0, None), (0, 100, Some(TERMINAL_ABORTED)), Disputed),
+        // The recovered end claims more than the other one sent. Bytes that it may have
+        // forgotten itself do not hide this.
+        ((0, 99, None), (100, 0, lost), Disputed),
+        ((101, 99, None), (100, 100, lost), Disputed),
+    ] {
+        let evidence = compared(initiator, responder)?;
+        assert_eq!(evidence, expected, "{initiator:?} and {responder:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_denied_transfer_is_disputed_by_any_byte_the_other_end_counted() -> TestResult {
+    use ReceiptEvidence::{Corroborated, Disputed};
+    for code in [TERMINAL_UNUSED, TERMINAL_UNREACHABLE] {
+        let denial = (0, 0, Some(code));
+        for (other, expected) in [
+            ((0, 1, None), Disputed),
+            ((1, 0, None), Disputed),
+            ((0, 1, Some(TERMINAL_ABORTED)), Disputed),
+            // Lower bounds: at least this byte was counted before the state was lost.
+            ((0, 1, Some(TERMINAL_RECOVERED)), Disputed),
+            ((1, 0, Some(TERMINAL_RECOVERED)), Disputed),
+            ((0, 0, Some(TERMINAL_RECOVERED)), Corroborated),
+            ((0, 0, Some(TERMINAL_ABORTED)), Corroborated),
+            ((0, 0, None), Corroborated),
+        ] {
+            assert_eq!(compared(denial, other)?, expected, "{code} and {other:?}");
+            assert_eq!(compared(other, denial)?, expected, "{other:?} and {code}");
+        }
+    }
+    // A downloader that asked for data and left before any arrived has zero counts too, but
+    // does not deny the transfer. The uploader had already counted the batch it was writing.
+    for code in [None, Some(TERMINAL_ABORTED), Some(TERMINAL_RECOVERED)] {
+        let evidence = compared((0, 0, code), (0, 65_536, None))?;
+        assert_eq!(evidence, Corroborated, "{code:?}");
+    }
+    Ok(())
+}
+
+/// Signs without the checks of [`SignedReceipt::sign`] and sends the result, as a modified
+/// peer would.
+fn sign_unchecked(
+    receipt: TransferReceipt,
+    key: &SigningKey,
+) -> Result<SignedReceipt, Box<dyn std::error::Error>> {
+    let mut signed = SignedReceipt {
+        receipt,
+        signature: [0; 64],
+    };
+    let wire = signed.encode();
+    let (transcript, _) = wire.split_last_chunk::<64>().ok_or("no signature")?;
+    signed.signature = key.sign(transcript).to_bytes();
+    Ok(SignedReceipt::decode(&signed.encode())?)
+}
+
+#[test]
+fn a_receipt_that_denies_its_own_bytes_is_neither_signed_nor_accepted() -> TestResult {
+    let (ticket, [a, ..]) = ticket_and_keys()?;
+    let unused = TransferReceipt::unused(&ticket, id(&a))?;
+    let stated = |code: &str, verified_bytes, sent_bytes| TransferReceipt {
+        verified_bytes,
+        sent_bytes,
+        terminal_code: Some(code.into()),
+        ..unused.clone()
+    };
+    // The signature is valid, so below only the statement itself is at fault.
+    sign_unchecked(stated(TERMINAL_ABORTED, 1, 1), &a)?.reconcile(&ticket, None)?;
+    let refused = Some(ProtoError::InvalidReceipt);
+    for code in [TERMINAL_UNUSED, TERMINAL_UNREACHABLE] {
+        for receipt in [stated(code, 1, 0), stated(code, 0, 1)] {
+            let signed = SignedReceipt::sign(receipt.clone(), &a);
+            assert_eq!(signed.err(), refused, "{receipt:?}");
+            let received = sign_unchecked(receipt, &a)?;
+            assert_eq!(received.reconcile(&ticket, None).err(), refused);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn terminal_codes_outside_the_limits_are_neither_signed_nor_decoded() -> TestResult {
+    let (ticket, [a, ..]) = ticket_and_keys()?;
+    let unused = TransferReceipt::unused(&ticket, id(&a))?;
+    let coded = |code: &str| TransferReceipt {
+        terminal_code: Some(code.into()),
+        ..unused.clone()
+    };
+    let longest = "x".repeat(64);
+    for code in ["!", "~", longest.as_str()] {
+        let wire = SignedReceipt::sign(coded(code), &a)?.encode();
+        let decoded = SignedReceipt::decode(&wire)?;
+        assert_eq!(decoded.receipt, coded(code));
+        decoded.reconcile(&ticket, None)?;
+    }
+    let refused = Some(ProtoError::InvalidTerminalCode);
+    let too_long = "x".repeat(65);
+    for code in ["", " ", "\x7F", "é", "a b", "a\n", too_long.as_str()] {
+        let signed = SignedReceipt::sign(coded(code), &a);
+        assert_eq!(signed.err(), refused, "{code:?}");
+        // What a signer without these limits would send.
+        let unchecked = SignedReceipt {
+            receipt: coded(code),
+            signature: [0; 64],
+        };
+        let decoded = SignedReceipt::decode(&unchecked.encode());
+        assert_eq!(decoded.err(), refused, "{code:?}");
+    }
+    // The code directly precedes the signature. The byte 0xFF never occurs in UTF-8.
+    let mut wire = SignedReceipt::sign(coded("x"), &a)?.encode().to_vec();
+    *wire.iter_mut().rev().nth(64).ok_or("no code")? = 0xFF;
+    assert_eq!(SignedReceipt::decode(&wire).err(), refused);
     Ok(())
 }

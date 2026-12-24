@@ -6,19 +6,24 @@
 //! signals readiness without putting a prefix on every application datagram.
 //!
 //! After admission each side also grants a few unidirectional streams. Only this library uses
-//! them, to continue a live session on a fresh ticket.
+//! them, to continue a live session on a fresh ticket and to find a direct path. A receiver
+//! discards messages of a kind that it does not know.
+//!
+//! A P2SP session carries only [`Content`], where every stream starts with a type byte. The
+//! general streams and datagrams belong to the other scopes.
 
 use std::fmt;
 use std::future::poll_fn;
 use std::net::{SocketAddr, UdpSocket};
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, RangeInclusive};
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use fluxlink_proto::control::ObservabilityEventKind;
-use fluxlink_proto::ticket::{PROTOCOL_VERSION, PeerId, SignedTicket};
+use fluxlink_proto::registry::AppScope;
+use fluxlink_proto::ticket::{MAX_TICKET_BYTES, PROTOCOL_VERSION, PeerId, SignedTicket};
 use fluxlink_proto::{AppErrorCode, ProtoError};
 use fluxlink_sock::NetworkPolicy;
 use fluxlink_sock::socket::is_ipv6_only;
@@ -29,7 +34,7 @@ use noq::{
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 
-use crate::authorization::Refusal;
+use crate::authorization::{Refusal, deny};
 use crate::events::EventKeys;
 use crate::relay_control::AddressChallenge;
 use crate::relay_control::gate::DirectGate;
@@ -41,8 +46,10 @@ use crate::{
     build_transport_config, configure_congestion, rpk_sni_for_peer,
 };
 
+mod content;
 mod coordinate;
 mod punch;
+mod renewal;
 mod session;
 pub(crate) mod socket;
 mod traverse;
@@ -51,13 +58,14 @@ mod upgrade;
 use punch::Inbound;
 pub(crate) use punch::{canonical, reachable};
 
+pub use content::{Content, Totals};
 pub use coordinate::TraversalState;
+pub use renewal::RenewalMessage;
 pub use session::{NativeSession, NativeStream, PacketCount, SessionCheck, SessionTicket};
 pub use traverse::{
     ExternalPorts, MAX_TRAVERSAL_SOCKETS, MAX_TRAVERSAL_TARGETS, Pairing, Traversal, TraversalPlan,
 };
 
-const TICKET_LIMIT: usize = 16 * 1024;
 // Datagrams noq holds per unaccepted attempt, and for all of them together. Such an
 // attempt can wait indefinitely, and its sender is not authenticated. This leaves room
 // for a multi-packet ClientHello and for every slot of the accept queue.
@@ -70,6 +78,8 @@ const CONTROL_STREAMS: u32 = 3;
 const BUSINESS_WINDOW: u32 = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLICY_INTERVAL: Duration = Duration::from_millis(50);
+/// The experimental numbers of [`AppScope`]. The host's authorizer decides about them.
+const EXPERIMENTAL_SCOPES: RangeInclusive<u16> = 0xFF00..=0xFFFE;
 
 type StreamPair = (SendStream, RecvStream);
 
@@ -117,8 +127,10 @@ pub struct SessionGuards {
     pub policy: Arc<dyn PolicyGuard>,
     pub authorizer: Arc<dyn SessionAuthorizer>,
     pub min_policy_epoch: u64,
-    /// Lifecycle events of this endpoint. `None` disables them at no cost.
-    pub events: Option<SessionEvents>,
+    /// Lifecycle events, transfer receipts and claimed matches, shared by all endpoints of
+    /// this node identity. `None` disables them at no cost, but refuses every P2SP ticket: its
+    /// receipt needs a sink.
+    pub events: Option<Arc<SessionEvents>>,
 }
 
 impl fmt::Debug for SessionGuards {
@@ -146,6 +158,12 @@ impl SessionGuards {
         version: ProtocolVersion,
     ) -> Result<SessionAuthorization, NativeError> {
         self.require_egress(route)?;
+        let scope = ticket.payload.app_scope;
+        // An authorizer that ignores the scope would open a general session under a number
+        // whose meaning is not decided yet.
+        if scope.name().is_none() && !EXPERIMENTAL_SCOPES.contains(&scope.get()) {
+            return Err(deny("ticket scope is not assigned").into());
+        }
         let keys = EventKeys::from(&ticket.payload);
         let auth = SessionAuthorization::identify(
             ticket,
@@ -158,6 +176,29 @@ impl SessionGuards {
         auth.admit(unix_time()?, self.policy.as_ref())
             .map_err(NativeError::from)
             .inspect_err(|error| self.rejected(keys, error))?;
+        if self.events.is_none() && auth.payload().app_scope == AppScope::P2SP {
+            return Err(NativeError::EventSinkRequired);
+        }
+        Ok(auth)
+    }
+
+    /// As `authorize`, for a session between the two peers. It refuses a match that has had
+    /// its transfer. Attaching to a relay needs no such check, because it only leads to a
+    /// session that goes through this one.
+    pub(crate) fn authorize_session(
+        &self,
+        route: ConnectionPath,
+        ticket: SignedTicket,
+        peers: PeerPair,
+        version: ProtocolVersion,
+    ) -> Result<SessionAuthorization, NativeError> {
+        let auth = self.authorize(route, ticket, peers, version)?;
+        let payload = auth.payload();
+        if let Some(events) = &self.events
+            && payload.app_scope == AppScope::P2SP
+        {
+            events.require_unclaimed(payload.audit_trace_id)?;
+        }
         Ok(auth)
     }
 
@@ -259,6 +300,14 @@ pub enum NativeError {
     PunchTimeout,
     #[error("unexpected QUIC quarantine message or identity")]
     Quarantine,
+    #[error("a P2SP session carries only content, not general streams or datagrams")]
+    ContentOnly,
+    #[error("the match of this ticket has already had its transfer")]
+    ContentClaimed,
+    #[error("cannot record another claimed match until earlier ones expire")]
+    ClaimLedgerFull,
+    #[error("a P2SP ticket requires an event sink for the transfer receipt")]
+    EventSinkRequired,
     #[error("stream exceeded the receive limit")]
     TooLong,
     #[error("cannot allocate receive buffer: {0}")]
@@ -623,7 +672,9 @@ impl NativeEndpoint {
             responder: remote,
             remote,
         };
-        let auth = self.guards.authorize(self.route, ticket, peers, version)?;
+        let auth = self
+            .guards
+            .authorize_session(self.route, ticket, peers, version)?;
         let keys = EventKeys::from(auth.payload());
         // Boxed to keep the caller's future small.
         Box::pin(self.connect_authorized(remote_addr, remote, auth))
@@ -655,7 +706,7 @@ impl NativeEndpoint {
         let encoded = auth
             .check(unix_time()?, self.guards.policy.as_ref())?
             .encode();
-        if encoded.len() > TICKET_LIMIT {
+        if encoded.len() > MAX_TICKET_BYTES {
             return Err(NativeError::TooLong);
         }
         Ok(encoded)
@@ -764,8 +815,9 @@ impl NativeEndpoint {
     /// A direct listener takes only attempts whose source address QUIC Retry has validated,
     /// so a forged source cannot occupy a call. A peer at a real address still can: if it
     /// stops responding, this call lasts until the handshake limit (10 s) or the ticket
-    /// timer ends it. Hosts must therefore keep several calls running concurrently. A
-    /// sequential loop lets one such peer delay all others.
+    /// timer ends it. At most four calls work for the same source network, which is an IPv4
+    /// address or an IPv6 /64. Hosts must therefore keep more than four calls running
+    /// concurrently, or one such peer delays all others.
     pub async fn accept(&self) -> Result<NativeSession, NativeError> {
         self.incoming(None).await
     }
@@ -780,21 +832,23 @@ impl NativeEndpoint {
             return Err(PathError::InvalidPathState.into());
         }
         let connecting = async {
-            let inbound = match &self.punch {
-                Some(punch) => punch.next_accept().await,
-                None => self.endpoint.accept().await.map(Inbound::Request),
+            let inbound = if let Some(punch) = &self.punch {
+                punch.next_accept().await
+            } else {
+                let request = self.endpoint.accept().await;
+                request.map(|request| Inbound::Request(request, None))
             }
             .ok_or(PathError::StaleConnection)?;
             Ok(match inbound {
-                Inbound::Request(incoming) => {
-                    ControlFlow::Continue(handshake(incoming.accept()?).await?)
+                Inbound::Request(incoming, share) => {
+                    ControlFlow::Continue((handshake(incoming.accept()?).await?, share))
                 }
                 Inbound::Admission(admission) => ControlFlow::Break(admission),
             })
         };
         let watched = self.guards.while_authorized(self.route, auth, connecting);
-        let connection = match watched.await? {
-            ControlFlow::Continue(connection) => connection,
+        let (connection, _share) = match watched.await? {
+            ControlFlow::Continue(accepted) => accepted,
             ControlFlow::Break(admission) => return self.admit(admission).await,
         };
         let reading = Admission::read_ticket(
@@ -835,7 +889,9 @@ impl NativeEndpoint {
                 responder: self.identity.peer_id(),
                 remote,
             };
-            let auth = self.guards.authorize(self.route, ticket, peers, version)?;
+            let auth = self
+                .guards
+                .authorize_session(self.route, ticket, peers, version)?;
             accepted = Some(EventKeys::from(auth.payload()));
             let peer = self.peer(&connection, auth)?;
             let ack = self.acknowledgement(&connection, peer.authorization())?;
@@ -964,7 +1020,7 @@ impl Admission {
             let (send, ticket) = ticket_only(&connection, async {
                 let (send, mut recv) = connection.accept_bi().await?;
                 require_stream_zero(&recv)?;
-                let ticket = SignedTicket::decode(&recv.read_to_end(TICKET_LIMIT).await?)?;
+                let ticket = SignedTicket::decode(&recv.read_to_end(MAX_TICKET_BYTES).await?)?;
                 Ok((send, ticket))
             })
             .await?;
@@ -1073,6 +1129,7 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use fluxlink_proto::AppErrorCode;
     use fluxlink_proto::control::ContentId;
+    use fluxlink_proto::registry::AppScope;
     use fluxlink_proto::ticket::{
         AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket,
         TicketFlags, TicketId, TicketPayload,
@@ -1159,7 +1216,7 @@ mod tests {
                 punch_budget: 0,
                 issued_at,
                 expires_at: issued_at.saturating_add(90),
-                app_scope: 1,
+                app_scope: AppScope::DEVICE_LINK,
                 app_claims: Vec::new(),
                 binding: Some(ContentBinding {
                     content_id: ContentId {

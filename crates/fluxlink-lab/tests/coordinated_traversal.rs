@@ -28,6 +28,7 @@ use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, PolicyEnvelope, PolicyRevision,
     TransferReceipt, TraversalOutcome,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
     TicketPayload,
@@ -244,7 +245,7 @@ impl Service {
             punch_budget: BUDGET,
             issued_at,
             expires_at: issued_at.saturating_add(100 + i64::from(id)),
-            app_scope: 2,
+            app_scope: AppScope::DEVICE_LINK,
             app_claims: Vec::new(),
         };
         Ok(SignedTicket::sign(
@@ -315,7 +316,7 @@ impl Service {
             policy: Arc::new(Host),
             authorizer: Arc::new(Host),
             min_policy_epoch: 1,
-            events: sink.map(|sink| SessionEvents::new(sink)),
+            events: sink.map(|sink| Arc::new(SessionEvents::new(sink))),
         };
         let config = PeerConnConfig {
             session_policy: SessionPolicy::Persistent,

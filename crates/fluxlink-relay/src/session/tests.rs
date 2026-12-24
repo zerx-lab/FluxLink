@@ -5,6 +5,7 @@ use ed25519_dalek::SigningKey;
 use fluxlink_proto::control::{
     ContentId, PolicyAction, PolicyRevision, PolicyTarget, RevocationEntry,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, TicketId, TicketPayload,
 };
@@ -60,7 +61,7 @@ fn ticket_payload(mapping: u8) -> TicketPayload {
         punch_budget: 0,
         issued_at: 1500,
         expires_at: 1540,
-        app_scope: 1,
+        app_scope: AppScope::P2SP,
         app_claims: Vec::new(),
     }
 }
@@ -300,7 +301,7 @@ fn refused_renewal_leaves_the_session_on_its_ticket() -> Result<(), Box<dyn std:
         ),
         (
             TicketPayload {
-                app_scope: 2,
+                app_scope: AppScope::DEVICE_LINK,
                 ..next()
             },
             RelayError::Unauthorized,

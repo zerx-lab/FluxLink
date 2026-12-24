@@ -21,6 +21,7 @@ use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, PolicyEnvelope, PolicyRevision,
     SessionPath, TransferReceipt,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
     TicketPayload,
@@ -96,7 +97,7 @@ fn ticket(relay: Option<[u8; 16]>, punch_budget: u16) -> Result<SignedTicket> {
         punch_budget,
         issued_at,
         expires_at: issued_at.saturating_add(120),
-        app_scope: 2,
+        app_scope: AppScope::DEVICE_LINK,
         app_claims: Vec::new(),
     };
     if let Some(instance) = relay {
@@ -174,7 +175,7 @@ fn guards(timeline: &Arc<Timeline>) -> SessionGuards {
         policy: Arc::new(Host),
         authorizer: Arc::new(Host),
         min_policy_epoch: 1,
-        events: Some(SessionEvents::new(sink)),
+        events: Some(Arc::new(SessionEvents::new(sink))),
     }
 }
 

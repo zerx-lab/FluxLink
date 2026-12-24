@@ -27,7 +27,7 @@ use super::{
     unix_time,
 };
 use crate::events::EventKeys;
-use crate::rendezvous::source_network;
+use crate::rendezvous::{SourceSlot, Sources, source_network};
 use crate::{PathError, PeerPair, ProtocolVersion, SessionAuthorization, rpk_sni_for_peer};
 
 const MAX_INPUT: usize = crate::nat64::MAX_CANDIDATES;
@@ -43,6 +43,9 @@ const PEER_SHARE: usize = MAX_INPUT / 2;
 // Below this total, a network without a pending handshake gets a slot beyond those shares:
 // a race may list the address of a peer that it does not concern.
 const SPARE_LIMIT: usize = MAX_INPUT / 4 * 3;
+// Attempts of one source network that accept() calls work on at a time. A peer needs no
+// ticket to hold such a call until its time runs out.
+const ACCEPT_SHARE: usize = 4;
 const RACE_LIMIT: Duration = Duration::from_secs(8);
 // During a race, give accept() and late registration half the initial QUIC PTO (~1 s).
 // noq buffers retransmissions by Initial DCID even if the source port changes.
@@ -79,7 +82,9 @@ struct Queues {
 
 /// What `accept()` continues with.
 pub(super) enum Inbound {
-    Request(Incoming),
+    /// On a direct path with the share of its source network, to hold until the attempt ends.
+    Request(Incoming, Option<SourceSlot>),
+    /// Ends at once without a valid ticket, so it needs no share.
     Admission(Admission),
 }
 
@@ -105,6 +110,7 @@ struct Routes {
 pub(super) struct State {
     pub(super) port: ProbePort,
     used: StdMutex<HashMap<TicketId, Spent>>,
+    accepting: Arc<Sources>,
     routes: Arc<Routes>,
     dispatcher: JoinHandle<()>,
 }
@@ -126,6 +132,7 @@ impl State {
         Self {
             port,
             used: StdMutex::default(),
+            accepting: Arc::default(),
             routes,
             dispatcher,
         }
@@ -170,15 +177,23 @@ impl State {
                 }) {
                     let request = accepts.remove(index)?.request;
                     drop(queues);
-                    if request.remote_address_validated() {
-                        return Some(Inbound::Request(request));
+                    if !request.remote_address_validated() {
+                        // A forged source would hold the caller for the whole handshake limit.
+                        // During a race the source may also be a race peer's rewritten port:
+                        // accepting would bind its DCID here and capture the retransmission
+                        // from the registered address. Retry keeps no state until this source
+                        // proves reachable.
+                        let _retry = request.retry();
+                        continue;
                     }
-                    // A forged source would hold the caller for the whole handshake limit.
-                    // During a race the source may also be a race peer's rewritten port:
-                    // accepting would bind its DCID here and capture the retransmission
-                    // from the registered address. Retry keeps no state until this source
-                    // proves reachable.
-                    let _retry = request.retry();
+                    let ip = request.remote_address().ip();
+                    let share = SourceSlot::acquire(&self.accepting, ip, ACCEPT_SHARE);
+                    if share.is_some() {
+                        return Some(Inbound::Request(request, share));
+                    }
+                    // An honest peer behind the same address repeats its Initial, and by then
+                    // there may be room.
+                    request.ignore();
                     continue;
                 }
             }
@@ -646,7 +661,9 @@ impl NativeEndpoint {
         let state = self.punch.as_ref().ok_or(PathError::InvalidPathState)?;
         let peers = self.punch_peers(remote, &ticket);
         let version = ProtocolVersion::negotiate(&[ticket.payload.version], PROTOCOL_VERSION)?;
-        let auth = self.guards.authorize(self.route, ticket, peers, version)?;
+        let auth = self
+            .guards
+            .authorize_session(self.route, ticket, peers, version)?;
         let keys = EventKeys::from(auth.payload());
         let (candidate, session) = self
             .race(state, auth, candidates, deadline)

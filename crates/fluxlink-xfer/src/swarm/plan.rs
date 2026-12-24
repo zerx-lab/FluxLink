@@ -4,7 +4,9 @@ use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::availability::{AvailabilityError, receive};
+use fluxlink_path::native::NativeError;
+
+use crate::availability::receive;
 use crate::stream::StreamError;
 
 use super::{
@@ -33,7 +35,7 @@ const REFUSAL_GRACE: Duration = Duration::from_secs(2);
 const RECENT: usize = 4 * MAX_PIPELINE;
 
 type NextHint<'s> =
-    Pin<Box<dyn Future<Output = Result<Availability, AvailabilityError>> + Send + 's>>;
+    Pin<Box<dyn Future<Output = Result<Option<Availability>, NativeError>> + Send + 's>>;
 
 pub(super) struct Source<'s> {
     pub(super) link: &'s Exchange<'s>,
@@ -160,11 +162,7 @@ impl<'s> Source<'s> {
 
     pub(super) fn listen(&mut self) {
         let link = self.link;
-        self.listener = Some(Box::pin(receive(
-            link.session,
-            link.binding,
-            self.supply.sequence,
-        )));
+        self.listener = Some(Box::pin(receive(&link.content, self.supply.sequence)));
     }
 
     pub(super) fn listening(&self) -> bool {
@@ -177,19 +175,23 @@ impl<'s> Source<'s> {
         };
         let window = std::task::ready!(listener.as_mut().poll(cx));
         self.listener = None;
-        if let Ok(window) = window
-            && self.refresh(window).is_ok()
-        {
+        let open = match window {
+            Ok(Some(window)) => self.refresh(window).is_ok(),
+            // Unreadable datagrams say nothing about the next one.
+            Ok(None) => true,
+            Err(_) => false,
+        };
+        if open {
             self.listen();
         } else {
-            // A failed or malformed control channel only disables this source.
+            // The end of a session only disables this source.
             self.supply.groups.clear();
         }
         Poll::Ready(())
     }
 
     pub(super) fn refresh(&mut self, window: Availability) -> Result<(), SwarmError> {
-        let bytes = self.link.binding.content_id.total_bytes;
+        let bytes = self.link.binding().content_id.total_bytes;
         self.supply
             .refresh(window, bytes.div_ceil(CHUNK_GROUP_SIZE_BYTES))
     }

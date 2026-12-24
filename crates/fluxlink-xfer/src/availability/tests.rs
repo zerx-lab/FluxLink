@@ -1,11 +1,12 @@
 use std::error::Error;
+use std::ops::Range;
 use std::slice;
 
 use bytes::{BufMut, BytesMut};
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::ticket::ContentBinding;
 
-use super::{AvailabilityError, ENTRY_LEN, HEADER_LEN, MAX_RANGES, decode, encode};
+use super::{Availability, AvailabilityError, ENTRY_LEN, HEADER_LEN, MAX_RANGES, page};
 use crate::{CHUNK_GROUP_SIZE_BYTES, MAX_CONTENT_BYTES, MAX_RANGE_GROUPS, XferError};
 
 fn binding(total_bytes: u64) -> ContentBinding {
@@ -18,6 +19,20 @@ fn binding(total_bytes: u64) -> ContentBinding {
     }
 }
 
+/// What the peer reads from one announcement, without any earlier one.
+fn announced(
+    key: ContentBinding,
+    sequence: u64,
+    spans: &[Range<u64>],
+    mtu: usize,
+) -> Result<Vec<Range<u64>>, AvailabilityError> {
+    let packet = page(sequence, spans, mtu)?.encode(key)?;
+    assert!(packet.len() <= mtu);
+    let window = Availability::decode(&packet, key)?;
+    assert_eq!(window.sequence, sequence);
+    Ok(window.ranges)
+}
+
 #[test]
 fn missed_pages_do_not_block_replacement_or_withdrawal() -> Result<(), Box<dyn Error>> {
     let width = u64::from(MAX_RANGE_GROUPS);
@@ -25,30 +40,15 @@ fn missed_pages_do_not_block_replacement_or_withdrawal() -> Result<(), Box<dyn E
     let key = binding((end + 5) * CHUNK_GROUP_SIZE_BYTES + 1);
     let spans = [0..end, end + 1..end + 3, end + 5..end + 6];
     let mtu = HEADER_LEN + 2 * ENTRY_LEN + 1;
-    let first = encode(key, 0, &spans, mtu)?;
-    let window = decode(&first, key, None)?.ok_or("missing first window")?;
-    assert_eq!(window.sequence, 0);
-    assert_eq!(window.ranges, [0..width, width..width * 2]);
-    assert!(first.len() <= mtu);
-    assert_eq!(decode(&first, key, Some(0))?, None);
+    let first = [0..width, width..width * 2];
+    let middle = [width * 2..end, end + 1..end + 3];
+    let last = slice::from_ref(&(end + 5..end + 6)).to_vec();
 
-    let last = encode(key, 2, &spans, mtu)?;
-    let latest = decode(&last, key, Some(0))?.ok_or("missing short final group")?;
-    assert_eq!(latest.sequence, 2);
-    assert_eq!(
-        latest.ranges.as_slice(),
-        slice::from_ref(&(end + 5..end + 6))
-    );
-    let delayed = encode(key, 1, &spans, mtu)?;
-    assert_eq!(decode(&delayed, key, Some(latest.sequence))?, None);
-    let refreshed = encode(key, 4, &spans, mtu)?;
-    let middle = decode(&refreshed, key, Some(latest.sequence))?.ok_or("missing refresh")?;
-    assert_eq!(middle.ranges, [width * 2..end, end + 1..end + 3]);
-
-    let withdrawal = encode(key, u64::MAX, &[], HEADER_LEN)?;
-    let empty = decode(&withdrawal, key, Some(middle.sequence))?.ok_or("missing withdrawal")?;
-    assert_eq!(empty.ranges, []);
-    assert_eq!(decode(&first, key, Some(empty.sequence))?, None);
+    assert_eq!(announced(key, 0, &spans, mtu)?, first);
+    assert_eq!(announced(key, 1, &spans, mtu)?, middle);
+    assert_eq!(announced(key, 2, &spans, mtu)?, last);
+    assert_eq!(announced(key, 4, &spans, mtu)?, middle);
+    assert_eq!(announced(key, u64::MAX, &[], HEADER_LEN)?, []);
     Ok(())
 }
 
@@ -58,25 +58,20 @@ fn rotating_window_respects_both_wire_cap_and_current_mtu() -> Result<(), Box<dy
     let groups = MAX_CONTENT_BYTES / CHUNK_GROUP_SIZE_BYTES;
     let span = 0..groups;
     let spans = slice::from_ref(&span);
-    let full = encode(key, 0, spans, usize::MAX)?;
-    let window = decode(&full, key, None)?.ok_or("no bounded window")?;
-    assert_eq!(window.ranges.len(), MAX_RANGES);
-    assert_eq!(full.len(), HEADER_LEN + MAX_RANGES * ENTRY_LEN);
+    assert_eq!(announced(key, 0, spans, usize::MAX)?.len(), MAX_RANGES);
 
     let width = u64::from(MAX_RANGE_GROUPS);
     let mtu = HEADER_LEN + ENTRY_LEN;
-    let packet = encode(key, groups / width - 1, spans, mtu)?;
-    let tail = decode(&packet, key, Some(0))?.ok_or("no final window")?;
     assert_eq!(
-        tail.ranges.as_slice(),
+        announced(key, groups / width - 1, spans, mtu)?,
         slice::from_ref(&(groups - width..groups))
     );
     assert!(matches!(
-        encode(key, 1, spans, mtu - 1),
+        page(1, spans, mtu - 1),
         Err(AvailabilityError::NoCapacity)
     ));
     assert!(matches!(
-        encode(key, 2, &[], HEADER_LEN - 1),
+        page(2, &[], HEADER_LEN - 1),
         Err(AvailabilityError::NoCapacity)
     ));
     Ok(())
@@ -85,7 +80,7 @@ fn rotating_window_respects_both_wire_cap_and_current_mtu() -> Result<(), Box<dy
 #[test]
 fn identical_groups_do_not_transfer_between_bindings() -> Result<(), Box<dyn Error>> {
     let key = binding(1);
-    let packet = encode(key, 0, slice::from_ref(&(0..1)), 1200)?;
+    let packet = page(0, slice::from_ref(&(0..1)), 1200)?.encode(key)?;
     let other_mapping = ContentBinding {
         mapping_id: [32; 16],
         ..key
@@ -94,14 +89,14 @@ fn identical_groups_do_not_transfer_between_bindings() -> Result<(), Box<dyn Err
     other_root.content_id.blake3_root_hash = [74; 32];
     for other in [binding(2), other_mapping, other_root] {
         assert!(matches!(
-            decode(&packet, other, None),
+            Availability::decode(&packet, other),
             Err(AvailabilityError::Xfer(XferError::BindingMismatch))
         ));
     }
     Ok(())
 }
 
-// Construct wire entries directly so the local seed's canonicalization cannot
+// Construct wire entries directly so that the encoder's own checks cannot
 // prevent the decoder from seeing malformed claims.
 fn wire(key: ContentBinding, count: u8, entries: &[(u64, u32)]) -> BytesMut {
     let mut data = BytesMut::new();
@@ -117,6 +112,21 @@ fn wire(key: ContentBinding, count: u8, entries: &[(u64, u32)]) -> BytesMut {
     data
 }
 
+/// The same claims as in [`wire`], for the encoder.
+fn window(entries: &[(u64, u32)]) -> Availability {
+    let ranges = entries
+        .iter()
+        .map(|&(start, groups)| start..start.saturating_add(u64::from(groups)));
+    Availability {
+        sequence: 9,
+        ranges: ranges.collect(),
+    }
+}
+
+fn malformed<T>(result: &Result<T, AvailabilityError>) -> bool {
+    matches!(result, Err(AvailabilityError::Malformed))
+}
+
 #[test]
 fn rejects_noncanonical_and_unrequestable_claims() -> Result<(), Box<dyn Error>> {
     let key = binding(CHUNK_GROUP_SIZE_BYTES * 1024);
@@ -129,26 +139,21 @@ fn rejects_noncanonical_and_unrequestable_claims() -> Result<(), Box<dyn Error>>
         [(0, 1), (1023, 2)],
         [(0, 1), (u64::MAX, 1)],
     ] {
-        let data = wire(key, 2, &entries);
-        assert!(matches!(
-            decode(&data, key, None),
-            Err(AvailabilityError::Malformed)
-        ));
+        let read = Availability::decode(&wire(key, 2, &entries), key);
+        assert!(malformed(&read), "{entries:?}: {read:?}");
+        let written = window(&entries).encode(key);
+        assert!(malformed(&written), "{entries:?}: {written:?}");
     }
-    let oversized = binding(MAX_CONTENT_BYTES + 1);
-    let data = wire(oversized, 1, &[(0, 1)]);
-    assert!(matches!(
-        decode(&data, oversized, None),
-        Err(AvailabilityError::Malformed)
-    ));
-    let zero = binding(0);
-    assert!(matches!(
-        decode(&wire(zero, 1, &[(0, 1)]), zero, None),
-        Err(AvailabilityError::Malformed)
-    ));
-    let valid =
-        decode(&wire(key, 2, &[(0, 1), (1023, 1)]), key, None)?.ok_or("valid claims rejected")?;
-    assert_eq!(valid.ranges, [0..1, 1023..1024]);
+    for key in [binding(MAX_CONTENT_BYTES + 1), binding(0)] {
+        let entry = [(0, 1)];
+        assert!(malformed(&Availability::decode(&wire(key, 1, &entry), key)));
+        assert!(malformed(&window(&entry).encode(key)));
+    }
+    // Touching ranges and the last group are valid.
+    let entries = [(0, 1), (1, 1), (1023, 1)];
+    let packet = wire(key, 3, &entries);
+    assert_eq!(Availability::decode(&packet, key)?, window(&entries));
+    assert_eq!(window(&entries).encode(key)?, packet);
     Ok(())
 }
 
@@ -158,32 +163,23 @@ fn rejects_wrong_tag_short_or_trailing_data_and_oversized_frames() -> Result<(),
     let mut data = wire(key, 1, &[(0, 1)]);
     for len in 0..data.len() {
         let prefix = data.get(..len).ok_or("invalid prefix")?;
-        assert!(matches!(
-            decode(prefix, key, None),
-            Err(AvailabilityError::Malformed)
-        ));
+        assert!(malformed(&Availability::decode(prefix, key)));
     }
     data.put_u8(0);
-    assert!(matches!(
-        decode(&data, key, None),
-        Err(AvailabilityError::Malformed)
-    ));
+    assert!(malformed(&Availability::decode(&data, key)));
     let mut wrong_tag = wire(key, 0, &[]);
     *wrong_tag.first_mut().ok_or("missing tag")? = 0;
-    assert!(matches!(
-        decode(&wrong_tag, key, None),
-        Err(AvailabilityError::Malformed)
-    ));
+    assert!(malformed(&Availability::decode(&wrong_tag, key)));
     let count = u8::try_from(MAX_RANGES + 1)?;
     let entries: Vec<_> = (0..count).map(|index| (u64::from(index) * 2, 1)).collect();
-    let oversized = wire(key, count, &entries);
-    assert!(matches!(
-        decode(&oversized, key, None),
-        Err(AvailabilityError::Malformed)
-    ));
-    assert!(matches!(
-        decode(&wire(key, u8::MAX, &[]), key, None),
-        Err(AvailabilityError::Malformed)
-    ));
+    assert!(malformed(&Availability::decode(
+        &wire(key, count, &entries),
+        key
+    )));
+    assert!(malformed(&window(&entries).encode(key)));
+    assert!(malformed(&Availability::decode(
+        &wire(key, u8::MAX, &[]),
+        key
+    )));
     Ok(())
 }

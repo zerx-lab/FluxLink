@@ -24,6 +24,7 @@ use fluxlink_proto::control::{
     PolicyRevision, PolicyTarget, RevocationEntry, SessionCloseReason, SessionPath,
     TransferReceipt,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -152,7 +153,7 @@ fn ticket(instance: [u8; 16], relay_target: RelayTarget, flags: TicketFlags) -> 
             punch_budget: 0,
             issued_at,
             expires_at: issued_at.saturating_add(120),
-            app_scope: 2,
+            app_scope: AppScope::DEVICE_LINK,
             app_claims: Vec::new(),
         },
         &signer(SIGNER),
@@ -348,7 +349,7 @@ async fn attach(
             policy: Arc::new(Host),
             authorizer: Arc::new(Host),
             min_policy_epoch: 1,
-            events,
+            events: events.map(Arc::new),
         },
         PeerConnConfig::default(),
         peer(remote),
@@ -572,7 +573,7 @@ impl Switching {
         let routes = Arc::new(Routes::default());
         let cut = cut.map(|cut| Arc::new(AtomicBool::new(cut)));
         let [alice_cut, bob_cut] = &cut;
-        let join = |local: u8, remote: u8, cut: &Arc<AtomicBool>, events| {
+        let join = |local: u8, remote: u8, cut: &Arc<AtomicBool>, events: Option<SessionEvents>| {
             let (cut, relay) = (Arc::clone(cut), service.addr);
             let (route, ticket) = (service.route(active.instance), ticket.encode());
             async move {
@@ -590,7 +591,7 @@ impl Switching {
                     policy: Arc::new(Host),
                     authorizer: Arc::new(Host),
                     min_policy_epoch: 1,
-                    events,
+                    events: events.map(Arc::new),
                 };
                 let config = PeerConnConfig {
                     session_policy,
@@ -1089,7 +1090,7 @@ async fn idle_peers_learn_why_the_relay_ended_their_session() -> Test {
     for revoked in [true, false] {
         let (service, active) = Service::member().await?;
         let mut payload = ticket(active.instance, service.target(), both())?.payload;
-        payload.app_scope = 1;
+        payload.app_scope = AppScope::P2SP;
         payload.binding = Some(ContentBinding {
             content_id,
             mapping_id: [8; 16],

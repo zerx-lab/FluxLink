@@ -251,7 +251,7 @@ impl Peer {
         let searches = Arc::new(Searches::default());
         let sink = Arc::clone(&searches);
         let mut guards = guards(&grant);
-        guards.events = Some(SessionEvents::new(sink));
+        guards.events = Some(Arc::new(SessionEvents::new(sink)));
         let config = PeerConnConfig {
             traversal: self.traversal()?,
             ..PeerConnConfig::default()

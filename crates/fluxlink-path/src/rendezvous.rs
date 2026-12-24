@@ -421,17 +421,17 @@ fn bind_observer(
     )?)
 }
 
-/// Handshakes without a complete request, counted by source network.
-type Sources = Mutex<HashMap<IpAddr, usize>>;
+/// Attempts without a complete request, counted by source network.
+pub(crate) type Sources = Mutex<HashMap<IpAddr, usize>>;
 
-/// One counted handshake. Dropping it on any path returns the share.
-struct SourceSlot {
+/// One counted attempt. Dropping it on any path returns the share.
+pub(crate) struct SourceSlot {
     sources: Arc<Sources>,
     network: IpAddr,
 }
 
 impl SourceSlot {
-    fn acquire(sources: &Arc<Sources>, ip: IpAddr, limit: usize) -> Option<Self> {
+    pub(crate) fn acquire(sources: &Arc<Sources>, ip: IpAddr, limit: usize) -> Option<Self> {
         let network = source_network(ip);
         let mut counts = sources.lock().ok()?;
         let count = counts.get(&network).copied().unwrap_or(0);
@@ -917,6 +917,7 @@ impl<'a> Arrival<'a> {
 #[cfg(test)]
 mod tests {
     use ed25519_dalek::SigningKey;
+    use fluxlink_proto::registry::AppScope;
     use fluxlink_proto::ticket::{
         AuditTraceId, PROTOCOL_VERSION, SignedTicket, TicketFlags, TicketId, TicketPayload,
     };
@@ -943,7 +944,7 @@ mod tests {
                 punch_budget: 1,
                 issued_at: 0,
                 expires_at: 1,
-                app_scope: 1,
+                app_scope: AppScope::P2SP,
                 app_claims: Vec::new(),
                 binding: None,
             },

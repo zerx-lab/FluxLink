@@ -17,8 +17,8 @@ use tokio::sync::watch;
 
 use crate::guard::{enforce_decision, enforce_download_policy};
 use crate::merkle::{
-    RangeData, StagedError, content_tree, encode_staged, matches_outboard, verify_range_reader,
-    verify_raw_range,
+    RangeData, StagedError, content_tree, encode_staged, matches_outboard, raw_range_matches,
+    verify_range_reader,
 };
 use crate::stream::StreamError;
 use crate::{CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, RangeRequest, XferError};
@@ -54,6 +54,13 @@ pub enum RootTrust<'a> {
     /// The host authenticated the exact root, byte length and representation for this download.
     /// Community assertions, weak source validators and samples alone cannot establish this.
     AuthenticatedRoot,
+    /// A root that rests on community evidence. The host has compared the exact byte length with
+    /// the origin's, which no range can prove.
+    ///
+    /// Peers are used and served as with an authenticated root. Origin bytes that contradict the
+    /// root end this with [`XferError::RootContradicted`]: the task drops what peers sent, retires
+    /// its seeds and goes on with the origin only.
+    Community,
     /// A candidate root subject to an independent, authoritative final check by the host.
     Independent(&'a dyn IndependentVerifier),
 }
@@ -62,6 +69,7 @@ impl fmt::Debug for RootTrust<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::AuthenticatedRoot => "AuthenticatedRoot",
+            Self::Community => "Community",
             Self::Independent(_) => "Independent",
         })
     }
@@ -146,6 +154,11 @@ pub struct DownloadTask<'a> {
     // Each task instance has its own allocation, also used to reject foreign leases.
     active: Arc<AtomicUsize>,
     lifetime: TaskLifetime,
+    // What the origin delivered under a community root. It stays if the origin contradicts
+    // the root. A full map forgets new spans, which are then fetched once more.
+    from_origin: BTreeMap<u64, u64>,
+    // The origin contradicted the community root, so nothing can be checked against it.
+    origin_only: bool,
     isolated: BTreeSet<PeerId>,
     // No file I/O or callback runs under the progress lock. Only the task mutates it.
     confirmed: watch::Sender<BTreeMap<u64, u64>>,
@@ -173,6 +186,12 @@ impl Status {
 
 // A seed can signal a revocation, but it must never extend the lifetime of its task.
 struct TaskLifetime(Arc<watch::Sender<Status>>);
+
+impl TaskLifetime {
+    fn new() -> Self {
+        Self(Arc::new(watch::Sender::new(Status::default())))
+    }
+}
 
 impl Drop for TaskLifetime {
     fn drop(&mut self) {
@@ -221,6 +240,7 @@ enum Stop {
     OriginChanged,
     Revoked,
     MappingRevoked,
+    RootContradicted,
     RootMismatch,
     IndependentMismatch,
     VerificationIo,
@@ -235,6 +255,7 @@ impl Stop {
             Self::OriginChanged => XferError::OriginChanged,
             Self::Revoked => XferError::ContentRevoked,
             Self::MappingRevoked => XferError::MappingRevoked,
+            Self::RootContradicted => XferError::RootContradicted,
             Self::RootMismatch => XferError::FinalRootMismatch,
             Self::IndependentMismatch => XferError::IndependentVerificationFailed,
             Self::VerificationIo => XferError::Io {
@@ -350,7 +371,9 @@ impl<'a> DownloadTask<'a> {
             staging_path: staging_path.into(),
             destination_path,
             active: Arc::new(AtomicUsize::new(0)),
-            lifetime: TaskLifetime(Arc::new(watch::Sender::new(Status::default()))),
+            lifetime: TaskLifetime::new(),
+            from_origin: BTreeMap::new(),
+            origin_only: false,
             isolated: BTreeSet::new(),
             confirmed: watch::Sender::new(BTreeMap::new()),
         })
@@ -398,7 +421,8 @@ impl<'a> DownloadTask<'a> {
         let status = &self.lifetime.0;
         check_epoch(status, self.guard, &self.snapshot.binding)?;
         status.borrow().check_upload()?;
-        if !matches!(self.trust, RootTrust::AuthenticatedRoot) {
+        self.check_root()?;
+        if matches!(self.trust, RootTrust::Independent(_)) {
             return Err(XferError::PolicyDenied);
         }
         let id = &self.snapshot.binding.content_id;
@@ -533,6 +557,7 @@ impl<'a> DownloadTask<'a> {
         encoded: impl Read,
     ) -> Result<Range<u64>, XferError> {
         let range = self.consume(lease)?;
+        self.check_root()?;
         self.check_space(&range)?;
         if *binding != self.snapshot.binding {
             return Err(XferError::BindingMismatch);
@@ -552,6 +577,9 @@ impl<'a> DownloadTask<'a> {
     /// this task's root. The host obtains `observed_revision` from the conditional response's
     /// actual validators and byte representation, rather than copying the requested value.
     /// Bao proof data may be backed by disk or fetched only for the requested range.
+    ///
+    /// Under [`RootTrust::Community`], bytes that contradict the root are not written. Claim the
+    /// range again to commit them. From then on `outboard` is not used.
     pub fn commit_origin(
         &mut self,
         lease: &RangeLease,
@@ -568,15 +596,43 @@ impl<'a> DownloadTask<'a> {
         if data.len() as u64 != range.end - range.start {
             return Err(XferError::UnverifiedRange);
         }
-        verify_raw_range(
-            RangeData {
-                offset: range.start,
-                bytes: data,
-            },
-            outboard,
-            &lease.request,
-        )?;
-        self.write_confirmed(&lease.request, range, data)
+        let raw = RangeData {
+            offset: range.start,
+            bytes: data,
+        };
+        if !self.origin_only && !raw_range_matches(raw, outboard, &lease.request)? {
+            return Err(self.contradicted());
+        }
+        let span = range.clone();
+        let committed = self.write_confirmed(&lease.request, range, data)?;
+        if matches!(self.trust, RootTrust::Community)
+            && !self.origin_only
+            && self.from_origin.len() < MAX_CONFIRMED_SPANS
+        {
+            insert_span(&mut self.from_origin, span);
+        }
+        Ok(committed)
+    }
+
+    /// The origin's bytes are not those of the root. If only community evidence speaks for the
+    /// root, the origin decides.
+    fn contradicted(&mut self) -> XferError {
+        if !matches!(self.trust, RootTrust::Community) {
+            return XferError::UnverifiedRange;
+        }
+        // This ends the seeds and open peer requests. Claims for the origin stay valid.
+        self.stop(Stop::RootContradicted);
+        if let Some(stop) = self.lifetime.0.borrow().stop
+            && !matches!(stop, Stop::RootContradicted)
+        {
+            // A seed has just found a revocation. That ends the whole task.
+            return stop.error();
+        }
+        self.lifetime = TaskLifetime::new();
+        self.origin_only = true;
+        self.confirmed
+            .send_replace(std::mem::take(&mut self.from_origin));
+        XferError::RootContradicted
     }
 
     /// Revalidates a previously synced range named in the host's durable checkpoint ledger.
@@ -587,19 +643,24 @@ impl<'a> DownloadTask<'a> {
         outboard: &impl Outboard,
     ) -> Result<(), XferError> {
         self.check_policy()?;
+        self.check_root()?;
         if checkpoint.snapshot != self.snapshot {
             return Err(XferError::CheckpointMismatch);
         }
         let request = self.request(checkpoint.start_group, checkpoint.group_count);
         let range = request.byte_range()?;
         self.check_space(&range)?;
-        verify_raw_range(&self.staged, outboard, &request)?;
+        if !raw_range_matches(&self.staged, outboard, &request)? {
+            return Err(XferError::UnverifiedRange);
+        }
         self.check_policy()?;
         self.confirm(range)
     }
 
     /// Revalidates the entire staged file and publishes it with an atomic same-directory rename.
     /// A required independent origin digest or piece verification always runs before publication.
+    /// After a contradicted community root there is nothing to check the content against. The file
+    /// then holds only what the origin sent at the expected revision.
     pub fn publish(&mut self) -> Result<(), XferError> {
         self.check_policy()?;
         let id = self.snapshot.binding.content_id;
@@ -629,7 +690,9 @@ impl<'a> DownloadTask<'a> {
             return Err(XferError::FinalRootMismatch);
         }
         // Hash the actual publication path, not a possibly detached file handle.
-        verify_staged(&mut File::open(&self.staging_path)?, id, self.trust)?;
+        if !self.origin_only {
+            verify_staged(&mut File::open(&self.staging_path)?, id, self.trust)?;
+        }
         let after = stage_metadata(&self.staged, &self.staging_path)?;
         if after.len() != id.total_bytes || before.modified()? != after.modified()? {
             return Err(XferError::FinalRootMismatch);
@@ -664,6 +727,18 @@ impl<'a> DownloadTask<'a> {
     /// different session's denial. A confirmed revocation permanently ends this epoch.
     pub fn check_policy(&mut self) -> Result<(), XferError> {
         check_epoch(&self.lifetime.0, self.guard, &self.snapshot.binding)
+    }
+
+    /// Whether the origin contradicted the community root. Peers are of no use from then on.
+    pub(crate) const fn origin_only(&self) -> bool {
+        self.origin_only
+    }
+
+    fn check_root(&self) -> Result<(), XferError> {
+        if self.origin_only {
+            return Err(XferError::RootContradicted);
+        }
+        Ok(())
     }
 
     pub(crate) fn near_confirmed_limit(&self) -> bool {
@@ -708,23 +783,13 @@ impl<'a> DownloadTask<'a> {
         Ok(())
     }
 
-    fn confirm(&mut self, mut range: Range<u64>) -> Result<(), XferError> {
+    fn confirm(&mut self, range: Range<u64>) -> Result<(), XferError> {
         // A concurrent guard check by a seed can stop the epoch. Serialize just the
         // checkpoint, never the preceding disk sync, with that transition.
         let status = self.lifetime.0.borrow();
         status.check()?;
-        self.confirmed.send_modify(|confirmed| {
-            if let Some((&left_start, &left_end)) = confirmed.range(..range.start).next_back()
-                && left_end == range.start
-            {
-                confirmed.remove(&left_start);
-                range.start = left_start;
-            }
-            if let Some(right_end) = confirmed.remove(&range.end) {
-                range.end = right_end;
-            }
-            confirmed.insert(range.start, range.end);
-        });
+        self.confirmed
+            .send_modify(|confirmed| insert_span(confirmed, range));
         Ok(())
     }
 
@@ -754,6 +819,20 @@ impl<'a> DownloadTask<'a> {
             group_count: request.group_count,
         })
     }
+}
+
+/// Joins a span with its neighbors. The caller has checked that it overlaps none.
+fn insert_span(spans: &mut BTreeMap<u64, u64>, mut range: Range<u64>) {
+    if let Some((&start, &end)) = spans.range(..range.start).next_back()
+        && end == range.start
+    {
+        spans.remove(&start);
+        range.start = start;
+    }
+    if let Some(end) = spans.remove(&range.end) {
+        range.end = end;
+    }
+    spans.insert(range.start, range.end);
 }
 
 fn groups(start: u64, end: u64) -> Range<u64> {
@@ -1063,7 +1142,7 @@ fn verify_staged(staged: &mut File, id: &ContentId, trust: RootTrust<'_>) -> Res
     let mut root = Hasher::new();
     let mut data = staged.take(id.total_bytes);
     match trust {
-        RootTrust::AuthenticatedRoot => {
+        RootTrust::AuthenticatedRoot | RootTrust::Community => {
             root.update_reader(&mut data)?;
         }
         RootTrust::Independent(verifier) => {

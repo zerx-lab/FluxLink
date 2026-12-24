@@ -73,6 +73,8 @@ pub(in crate::native) enum Signal {
 }
 
 impl Signal {
+    pub(in crate::native) const KINDS: RangeInclusive<u8> = SURVEY..=DECLINED;
+
     pub(super) const fn attempt(&self) -> u32 {
         match self {
             Self::Survey { attempt }

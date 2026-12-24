@@ -7,14 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use fluxlink_path::PeerConnConfig;
 use fluxlink_path::community::{CommunityGuard, CommunityWatch};
 use fluxlink_path::native::{NativeEndpoint, NativeSession, SessionGuards};
 use fluxlink_path::rendezvous::{RendezvousServer, rendezvous};
 use fluxlink_path::rpk::Identity;
+use fluxlink_path::{ObservabilitySink, PeerConnConfig, SessionEvents};
 use fluxlink_proto::admission::{SourceVisibility, Trust};
 use fluxlink_proto::control::{
-    ContentStatus, PolicyEnvelope, PolicyRevision, ResourceKey, StrongDigestAlgo,
+    ContentId, ContentStatus, ObservabilityEvent, ObservabilityEventKind, PolicyEnvelope,
+    PolicyRevision, ResourceKey, StrongDigestAlgo, TransferReceipt,
 };
 use fluxlink_proto::governance::{
     Classification, Directory, FileClass, Grant, Participant, Review, Route, Rules,
@@ -34,6 +35,44 @@ pub(crate) const B: [u8; 32] = [17; 32];
 const REVISION: [u8; 32] = [37; 32];
 const ISSUER: &str = "lab-issuer";
 const GOVERNANCE: &str = "lab-governance";
+
+/// What the exchanges of both endpoints report, in order.
+#[derive(Default)]
+pub(crate) struct Audit {
+    pub completed: Mutex<Vec<u64>>,
+    pub receipts: Mutex<Vec<TransferReceipt>>,
+    pub bad_proofs: Mutex<Vec<PeerId>>,
+    pub changed: Mutex<Vec<ContentId>>,
+}
+
+impl ObservabilitySink for Audit {
+    fn emit(&self, event: &ObservabilityEvent) {
+        match event.kind {
+            ObservabilityEventKind::TransferCompleted { verified_bytes } => {
+                if let Ok(mut entries) = self.completed.lock() {
+                    entries.push(verified_bytes);
+                }
+            }
+            ObservabilityEventKind::VerificationFailed { peer_id } => {
+                if let Ok(mut entries) = self.bad_proofs.lock() {
+                    entries.push(peer_id);
+                }
+            }
+            ObservabilityEventKind::LocalDataChanged { content_id } => {
+                if let Ok(mut entries) = self.changed.lock() {
+                    entries.push(content_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn emit_receipt(&self, receipt: &TransferReceipt) {
+        if let Ok(mut entries) = self.receipts.lock() {
+            entries.push(receipt.clone());
+        }
+    }
+}
 
 pub(crate) struct Files(pub(crate) PathBuf);
 
@@ -65,13 +104,23 @@ impl Files {
         guard: &'a CommunityWatch,
         binding: ContentBinding,
     ) -> TestResult<DownloadTask<'a>> {
+        self.task_with(RootTrust::AuthenticatedRoot, name, guard, binding)
+    }
+
+    pub(crate) fn task_with<'a>(
+        &self,
+        trust: RootTrust<'a>,
+        name: &str,
+        guard: &'a CommunityWatch,
+        binding: ContentBinding,
+    ) -> TestResult<DownloadTask<'a>> {
         Ok(DownloadTask::create(
             DownloadSnapshot {
                 epoch: 1,
                 binding,
                 origin_revision: REVISION,
             },
-            RootTrust::AuthenticatedRoot,
+            trust,
             guard,
             self.0.join(format!("{name}.part")),
             self.0.join(name),
@@ -132,7 +181,7 @@ fn revision(sequence: u64) -> TestResult<PolicyRevision> {
     })
 }
 
-fn guards(guard: &Arc<CommunityGuard>) -> SessionGuards {
+fn guards(guard: &Arc<CommunityGuard>, audit: Option<&Arc<Audit>>) -> SessionGuards {
     let policy = Arc::clone(guard);
     let authorizer = Arc::clone(guard);
     SessionGuards {
@@ -140,7 +189,10 @@ fn guards(guard: &Arc<CommunityGuard>) -> SessionGuards {
         authorizer,
         network: Arc::new(DefaultNetworkPolicy),
         min_policy_epoch: 1,
-        events: None,
+        events: audit.map(|audit| {
+            let sink = Arc::clone(audit);
+            Arc::new(SessionEvents::new(sink))
+        }),
     }
 }
 
@@ -161,6 +213,7 @@ pub(crate) struct Network {
     pub binding: ContentBinding,
     pub files: Files,
     pub ticket: SignedTicket,
+    pub audit: Arc<Audit>,
     directory: Mutex<Directory>,
     governance: SigningKey,
 }
@@ -238,19 +291,21 @@ impl Network {
         let ticket = directory.issue(grant, ISSUER.into(), &issuer, now()?)?;
         let ga = policy()?;
         let gb = policy()?;
+        let audit = Arc::new(Audit::default());
         let ea = NativeEndpoint::from_udp(
             socket()?,
             identity_a,
-            guards(&ga),
+            guards(&ga, Some(&audit)),
             PeerConnConfig::default(),
         )?;
         let eb = NativeEndpoint::from_udp(
             socket()?,
             identity_b,
-            guards(&gb),
+            guards(&gb, Some(&audit)),
             PeerConnConfig::default(),
         )?;
-        let (sa, sb) = Self::connect(&ea, &eb, ticket, guards(&policy()?)).await?;
+        // The observer never sees content, so it needs no event sink.
+        let (sa, sb) = Self::connect(&ea, &eb, ticket, guards(&policy()?, None)).await?;
         Ok(Self {
             a: Host {
                 session: sa,
@@ -265,6 +320,7 @@ impl Network {
                 _endpoint: eb,
             },
             ticket: SignedTicket::decode(&ticket.encode())?,
+            audit,
             directory: Mutex::new(directory),
             binding,
             files,

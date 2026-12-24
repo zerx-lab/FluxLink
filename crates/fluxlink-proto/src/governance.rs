@@ -8,11 +8,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 
+use crate::admission::Trust;
 use crate::control::{PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry};
+use crate::registry::AppScope;
 use crate::revocation::{MAX_POLICY_LEASE_SECS, MAX_REVOKED_TARGETS, PolicyError, PolicyState};
 use crate::ticket::{
     AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
-    TicketPayload,
+    TicketPayload, p2sp_claims,
 };
 use crate::{AppErrorCode, ProtoError};
 
@@ -42,18 +44,42 @@ pub enum GovernanceError {
     Protocol(#[from] ProtoError),
 }
 
+/// Two different apps whose operators agreed that their users may help each other. The
+/// order of the apps does not matter, and links are not transitive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AppLink {
+    lower: u32,
+    higher: u32,
+}
+
+impl AppLink {
+    /// `None` for equal IDs, which need no link, and for the invalid ID 0.
+    pub fn new(a: u32, b: u32) -> Option<Self> {
+        (a != b && a != 0 && b != 0).then(|| Self {
+            lower: a.min(b),
+            higher: a.max(b),
+        })
+    }
+}
+
 /// Complete ruleset, not a patch. Resolve private business keys (account, region,
 /// domain) to their peer/app/mapping targets before publishing. Never send a URL
 /// or file name to a peer, observer or forwarding service.
 ///
-/// The issuer applies the category rules (`denied_classes`, `denied_sources` and
-/// `max_file_bytes`) to every admission. Endpoints learn of them only as targets for
-/// the live grants they deny.
+/// The issuer applies the category rules (`denied_classes`, `denied_sources`,
+/// `max_file_bytes` and `verified_only`) to every admission, and `linked_apps` to every
+/// selection and issuance. Endpoints learn of them only as targets for the live grants
+/// they deny.
 #[derive(Debug, Default)]
 pub struct Rules {
     pub denied_classes: HashSet<FileClass>,
     pub denied_sources: HashSet<SourceKind>,
     pub max_file_bytes: Option<u64>,
+    /// Classes for which [`Trust::CommunityAttested`] is not enough. The rule denies the
+    /// mapping, so a mirror with verified evidence for the same content stays usable.
+    pub verified_only: HashSet<FileClass>,
+    /// Apps whose users may be paired with each other. Users of one app need no link.
+    pub linked_apps: BTreeSet<AppLink>,
     /// Always published as given, and counted in full against the target budget whatever
     /// `min_policy_epoch` is. Must include every mapping and content that the host
     /// withdrew while a ticket issued from an earlier read may still be valid. See the
@@ -69,20 +95,27 @@ impl Rules {
     /// the code endpoints report for it. A denied content covers its mappings.
     fn denial(&self, enrollment: &Enrollment) -> Option<(PolicyTarget, AppErrorCode)> {
         let finding = enrollment.classification();
+        let includes_any =
+            |classes: &HashSet<FileClass>| classes.iter().any(|&class| finding.includes(class));
         let id = finding.content_id();
         if self.max_file_bytes.is_some_and(|max| id.total_bytes > max)
-            || self
-                .denied_classes
-                .iter()
-                .any(|&class| finding.includes(class))
+            || includes_any(&self.denied_classes)
         {
             return Some((PolicyTarget::Content(id), AppErrorCode::ContentRevoked));
         }
-        if self.denied_sources.contains(&enrollment.source()) {
+        if self.denied_sources.contains(&enrollment.source())
+            || (enrollment.trust() != Trust::Verified && includes_any(&self.verified_only))
+        {
             let id = enrollment.binding().mapping_id;
             return Some((PolicyTarget::Mapping(id), AppErrorCode::MappingRevoked));
         }
         None
+    }
+
+    /// Whether users of these apps may be paired. Whether an app is revoked is a separate
+    /// question.
+    fn pairs(&self, a: u32, b: u32) -> bool {
+        a == b || AppLink::new(a, b).is_some_and(|link| self.linked_apps.contains(&link))
     }
 }
 
@@ -112,11 +145,16 @@ pub enum Route {
     },
 }
 
+/// The ticket carries the initiator's app ID. If the responder uses another app, which
+/// needs a link in the published [`Rules`], the claims of the ticket name it.
 #[derive(Debug)]
 pub struct Grant {
     pub initiator: Participant,
     pub responder: Participant,
     pub ticket_id: TicketId,
+    /// A new one for each match. To renew a ticket, pass the trace ID of the ticket it
+    /// replaces, because endpoints refuse a renewal with another one. One trace allows one
+    /// transfer, so a match under a used trace ID gets a ticket that no endpoint accepts.
     pub audit_trace_id: AuditTraceId,
     pub lifetime_secs: u16,
     pub punch_budget: u16,
@@ -131,10 +169,10 @@ impl Grant {
         self,
         now: i64,
         epoch: u64,
-        allow_relay: bool,
+        rules: &Rules,
     ) -> Result<TicketPayload, GovernanceError> {
         let binding = self.initiator.enrollment.binding();
-        if self.initiator.app_id != self.responder.app_id
+        if !rules.pairs(self.initiator.app_id, self.responder.app_id)
             || binding != self.responder.enrollment.binding()
             || self.ticket_id.0 == [0; 16]
             || self.audit_trace_id.0 == [0; 16]
@@ -152,7 +190,7 @@ impl Grant {
                 quota_bytes,
                 tunnel,
             } => {
-                if !allow_relay || quota_bytes == 0 {
+                if !rules.allow_relay || quota_bytes == 0 {
                     return Err(GovernanceError::Ineligible);
                 }
                 let flags = match &target {
@@ -202,8 +240,8 @@ impl Grant {
             expires_at: now
                 .checked_add(i64::from(self.lifetime_secs))
                 .ok_or(GovernanceError::Ineligible)?,
-            app_scope: 1,
-            app_claims: Vec::new(),
+            app_scope: AppScope::P2SP,
+            app_claims: p2sp_claims(self.initiator.app_id, self.responder.app_id),
         };
         payload.validate_window()?;
         Ok(payload)
@@ -214,7 +252,27 @@ impl Grant {
 struct LiveGrant {
     ticket: SignedTicket,
     enrollment: Enrollment,
+    responder_app_id: u32,
     retired: bool,
+}
+
+impl LiveGrant {
+    /// The target that enforces the rule this grant breaks, if any. Policies cannot name a
+    /// link, and relays compare a revoked app only with the initiator's. So a grant between
+    /// two separated apps is denied by its ticket ID. [`covered`] tells where a broader target
+    /// is enough.
+    fn denial(&self, rules: &Rules) -> Option<PolicyTarget> {
+        if let Some((target, _)) = rules.denial(&self.enrollment) {
+            return Some(target);
+        }
+        let ticket = &self.ticket.payload;
+        let separated = ticket.app_id != self.responder_app_id
+            && (!rules.pairs(ticket.app_id, self.responder_app_id)
+                || rules
+                    .revoked
+                    .contains(&PolicyTarget::AppId(self.responder_app_id)));
+        separated.then_some(PolicyTarget::Ticket(ticket.ticket_id))
+    }
 }
 
 /// Issuer over live grants. It keeps no catalog, so neither the number of usable
@@ -222,7 +280,10 @@ struct LiveGrant {
 ///
 /// Admission and issuance apply the published [`Rules`] to the [`Enrollment`] that each
 /// participant carries. Publication compiles category rules into signed, exact v2
-/// content and mapping targets, only for live grants that the rules deny.
+/// content and mapping targets, only for live grants that the rules deny. A live grant
+/// between two apps is denied by its ticket ID once their link is gone, and a relayed one
+/// also once the responder's app is revoked: relays compare a revoked app only with the
+/// initiator's. Endpoints check both, so the app's own target covers its direct grants.
 ///
 /// # Host contract
 ///
@@ -234,7 +295,9 @@ struct LiveGrant {
 /// - [`PolicyTarget::Content`] for each content that was taken down or blocked;
 /// - [`PolicyTarget::Content`] for each reclassified content whose current classes these
 ///   rules deny. Track every reclassified content, because a rule that denies its new
-///   classes can come later than the change.
+///   classes can come later than the change;
+/// - [`PolicyTarget::Mapping`] for each mapping that [`Rules::verified_only`] denies with
+///   its current trust and classes, if either has changed. Track these changes as well.
 ///
 /// The duty starts with the first revision after the change. It ends once no earlier read
 /// can still reach [`Self::issue`], and the revision that omits the target either
@@ -247,16 +310,19 @@ struct LiveGrant {
 /// Raising `min_policy_epoch` alone is not enough: it neither shrinks [`Rules::revoked`]
 /// nor stops a later issuance from an outdated read.
 ///
-/// Live grants keep the classes they were issued with. After a content is corrected from a
-/// denied class to an allowed one, it can therefore stay refused until the grants issued
-/// before the correction expire or fall below `min_policy_epoch`.
+/// Live grants keep the classes and the trust they were issued with. After a content is
+/// corrected from a denied class to an allowed one, or a mapping gains verified evidence, it
+/// can therefore stay refused until the grants issued before the correction expire or fall
+/// below `min_policy_epoch`.
 ///
 /// A new instance does not know the grants of the previous process, and its first full
 /// policy replaces every target that endpoints hold. Until those tickets expire, the host
 /// must itself list targets for all of them that the rules deny or that were ever
-/// revoked, including by category rules and by bans lifted since. Alternatively, raise
-/// `min_policy_epoch` above the last sequence of the previous process, which revokes all
-/// of its tickets.
+/// revoked, including by category rules and by bans lifted since. For a ticket between two
+/// apps that means [`PolicyTarget::Ticket`] if their link was ever removed or the
+/// responder's app ever revoked since it was issued. Only a direct ticket needs none while
+/// that app is still revoked. Alternatively, raise `min_policy_epoch` above the last
+/// sequence of the previous process, which revokes all of its tickets.
 #[derive(Debug)]
 pub struct Directory {
     policy: PolicyState,
@@ -284,15 +350,18 @@ fn copy_target(target: &PolicyTarget) -> PolicyTarget {
     }
 }
 
-/// Whether a broader target already denies this ticket, so it needs no entry of its own.
-fn covered(revoked: &BTreeSet<PolicyTarget>, ticket: &TicketPayload) -> bool {
-    let (relaying, relay) = match &ticket.relay_target {
-        RelayTarget::Direct => (None, None),
-        RelayTarget::Rv { .. } => (Some(PolicyTarget::Relaying), None),
-        RelayTarget::Peer { relay_pk, .. } => (
+/// Whether a broader target already denies this grant, so its ticket needs no entry.
+fn covered(revoked: &BTreeSet<PolicyTarget>, grant: &LiveGrant) -> bool {
+    let ticket = &grant.ticket.payload;
+    // Targets that deny the ticket only on this route.
+    let routed = match &ticket.relay_target {
+        // No relay carries its data, and the endpoints check both apps.
+        RelayTarget::Direct => [Some(PolicyTarget::AppId(grant.responder_app_id)), None],
+        RelayTarget::Rv { .. } => [Some(PolicyTarget::Relaying), None],
+        RelayTarget::Peer { relay_pk, .. } => [
             Some(PolicyTarget::Relaying),
             Some(PolicyTarget::Peer(*relay_pk)),
-        ),
+        ],
     };
     let binding = ticket.binding.map(|binding| {
         [
@@ -308,8 +377,7 @@ fn covered(revoked: &BTreeSet<PolicyTarget>, ticket: &TicketPayload) -> bool {
     ]
     .iter()
     .chain(binding.iter().flatten())
-    .chain(&relaying)
-    .chain(&relay)
+    .chain(routed.iter().flatten())
     .any(|target| revoked.contains(target))
 }
 
@@ -322,9 +390,11 @@ impl Directory {
     /// relaying off, covers any number of grants. Rules that do not allow relaying, the
     /// default, always spend one. A category rule needs one target per distinct content or
     /// mapping that it denies among the live grants, except for grants that such a broader
-    /// target already covers. Lifting a ban needs one target per live grant that it
-    /// revoked, so it may have to wait for those grants to expire. See [`Self::publish`]
-    /// for recovery when the targets do not fit.
+    /// target already covers. With the same exception, removing a link needs one target per
+    /// live grant between the two apps, and revoking an app one per live relayed grant whose
+    /// responder, but not initiator, uses it. Lifting a ban needs one target per live grant
+    /// that it revoked, so it may have to wait for those grants to expire. See
+    /// [`Self::publish`] for recovery when the targets do not fit.
     pub fn new(min_sequence: u64, min_epoch: u64, live_grant_limit: usize) -> Self {
         Self {
             policy: PolicyState::new(min_sequence, min_epoch),
@@ -389,12 +459,12 @@ impl Directory {
                 {
                     return None;
                 }
-                let target = match rules.denial(&grant.enrollment) {
-                    Some((target, _)) => target,
+                let target = match grant.denial(rules) {
+                    Some(target) => target,
                     None if grant.retired => PolicyTarget::Ticket(id),
                     None => return None,
                 };
-                (!covered(&rules.revoked, ticket)).then_some(target)
+                (!covered(&rules.revoked, grant)).then_some(target)
             })
             .collect();
         rules.revoked.extend(expanded);
@@ -505,7 +575,7 @@ impl Directory {
         // Clearing a class or peer rule can admit new grants, never resurrect a
         // still-unexpired grant that was invalidated by an earlier snapshot.
         // A temporary clock step-back is not a policy denial; only revocation retires.
-        // Ask the category rules too: a denied grant that expires by `issued_at` has no
+        // Ask the rules themselves too: a denied grant that expires by `issued_at` has no
         // target, but the next revision may be dated earlier.
         for grant in self.live.values_mut().filter(|grant| !grant.retired) {
             let revoked = matches!(
@@ -513,7 +583,7 @@ impl Directory {
                     .check_revocations(&grant.ticket.payload, &grant.ticket.key_id, now),
                 Err(PolicyError::Revoked { .. })
             );
-            grant.retired = revoked || rules.denial(&grant.enrollment).is_some();
+            grant.retired = revoked || grant.denial(&rules).is_some();
         }
         self.rules = rules;
         self.dirty = false;
@@ -545,11 +615,13 @@ impl Directory {
 
     /// Both independently authenticated participants must opt in. Persist the
     /// result before returning its encoded bytes to either participant. The host
-    /// allocates globally unique ticket/trace IDs and pins approved relay instances.
+    /// allocates a globally unique ID for each ticket and a trace ID for each match,
+    /// see [`Grant::audit_trace_id`], and pins approved relay instances.
     ///
     /// Both parties pass [`Self::admit`] under the rules in force during this call, not
-    /// those at the time of an earlier selection. They must carry the same enrollment;
-    /// different findings for one binding are [`GovernanceError::ConflictingEvidence`].
+    /// those at the time of an earlier selection. The same rules must link their apps,
+    /// unless both use one app. They must carry the same enrollment; different findings or
+    /// trust for one binding are [`GovernanceError::ConflictingEvidence`].
     pub fn issue(
         &mut self,
         grant: Grant,
@@ -560,7 +632,8 @@ impl Directory {
         self.admit(grant.initiator, now)?;
         self.admit(grant.responder, now)?;
         let enrollment = grant.initiator.enrollment;
-        let payload = grant.payload(now, self.policy.last_sequence(), self.rules.allow_relay)?;
+        let responder_app_id = grant.responder.app_id;
+        let payload = grant.payload(now, self.policy.last_sequence(), &self.rules)?;
         if key_id.is_empty() {
             return Err(GovernanceError::Ineligible);
         }
@@ -580,6 +653,7 @@ impl Directory {
             .insert(LiveGrant {
                 ticket,
                 enrollment,
+                responder_app_id,
                 retired: false,
             })
             .ticket)

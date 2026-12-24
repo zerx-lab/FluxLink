@@ -6,6 +6,7 @@ use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{
     ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
 };
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -103,7 +104,7 @@ pub fn run_cross_crate_contract_smoke() -> Result<(), Box<dyn std::error::Error>
             punch_budget: 32,
             issued_at: 1_500,
             expires_at: 1_700,
-            app_scope: 1,
+            app_scope: AppScope::P2SP,
             app_claims: Vec::new(),
         },
         &cp_signing_key,

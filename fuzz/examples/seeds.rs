@@ -13,9 +13,10 @@ use fluxlink_fuzz::{
 };
 use fluxlink_proto::admission::SignedReceipt;
 use fluxlink_proto::control::{
-    PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
+    PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry, TransferReceipt,
 };
-use fluxlink_proto::ticket::{RelayTarget, SignedTicket, TicketId};
+use fluxlink_proto::registry::AppScope;
+use fluxlink_proto::ticket::{RelayTarget, SignedTicket, TicketId, TicketPayload};
 use fluxlink_proto::wire::{NatProbePacket, ProbeKind, ProbePacket, RelayHeader};
 use fluxlink_xfer::RangeRequest;
 
@@ -28,7 +29,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ("wire_frames", wire_frames()?),
         ("signed_ticket", signed_tickets()?),
         ("policy_envelope", policy_envelopes()),
-        ("signed_receipt", signed_receipts()),
+        ("signed_receipt", signed_receipts()?),
         ("classification", files()),
         ("range_request", range_requests()),
         ("range_response", range_responses()),
@@ -69,25 +70,37 @@ fn wire_frames() -> Result<Seeds, Box<dyn Error>> {
 }
 
 fn signed_tickets() -> Result<Seeds, Box<dyn Error>> {
-    let sign = |target| {
-        SignedTicket::sign("issuer".into(), ticket_payload(target), &ISSUER)
+    let sign = |payload| {
+        SignedTicket::sign("issuer".into(), payload, &ISSUER)
             .encode()
             .to_vec()
     };
+    let direct = || ticket_payload(RelayTarget::Direct);
+    let same_app = TicketPayload {
+        app_claims: Vec::new(),
+        ..direct()
+    };
+    let device_link = TicketPayload {
+        app_scope: AppScope::DEVICE_LINK,
+        app_claims: b"claim".to_vec(),
+        ..direct()
+    };
     Ok(vec![
-        ("direct", sign(RelayTarget::Direct)),
+        ("direct", sign(direct())),
+        ("same-app", sign(same_app)),
+        ("device-link", sign(device_link)),
         (
             "rv",
-            sign(RelayTarget::Rv {
+            sign(ticket_payload(RelayTarget::Rv {
                 rv_id: "cn-sh-1".into(),
-            }),
+            })),
         ),
         (
             "peer",
-            sign(RelayTarget::Peer {
+            sign(ticket_payload(RelayTarget::Peer {
                 relay_pk: peer_id(&PEER_A),
                 static_endpoints: vec!["192.0.2.1:443".parse()?, "[2001:db8::1]:443".parse()?],
-            }),
+            })),
         ),
     ])
 }
@@ -145,12 +158,27 @@ fn policy_envelopes() -> Seeds {
     ]
 }
 
-fn signed_receipts() -> Seeds {
-    let sign = |receipt| SignedReceipt::sign(receipt, &PEER_A).encode().to_vec();
+fn signed_receipts() -> Result<Seeds, Box<dyn Error>> {
     let mut plain = receipt();
     plain.content_id = None;
     plain.terminal_code = None;
-    vec![("full", sign(receipt())), ("plain", sign(plain))]
+    let ticket = ticket_payload(RelayTarget::Direct);
+    let local = peer_id(&PEER_A);
+    let unused = TransferReceipt::unused(&ticket, local)?;
+    let unreachable = TransferReceipt::unreachable(&ticket, local)?;
+    let recovered = TransferReceipt::recovered(&ticket, local, 64, 128, 32)?;
+    let mut seeds = Seeds::new();
+    for (name, receipt) in [
+        ("full", receipt()),
+        ("plain", plain),
+        ("unused", unused),
+        ("unreachable", unreachable),
+        ("recovered", recovered),
+    ] {
+        let signed = SignedReceipt::sign(receipt, &PEER_A)?;
+        seeds.push((name, signed.encode().to_vec()));
+    }
+    Ok(seeds)
 }
 
 /// The smallest files that each format check accepts. None of them decodes to anything.

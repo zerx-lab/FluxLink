@@ -1,36 +1,47 @@
 use std::fs::{self, File};
+use std::future::poll_fn;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, UdpSocket};
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
-    AuthDecision, PathError, PeerConnConfig, PolicyDecision, PolicyGuard, SessionAuthorizer,
+    AuthDecision, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision,
+    PolicyGuard, SessionAuthorizer, SessionEvents, build_endpoint_config, build_transport_config,
+    rpk_sni_for_peer,
 };
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::ContentId;
+use fluxlink_proto::control::{ContentId, ObservabilityEvent, TransferReceipt};
+use fluxlink_proto::registry::{AppScope, StreamKind};
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
 };
 use fluxlink_sock::DefaultNetworkPolicy;
-use fluxlink_xfer::stream::{
-    PeerResponse, StreamError, fetch_range, serve_partial_range, serve_range,
-};
+use fluxlink_xfer::stream::{PeerResponse, StreamError, Upload};
+use fluxlink_xfer::swarm::Exchange;
 use fluxlink_xfer::{
     CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, DownloadSnapshot, DownloadTask, FileSeed,
-    MAX_RANGE_GROUPS, RangeLease, RootTrust, XferError, compute_outboard, import_outboard,
+    MAX_RANGE_GROUPS, RangeLease, RangeRequest, RootTrust, XferError, compute_outboard,
+    encode_validated_range, import_outboard,
 };
 use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const LIMIT: Duration = Duration::from_secs(5);
+const DOWNLOADER: [u8; 32] = [6; 32];
+/// As much of a reply as the library writes, and counts, at once.
+const WRITE_BATCH: u64 = 64 * 1024;
+/// Stream window of [`raw_peer`]. A reply that it does not read stalls in its second batch.
+const RAW_WINDOW: u32 = 96 * 1024;
 
 struct Scratch(PathBuf);
 
@@ -61,6 +72,7 @@ impl Drop for Scratch {
 struct Trust {
     issuer: VerifyingKey,
     revoked: AtomicBool,
+    receipts: Mutex<Vec<TransferReceipt>>,
 }
 
 impl SessionAuthorizer for Trust {
@@ -69,7 +81,7 @@ impl SessionAuthorizer for Trust {
         if ticket.key_id == "lab"
             && ticket.verify(&self.issuer).is_ok()
             && payload.app_id == 1
-            && payload.app_scope == 1
+            && payload.app_scope == AppScope::P2SP
             && [payload.initiator_pk, payload.responder_pk].contains(&peer)
         {
             AuthDecision::Allow
@@ -114,9 +126,20 @@ impl DownloadPolicyGuard for Trust {
     }
 }
 
+impl ObservabilitySink for Trust {
+    fn emit(&self, _: &ObservabilityEvent) {}
+
+    fn emit_receipt(&self, receipt: &TransferReceipt) {
+        if let Ok(mut receipts) = self.receipts.lock() {
+            receipts.push(receipt.clone());
+        }
+    }
+}
+
 fn endpoint(identity: Identity, trust: &Arc<Trust>) -> TestResult<NativeEndpoint> {
     let policy = Arc::clone(trust);
     let authorizer = Arc::clone(trust);
+    let sink = Arc::clone(trust);
     Ok(NativeEndpoint::from_udp(
         UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
         identity,
@@ -125,7 +148,7 @@ fn endpoint(identity: Identity, trust: &Arc<Trust>) -> TestResult<NativeEndpoint
             policy,
             authorizer,
             min_policy_epoch: 1,
-            events: None,
+            events: Some(Arc::new(SessionEvents::new(sink))),
         },
         PeerConnConfig::default(),
     )?)
@@ -145,7 +168,7 @@ fn grant(
             ticket_id: TicketId([1; 16]),
             audit_trace_id: AuditTraceId([2; 16]),
             app_id: 1,
-            app_scope: 1,
+            app_scope: AppScope::P2SP,
             app_claims: Vec::new(),
             policy_epoch: 1,
             flags: TicketFlags::empty(),
@@ -198,8 +221,9 @@ impl Direct {
         let trust = Arc::new(Trust {
             issuer: issuer.verifying_key(),
             revoked: AtomicBool::new(false),
+            receipts: Mutex::default(),
         });
-        let client_id = Identity::from_seed([6; 32])?;
+        let client_id = Identity::from_seed(DOWNLOADER)?;
         let server_id = Identity::from_seed([7; 32])?;
         let remote = server_id.peer_id();
         let ticket = grant(&issuer, client_id.peer_id(), remote, binding)?;
@@ -256,12 +280,40 @@ impl Direct {
         Ok(())
     }
 
-    async fn fetch(&self, lease: RangeLease) -> TestResult<PeerResponse> {
+    fn whole(&self) -> TestResult<RangeRequest> {
+        let content_id = self.binding.content_id;
+        let groups = content_id.total_bytes.div_ceil(CHUNK_GROUP_SIZE_BYTES);
+        Ok(RangeRequest {
+            content_id,
+            start_group: 0,
+            group_count: u32::try_from(groups)?,
+            omit_proof: false,
+        })
+    }
+
+    /// The only exchange of each end, downloader first.
+    fn exchanges(&self) -> TestResult<[Exchange<'_>; 2]> {
+        Ok([
+            Exchange::new(&self.downloader)?,
+            Exchange::new(&self.uploader)?,
+        ])
+    }
+
+    fn receipts(&self) -> TestResult<Vec<TransferReceipt>> {
+        let receipts = self.trust.receipts.lock().map_err(|_| "receipts")?;
+        Ok(receipts.clone())
+    }
+
+    async fn fetch<'x>(
+        &self,
+        [downloader, uploader]: &'x [Exchange<'_>; 2],
+        lease: RangeLease,
+    ) -> TestResult<PeerResponse<'x>> {
         let request = *lease.request();
         let (response, served) = timeout(LIMIT, async {
             tokio::try_join!(
-                fetch_range(&self.downloader, lease),
-                serve_range(&self.uploader, Arc::clone(&self.seed), self.binding)
+                downloader.fetch(lease),
+                uploader.serve(Arc::clone(&self.seed))
             )
         })
         .await??;
@@ -281,15 +333,16 @@ impl Direct {
 #[tokio::test]
 async fn maximum_range_with_proof_and_concurrent_tail_publish_exact_bytes() -> TestResult {
     let link = Direct::with_tail_after(MAX_RANGE_GROUPS).await?;
+    let [downloader, uploader] = link.exchanges()?;
     let mut task = link.task(link.binding)?;
     let head = task.begin_range(0, MAX_RANGE_GROUPS)?;
     let tail = task.begin_range(u64::from(MAX_RANGE_GROUPS), 1)?;
     let expected = [*head.request(), *tail.request()];
-    let serve = || serve_range(&link.uploader, Arc::clone(&link.seed), link.binding);
+    let serve = || uploader.serve(Arc::clone(&link.seed));
     let (head, tail, a, b) = timeout(LIMIT, async {
         tokio::try_join!(
-            fetch_range(&link.downloader, head),
-            fetch_range(&link.downloader, tail),
+            downloader.fetch(head),
+            downloader.fetch(tail),
             serve(),
             serve()
         )
@@ -306,14 +359,15 @@ async fn maximum_range_with_proof_and_concurrent_tail_publish_exact_bytes() -> T
 #[tokio::test]
 async fn publishes_exact_bytes_after_out_of_order_ranges_and_short_tail() -> TestResult {
     let link = Direct::new().await?;
+    let ends = link.exchanges()?;
     let mut task = link.task(link.binding)?;
-    let tail = link.fetch(task.begin_range(1, 2)?).await?;
+    let tail = link.fetch(&ends, task.begin_range(1, 2)?).await?;
     link.assert_untouched()?;
     let checkpoint = tail.commit(&mut task)?;
     assert_eq!((checkpoint.start_group, checkpoint.group_count), (1, 2));
     assert_eq!(checkpoint.snapshot.binding, link.binding);
     assert_eq!(task.publish(), Err(XferError::IncompleteDownload));
-    let head = link.fetch(task.begin_range(0, 1)?).await?;
+    let head = link.fetch(&ends, task.begin_range(0, 1)?).await?;
     head.commit(&mut task)?;
     task.publish()?;
     assert_eq!(fs::read(link.scratch.0.join("published"))?, link.data);
@@ -324,13 +378,15 @@ async fn publishes_exact_bytes_after_out_of_order_ranges_and_short_tail() -> Tes
 #[tokio::test]
 async fn same_root_other_mapping_and_cancelled_lease_send_no_request() -> TestResult {
     let link = Direct::new().await?;
+    let ends = link.exchanges()?;
+    let [downloader, _] = &ends;
     let mut other = link.task(ContentBinding {
         mapping_id: [9; 16],
         ..link.binding
     })?;
     let wrong = other.begin_range(0, 1)?;
     assert!(matches!(
-        timeout(LIMIT, fetch_range(&link.downloader, wrong)).await?,
+        timeout(LIMIT, downloader.fetch(wrong)).await?,
         Err(StreamError::Xfer(XferError::BindingMismatch))
     ));
     link.discard(other)?;
@@ -339,13 +395,13 @@ async fn same_root_other_mapping_and_cancelled_lease_send_no_request() -> TestRe
     let cancelled = task.begin_range(1, 1)?;
     task.cancel(&cancelled)?;
     assert!(matches!(
-        timeout(LIMIT, fetch_range(&link.downloader, cancelled)).await?,
+        timeout(LIMIT, downloader.fetch(cancelled)).await?,
         Err(StreamError::Xfer(XferError::StaleRange))
     ));
     let revoked = task.begin_range(1, 1)?;
     task.revoke_mapping(link.binding.mapping_id);
     assert!(matches!(
-        timeout(LIMIT, fetch_range(&link.downloader, revoked)).await?,
+        timeout(LIMIT, downloader.fetch(revoked)).await?,
         Err(StreamError::Xfer(XferError::StaleRange))
     ));
     link.discard(task)?;
@@ -354,13 +410,13 @@ async fn same_root_other_mapping_and_cancelled_lease_send_no_request() -> TestRe
     let abandoned = task.begin_range(1, 1)?;
     link.discard(task)?;
     assert!(matches!(
-        timeout(LIMIT, fetch_range(&link.downloader, abandoned)).await?,
+        timeout(LIMIT, downloader.fetch(abandoned)).await?,
         Err(StreamError::Xfer(XferError::StaleRange))
     ));
 
     // QUIC accepts streams in ID order. The first request must be the distinct live one.
     let mut task = link.task(link.binding)?;
-    let live = link.fetch(task.begin_range(2, 1)?).await?;
+    let live = link.fetch(&ends, task.begin_range(2, 1)?).await?;
     live.commit(&mut task)?;
     assert_eq!(task.publish(), Err(XferError::IncompleteDownload));
     Ok(())
@@ -369,14 +425,17 @@ async fn same_root_other_mapping_and_cancelled_lease_send_no_request() -> TestRe
 #[tokio::test]
 async fn origin_invalidation_interrupts_a_range_waiting_for_a_reply() -> TestResult {
     let link = Direct::new().await?;
+    let downloader = Exchange::new(&link.downloader)?;
+    let remote = link.uploader.content()?;
     let mut task = link.task(link.binding)?;
     let lease = task.begin_range(0, 1)?;
     let request = lease.request().encode();
-    let mut pending = std::pin::pin!(fetch_range(&link.downloader, lease));
+    let mut pending = std::pin::pin!(downloader.fetch(lease));
     // Hold the response half open. Only invalidating the snapshot may wake the fetch.
     let _stream = tokio::select! {
         incoming = timeout(LIMIT, async {
-            let mut stream = link.uploader.accept_bi().await?;
+            let mut stream = remote.accept_bi().await?;
+            assert_eq!(stream.read_kind().await?, Some(StreamKind::Range));
             assert_eq!(stream.read_to_end(request.len()).await?, request);
             Ok::<_, NativeError>(stream)
         }) => incoming??,
@@ -403,11 +462,12 @@ async fn same_ticket_cannot_revive_a_response_from_a_retired_connection() -> Tes
         tokio::try_join!(client.connect(addr, remote, ticket), server.accept())
     })
     .await??;
+    let (receiving, sending) = (Exchange::new(&other)?, Exchange::new(&sender)?);
     let lease = task.begin_range(0, 3)?;
     let (pending, _) = timeout(LIMIT, async {
         tokio::try_join!(
-            fetch_range(&other, lease),
-            serve_range(&sender, Arc::clone(&link.seed), link.binding)
+            receiving.fetch(lease),
+            sending.serve(Arc::clone(&link.seed))
         )
     })
     .await??;
@@ -415,17 +475,32 @@ async fn same_ticket_cannot_revive_a_response_from_a_retired_connection() -> Tes
         other.ticket()?.signature,
         link.downloader.ticket()?.signature
     );
-    drop(other);
+    // A response borrows its exchange, so it cannot outlive its own end of the connection.
+    // The peer can still close the other end, which ends the wait for its next request.
+    drop(sending);
+    drop(sender);
+    let ended = timeout(LIMIT, receiving.serve(Arc::clone(&link.seed))).await?;
+    assert!(
+        matches!(ended, Err(StreamError::Native(NativeError::Connection(_)))),
+        "{ended:?}"
+    );
     assert!(matches!(
         pending.commit(&mut task),
-        Err(StreamError::Native(NativeError::Path(
-            PathError::StaleConnection
-        )))
+        Err(StreamError::Native(NativeError::Connection(_)))
     ));
     link.assert_untouched()?;
-    link.fetch(task.begin_range(0, 3)?)
-        .await?
-        .commit(&mut task)?;
+    // The first connection is still up, but its ticket has already carried a transfer.
+    for session in [&link.downloader, &link.uploader] {
+        let next = Exchange::new(session);
+        assert!(
+            matches!(next, Err(StreamError::Native(NativeError::ContentClaimed))),
+            "{next:?}"
+        );
+    }
+    // The failed commit released its claim, so the origin can still deliver the range.
+    let lease = task.begin_range(0, 3)?;
+    let (_, index) = compute_outboard(&link.data)?;
+    task.commit_origin(&lease, [8; 32], &link.data, &index)?;
     task.publish()?;
     assert_eq!(fs::read(link.scratch.0.join("published"))?, link.data);
     Ok(())
@@ -434,8 +509,9 @@ async fn same_ticket_cannot_revive_a_response_from_a_retired_connection() -> Tes
 #[tokio::test]
 async fn revocation_after_receipt_prevents_commit_and_publication() -> TestResult {
     let link = Direct::new().await?;
+    let ends = link.exchanges()?;
     let mut task = link.task(link.binding)?;
-    let pending = link.fetch(task.begin_range(0, 3)?).await?;
+    let pending = link.fetch(&ends, task.begin_range(0, 3)?).await?;
     link.trust.revoked.store(true, Ordering::Release);
     assert!(matches!(
         pending.commit(&mut task),
@@ -495,12 +571,13 @@ async fn cancelled_upload_is_unavailable_rather_than_denied() -> TestResult {
     let task = link.guarded_task(link.binding, &guard)?;
     let (_, index) = compute_outboard(&link.data)?;
     let seed = Arc::new(task.partial_seed(Arc::new(index))?);
-    let mut stream = link.downloader.open_bi().await?;
-    // Withhold the rest of the request so that only cancellation can end the exchange.
-    stream.write_all(&[0]).await?;
+    let uploader = Exchange::new(&link.uploader)?;
+    let remote = link.downloader.content()?;
+    // Withhold the request so that only cancellation can end the exchange.
+    let mut stream = remote.open_bi(StreamKind::Range, &[]).await?;
     timeout(LIMIT, async {
         tokio::select! {
-            result = serve_partial_range(&link.uploader, seed) => {
+            result = uploader.serve(seed) => {
                 Err(format!("premature upload result: {result:?}"))
             }
             () = guard.accepted.notified() => Ok(()),
@@ -527,32 +604,39 @@ async fn upload_denials_and_revocations_keep_their_own_codes() -> TestResult {
         let task = link.guarded_task(link.binding, &guard)?;
         let (_, index) = compute_outboard(&link.data)?;
         let seed = Arc::new(task.partial_seed(Arc::new(index))?);
-        let mut stream = link.downloader.open_bi().await?;
-        stream.write_all(&[0]).await?;
-        let served = timeout(LIMIT, serve_partial_range(&link.uploader, seed)).await?;
+        let uploader = Exchange::new(&link.uploader)?;
+        let remote = link.downloader.content()?;
+        let mut stream = remote.open_bi(StreamKind::Range, &[]).await?;
+        let served = timeout(LIMIT, uploader.serve(seed)).await?;
         assert!(matches!(served, Err(StreamError::Xfer(_))), "{served:?}");
         let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
         assert_reset(&reply, code);
     }
 
+    // The ticket covers neither another file nor another mapping of the same file.
     let link = Direct::new().await?;
-    let mut stream = link.downloader.open_bi().await?;
-    stream.write_all(&[0]).await?;
-    let other = ContentBinding {
+    let uploader = Exchange::new(&link.uploader)?;
+    let remote = link.downloader.content()?;
+    let path = link.scratch.0.join("other");
+    fs::write(&path, b"other")?;
+    let (content_id, _) = compute_outboard(b"other")?;
+    let file = Arc::new(FileSeed::open(File::open(path)?, content_id)?);
+    let task = link.task(ContentBinding {
         mapping_id: [9; 16],
         ..link.binding
-    };
-    let served = timeout(
-        LIMIT,
-        serve_range(&link.uploader, Arc::clone(&link.seed), other),
-    )
-    .await?;
-    assert!(matches!(
-        served,
-        Err(StreamError::Xfer(XferError::BindingMismatch))
-    ));
-    let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
-    assert_reset(&reply, AppErrorCode::PolicyDenied);
+    })?;
+    let (_, index) = compute_outboard(&link.data)?;
+    let mapping = Arc::new(task.partial_seed(Arc::new(index))?);
+    for seed in [Upload::from(file), Upload::from(mapping)] {
+        let mut stream = remote.open_bi(StreamKind::Range, &[]).await?;
+        let served = timeout(LIMIT, uploader.serve(seed)).await?;
+        assert!(
+            matches!(served, Err(StreamError::Xfer(XferError::BindingMismatch))),
+            "{served:?}"
+        );
+        let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
+        assert_reset(&reply, AppErrorCode::PolicyDenied);
+    }
     Ok(())
 }
 
@@ -565,10 +649,12 @@ async fn damaged_upload_index_is_unavailable_rather_than_denied() -> TestResult 
     task.commit_origin(&lease, [8; 32], &link.data, &index)?;
     let damaged = import_outboard(link.binding.content_id, vec![0; index.data.len()])?;
     let seed = Arc::new(task.partial_seed(Arc::new(damaged))?);
-    let mut stream = link.downloader.open_bi().await?;
-    stream.write_all(&lease.request().encode()).await?;
+    let uploader = Exchange::new(&link.uploader)?;
+    let remote = link.downloader.content()?;
+    let request = lease.request().encode();
+    let mut stream = remote.open_bi(StreamKind::Range, &request).await?;
     stream.finish()?;
-    let served = timeout(LIMIT, serve_partial_range(&link.uploader, seed)).await?;
+    let served = timeout(LIMIT, uploader.serve(seed)).await?;
     assert!(matches!(
         served,
         Err(StreamError::Xfer(XferError::UnverifiedRange))
@@ -581,6 +667,7 @@ async fn damaged_upload_index_is_unavailable_rather_than_denied() -> TestResult 
 #[tokio::test]
 async fn in_place_seed_change_resets_range_without_peer_penalty() -> TestResult {
     let link = Direct::new().await?;
+    let [downloader, uploader] = link.exchanges()?;
     let mut task = link.task(link.binding)?;
     let lease = task.begin_range(0, 1)?;
     let mut source = File::options()
@@ -592,8 +679,8 @@ async fn in_place_seed_change_resets_range_without_peer_penalty() -> TestResult 
     // Wait for both ends: the local encoder error must not cancel receipt of RESET_STREAM.
     let (upload, download) = timeout(LIMIT, async {
         tokio::join!(
-            serve_range(&link.uploader, Arc::clone(&link.seed), link.binding),
-            fetch_range(&link.downloader, lease)
+            uploader.serve(Arc::clone(&link.seed)),
+            downloader.fetch(lease)
         )
     })
     .await?;
@@ -610,4 +697,337 @@ async fn in_place_seed_change_resets_range_without_peer_penalty() -> TestResult 
     assert!(!local.should_penalize_peer());
     assert!(!remote.should_penalize_peer());
     link.assert_untouched()
+}
+
+/// The bytes of a complete file count like those of a download that is still running.
+#[tokio::test]
+async fn serving_a_complete_file_counts_sent_bytes() -> TestResult {
+    let link = Direct::new().await?;
+    let ends = link.exchanges()?;
+    let mut task = link.task(link.binding)?;
+    for (start_group, groups) in [(0, 1), (1, 2)] {
+        let lease = task.begin_range(start_group, groups)?;
+        link.fetch(&ends, lease).await?.commit(&mut task)?;
+    }
+    task.publish()?;
+    let [downloader, uploader] = ends;
+    let (received, sent) = (downloader.finish(None), uploader.finish(None));
+    let total = link.binding.content_id.total_bytes;
+    assert_eq!((received.verified_bytes, received.sent_bytes), (total, 0));
+    assert_eq!((sent.verified_bytes, sent.sent_bytes), (0, total));
+    assert_eq!(received.terminal_code, None);
+    assert_eq!(sent.terminal_code, None);
+    // Dropping a finished exchange adds nothing.
+    assert_eq!(link.receipts()?, [received, sent]);
+    Ok(())
+}
+
+/// Neither a reply that the host drops nor one that another has overtaken is received payload.
+#[tokio::test]
+async fn only_a_committed_reply_counts_as_received() -> TestResult {
+    let link = Direct::new().await?;
+    let ends = link.exchanges()?;
+    let mut task = link.task(link.binding)?;
+    let dropped = link.fetch(&ends, task.begin_range(0, 2)?).await?;
+    let first = link.fetch(&ends, task.begin_range(0, 1)?).await?;
+    let overtaken = link.fetch(&ends, task.begin_range(0, 2)?).await?;
+    drop(dropped);
+    first.commit(&mut task)?;
+    assert!(matches!(
+        overtaken.commit(&mut task),
+        Err(StreamError::Xfer(XferError::RangeOverlap))
+    ));
+    let [downloader, uploader] = ends;
+    let (received, sent) = (downloader.finish(None), uploader.finish(None));
+    assert_eq!(received.verified_bytes, CHUNK_GROUP_SIZE_BYTES);
+    assert_eq!(sent.sent_bytes, 5 * CHUNK_GROUP_SIZE_BYTES);
+    Ok(())
+}
+
+/// Whether the host cancels the owner or unwinds through it, the bytes moved so far are on
+/// one receipt.
+#[tokio::test]
+async fn a_dropped_exchange_emits_one_aborted_receipt() -> TestResult {
+    let link = Direct::new().await?;
+    let ends = link.exchanges()?;
+    let mut task = link.task(link.binding)?;
+    let lease = task.begin_range(0, 1)?;
+    link.fetch(&ends, lease).await?.commit(&mut task)?;
+    let [downloader, uploader] = ends;
+
+    let seed = Arc::clone(&link.seed);
+    let owner = async move { downloader.serve(seed).await };
+    assert!(timeout(Duration::ZERO, owner).await.is_err());
+    let unwound = catch_unwind(AssertUnwindSafe(|| {
+        let _owner = uploader;
+        resume_unwind(Box::new("host failure"))
+    }));
+    assert!(unwound.is_err());
+
+    let receipts = link.receipts()?;
+    let [received, sent] = receipts.as_slice() else {
+        return Err(format!("not one receipt per end: {receipts:?}").into());
+    };
+    for receipt in [received, sent] {
+        assert_eq!(receipt.terminal_code.as_deref(), Some("ERR_ABORTED"));
+        assert_eq!(receipt.content_id, Some(link.binding.content_id));
+    }
+    assert_eq!(
+        (received.verified_bytes, received.sent_bytes),
+        (CHUNK_GROUP_SIZE_BYTES, 0)
+    );
+    assert_eq!(
+        (sent.verified_bytes, sent.sent_bytes),
+        (0, CHUNK_GROUP_SIZE_BYTES)
+    );
+    Ok(())
+}
+
+/// A second peer of the uploader. It passes admission with the downloader's ticket and then
+/// writes what the library's own client never would. Keep the endpoint with its connection.
+async fn raw_peer(link: &Direct) -> TestResult<(noq::Endpoint, noq::Connection, NativeSession)> {
+    let [_, server] = &link.endpoints;
+    let ticket = link.downloader.ticket()?;
+    let remote = ticket.payload.responder_pk;
+    let raw = noq::Endpoint::new(
+        build_endpoint_config(),
+        None,
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Arc::new(noq::TokioRuntime),
+    )?;
+    let mut transport = build_transport_config(true, ConnectionPath::Direct)?;
+    transport.stream_receive_window(noq::VarInt::from_u32(RAW_WINDOW));
+    let connecting = raw.connect_with(
+        Identity::from_seed(DOWNLOADER)?.client_config(remote, transport)?,
+        server.local_addr()?,
+        &rpk_sni_for_peer(remote)?.to_str(),
+    )?;
+    let presenting = async {
+        let connection = connecting.await?;
+        let (mut send, mut recv) = connection.open_bi().await?;
+        send.write_all(&ticket.encode()).await?;
+        send.finish()?;
+        let acknowledgement = recv.read_to_end(64).await?;
+        assert_eq!(acknowledgement.len(), 32);
+        TestResult::Ok(connection)
+    };
+    let (connection, session) =
+        timeout(LIMIT, async { tokio::join!(presenting, server.accept()) }).await?;
+    Ok((raw, connection?, session?))
+}
+
+/// Sends a complete request. The reply arrives on the returned stream.
+async fn ask(connection: &noq::Connection, request: &RangeRequest) -> TestResult<noq::RecvStream> {
+    let (mut send, recv) = connection.open_bi().await?;
+    send.write_all(&[StreamKind::Range.as_u8()]).await?;
+    send.write_all(&request.encode()).await?;
+    send.finish()?;
+    Ok(recv)
+}
+
+/// Peers on a newer library may open streams that this one does not know.
+#[tokio::test]
+async fn an_unknown_stream_kind_is_reset_and_the_session_goes_on() -> TestResult {
+    let link = Direct::new().await?;
+    let (_raw, connection, session) = raw_peer(&link).await?;
+    let uploader = Exchange::new(&session)?;
+    let unsupported = noq::VarInt::from_u32(AppErrorCode::Unsupported.as_u32());
+    // Both invalid bytes, and one that is never assigned.
+    for kind in [0x00, 0xE0, 0xFF] {
+        let (mut send, mut recv) = connection.open_bi().await?;
+        send.write_all(&[kind]).await?;
+        let served = timeout(LIMIT, uploader.serve(Arc::clone(&link.seed))).await?;
+        assert!(
+            matches!(served, Err(StreamError::UnsupportedKind)),
+            "{kind:#04X}: {served:?}"
+        );
+        // The peer has finished neither direction, and learns the reason in both.
+        assert_eq!(
+            timeout(LIMIT, send.stopped()).await??,
+            Some(unsupported),
+            "{kind:#04X}"
+        );
+        assert_eq!(
+            timeout(LIMIT, recv.read_to_end(1)).await?,
+            Err(noq::ReadToEndError::Read(noq::ReadError::Reset(
+                unsupported
+            ))),
+            "{kind:#04X}"
+        );
+    }
+
+    let request = RangeRequest {
+        content_id: link.binding.content_id,
+        start_group: 1,
+        group_count: 2,
+        omit_proof: false,
+    };
+    let mut recv = ask(&connection, &request).await?;
+    let limit = request.max_response_bytes()?;
+    let (served, reply) = timeout(LIMIT, async {
+        tokio::join!(
+            uploader.serve(Arc::clone(&link.seed)),
+            recv.read_to_end(limit)
+        )
+    })
+    .await?;
+    assert_eq!(served?, request);
+    let (_, index) = compute_outboard(&link.data)?;
+    assert_eq!(
+        reply?,
+        encode_validated_range(&link.data, &index, &request)?
+    );
+    // The refused streams moved no content.
+    let range = request.byte_range()?;
+    assert_eq!(
+        uploader.finish(None).sent_bytes,
+        range.end.saturating_sub(range.start)
+    );
+    Ok(())
+}
+
+/// A host with nothing to serve still answers every stream, so that no peer waits in vain.
+#[tokio::test]
+async fn a_host_without_anything_to_serve_answers_every_stream() -> TestResult {
+    let link = Direct::new().await?;
+    let (_raw, connection, session) = raw_peer(&link).await?;
+    let host = Exchange::new(&session)?;
+    for (kind, code) in [
+        (StreamKind::Range.as_u8(), AppErrorCode::Unavailable),
+        (0xE0, AppErrorCode::Unsupported),
+        (StreamKind::Range.as_u8(), AppErrorCode::Unavailable),
+    ] {
+        let (mut send, mut recv) = connection.open_bi().await?;
+        send.write_all(&[kind]).await?;
+        timeout(LIMIT, host.decline()).await??;
+        let reset = noq::ReadError::Reset(noq::VarInt::from_u32(code.as_u32()));
+        assert_eq!(
+            timeout(LIMIT, recv.read_to_end(1)).await?,
+            Err(noq::ReadToEndError::Read(reset)),
+            "{kind:#04X}"
+        );
+    }
+    // Only the end of the session ends the host's loop.
+    connection.close(noq::VarInt::from_u32(0), b"");
+    let ended = timeout(LIMIT, host.decline()).await?;
+    assert!(matches!(ended, Err(StreamError::Native(_))), "{ended:?}");
+    assert_eq!(host.finish(None).sent_bytes, 0);
+    Ok(())
+}
+
+/// A peer that stops a reply halfway cannot hide what it got. Every batch counts before it is
+/// written, from a complete file as from a download that is still running.
+#[tokio::test]
+async fn an_interrupted_upload_counts_every_batch_that_it_began() -> TestResult {
+    let link = Direct::with_tail_after(16).await?;
+    let request = link.whole()?;
+    let mut task = link.task(link.binding)?;
+    let (_, index) = compute_outboard(&link.data)?;
+    let lease = task.begin_range(0, request.group_count)?;
+    task.commit_origin(&lease, [8; 32], &link.data, &index)?;
+    let partial = Arc::new(task.partial_seed(Arc::new(index))?);
+
+    let (_raw, connection, session) = raw_peer(&link).await?;
+    let uploader = Exchange::new(&session)?;
+    let unavailable = noq::VarInt::from_u32(AppErrorCode::Unavailable.as_u32());
+    let uploads = [
+        (Upload::from(Arc::clone(&link.seed)), 2 * WRITE_BATCH),
+        (Upload::from(partial), 4 * WRITE_BATCH),
+    ];
+    for (seed, counted) in uploads {
+        let mut reply = ask(&connection, &request).await?;
+        // The second batch cannot be written completely, but it has begun.
+        let stop = async {
+            while uploader.totals().sent_bytes < counted {
+                sleep(Duration::from_millis(1)).await;
+            }
+            reply.stop(unavailable)
+        };
+        let (served, stopped) =
+            timeout(LIMIT, async { tokio::join!(uploader.serve(seed), stop) }).await?;
+        stopped?;
+        assert!(
+            matches!(
+                served,
+                Err(StreamError::RemoteReset(AppErrorCode::Unavailable))
+            ),
+            "{served:?}"
+        );
+        assert_eq!(uploader.totals().sent_bytes, counted);
+    }
+    assert_eq!(uploader.finish(None).sent_bytes, 4 * WRITE_BATCH);
+    Ok(())
+}
+
+/// The peer has sent every byte of its request, but not its end.
+#[tokio::test]
+async fn an_unfinished_request_is_given_up_after_five_seconds() -> TestResult {
+    let link = Direct::new().await?;
+    let uploader = Exchange::new(&link.uploader)?;
+    let remote = link.downloader.content()?;
+    let request = link.whole()?.encode();
+    let mut stream = remote.open_bi(StreamKind::Range, &request).await?;
+    let started = Instant::now();
+    let serving = uploader.serve(Arc::clone(&link.seed));
+    let served = timeout(Duration::from_secs(15), serving).await?;
+    assert!(matches!(served, Err(StreamError::Timeout)), "{served:?}");
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    let reply = timeout(LIMIT, stream.read_to_end(1)).await?;
+    assert_reset(&reply, AppErrorCode::Unavailable);
+    Ok(())
+}
+
+/// A peer that does not take its reply holds a slot for the time of one batch, not for that of
+/// the whole exchange.
+#[tokio::test]
+async fn a_reply_that_the_peer_does_not_take_ends_after_ten_seconds() -> TestResult {
+    let link = Direct::with_tail_after(16).await?;
+    let (_raw, connection, session) = raw_peer(&link).await?;
+    let uploader = Exchange::new(&session)?;
+    let request = link.whole()?;
+    let mut reply = ask(&connection, &request).await?;
+    let started = Instant::now();
+    let serving = uploader.serve(Arc::clone(&link.seed));
+    let served = timeout(Duration::from_secs(20), serving).await?;
+    assert!(matches!(served, Err(StreamError::Timeout)), "{served:?}");
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    let unavailable = noq::VarInt::from_u32(AppErrorCode::Unavailable.as_u32());
+    assert_eq!(
+        timeout(LIMIT, reply.read_to_end(request.max_response_bytes()?)).await?,
+        Err(noq::ReadToEndError::Read(noq::ReadError::Reset(
+            unavailable
+        )))
+    );
+    Ok(())
+}
+
+/// A stream whose first byte never comes takes one of the peer's upload slots, like one whose
+/// request never comes.
+#[tokio::test]
+async fn a_withheld_stream_kind_holds_an_upload_slot() -> TestResult {
+    /// Upload slots of the process that one peer may hold for one content.
+    const SHARE: usize = 8;
+    let link = Direct::new().await?;
+    let (_raw, connection, session) = raw_peer(&link).await?;
+    let uploader = Exchange::new(&session)?;
+    // The first byte on a stream also opens all streams before it, which stay empty.
+    let mut silent = Vec::new();
+    for _ in 0..SHARE {
+        silent.push(connection.open_bi().await?);
+    }
+    let (mut send, _recv) = connection.open_bi().await?;
+    send.write_all(&[StreamKind::Range.as_u8()]).await?;
+    let mut uploads: Vec<_> = (0..=SHARE)
+        .map(|_| Box::pin(uploader.serve(Arc::clone(&link.seed))))
+        .collect();
+    let first = poll_fn(|cx| {
+        uploads
+            .iter_mut()
+            .map(|upload| upload.as_mut().poll(cx))
+            .find(Poll::is_ready)
+            .unwrap_or(Poll::Pending)
+    });
+    let refused = timeout(LIMIT, first).await?;
+    assert!(matches!(refused, Err(StreamError::Busy)), "{refused:?}");
+    Ok(())
 }

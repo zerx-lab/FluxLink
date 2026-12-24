@@ -93,6 +93,8 @@ struct Candidate {
 impl Directory {
     /// Validate the requester *before* ranking. Return identities, never arbitrary
     /// dial addresses. Call `issue` again under the current policy for each match.
+    /// Offers from another app count only while the published rules link it to the
+    /// requester's.
     pub fn select(
         &self,
         request: &Selection,
@@ -115,7 +117,7 @@ impl Directory {
             let peer = offer.participant;
             if peer.peer == local.peer
                 || peer.enrollment != local.enrollment
-                || peer.app_id != local.app_id
+                || !self.rules.pairs(local.app_id, peer.app_id)
                 || offer.expires_at <= now
                 || self.admit(peer, now).is_err()
             {

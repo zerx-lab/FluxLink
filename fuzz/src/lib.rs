@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 
 use ed25519_dalek::SigningKey;
 use fluxlink_proto::control::{ContentId, TransferReceipt};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, TicketFlags, TicketId,
     TicketPayload,
@@ -28,7 +29,7 @@ pub fn peer_id(key: &SigningKey) -> PeerId {
     PeerId(key.verifying_key().to_bytes())
 }
 
-/// A payload that passes `validate_window` for every relay target.
+/// A payload that passes `validate_window` for every relay target. The responder uses app 1000.
 pub fn ticket_payload(relay_target: RelayTarget) -> TicketPayload {
     let direct = relay_target == RelayTarget::Direct;
     TicketPayload {
@@ -54,8 +55,8 @@ pub fn ticket_payload(relay_target: RelayTarget) -> TicketPayload {
         punch_budget: 64,
         issued_at: ISSUED_AT,
         expires_at: ISSUED_AT + 180,
-        app_scope: 1,
-        app_claims: b"claim".to_vec(),
+        app_scope: AppScope::P2SP,
+        app_claims: vec![1, 0, 0, 0x03, 0xE8],
     }
 }
 

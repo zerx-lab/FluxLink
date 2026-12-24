@@ -21,6 +21,7 @@ use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, TransferReceipt,
 };
 use fluxlink_proto::nat::{Candidate, CandidateKind};
+use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
     AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
     TicketId, TicketPayload,
@@ -76,7 +77,7 @@ impl Host {
             policy,
             authorizer,
             min_policy_epoch: EPOCH,
-            events: Some(SessionEvents::new(sink)),
+            events: Some(Arc::new(SessionEvents::new(sink))),
         }
     }
 
@@ -165,7 +166,7 @@ fn payload(initiator: u8, responder: u8, id: u16, budget: u16) -> Test<TicketPay
         punch_budget: budget,
         issued_at: now.saturating_sub(1),
         expires_at: now.saturating_add(120),
-        app_scope: 1,
+        app_scope: AppScope::P2SP,
         app_claims: Vec::new(),
         binding: Some(ContentBinding {
             content_id: ContentId {
@@ -331,6 +332,10 @@ async fn responder_refusals_hide_the_state_of_a_ticket() -> Test {
             let mut wires = attacks(&genuine)?;
             let elsewhere = ticket(MALLORY, CAROL, 52, 1)?;
             wires.push(("another responder", elsewhere.encode().to_vec()));
+            // The authorizer would allow this one.
+            let mut reserved = payload(MALLORY, BOB, 53, 1)?;
+            reserved.app_scope = AppScope::new(5)?;
+            wires.push(("reserved scope", sign(reserved, ISSUER).encode().to_vec()));
             for (name, wire) in wires {
                 assert_eq!(
                     present(MALLORY, target, BOB, &wire).await?,
@@ -338,7 +343,7 @@ async fn responder_refusals_hide_the_state_of_a_ticket() -> Test {
                     "{name}, {state:?}"
                 );
             }
-            // Only tickets that the issuer signed for this very client leave a trace.
+            // Only tickets that the authorizer has accepted for this very client leave a trace.
             assert_eq!(
                 host.denied()?,
                 [Some(ticket_id(EXPIRED)), Some(ticket_id(OLD_EPOCH))]

@@ -1,164 +1,155 @@
-use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use fluxlink_path::native::NativeSession;
-use fluxlink_path::{ConnectionPath, ObservabilitySink};
+use fluxlink_path::ConnectionPath;
+use fluxlink_path::native::{Content, NativeSession, Totals};
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{ObservabilityEvent, ObservabilityEventKind, TransferReceipt};
+use fluxlink_proto::control::{ObservabilityEventKind, TransferReceipt};
 use fluxlink_proto::ticket::{ContentBinding, PeerId};
+use tokio::sync::SemaphorePermit;
 
-use crate::stream::{StreamError, serve_partial_range};
-use crate::{PartialSeed, RangeRequest, XferError};
+use crate::availability::{self, AvailabilityError};
+use crate::stream::{self, PeerResponse, StreamError, Upload};
+use crate::{PartialSeed, RangeLease, RangeRequest, XferError};
 
-/// One per authenticated session. Share this between the local uploader and
-/// scheduler. The host signs the emitted statement using its endpoint identity.
-/// Verified local sends (accepted by QUIC) are not proof of a remote commit.
+/// The only way to transfer content on an authenticated P2SP session. There is one per match,
+/// which is a ticket with all of its renewals. Share this between the local uploader and
+/// scheduler.
+///
+/// A host always keeps either [`Self::serve`] or [`Self::decline`] running, in a loop that
+/// ends once [`NativeSession::ticket`] fails. Otherwise the peer's streams get no answer.
+/// After the session has ended, every call here fails at once.
+///
+/// The receipt goes to the session's event sink, exactly once: on [`Self::finish`], or with
+/// `ERR_ABORTED` when this is dropped before, see [`Content`].
+#[derive(Debug)]
 pub struct Exchange<'s> {
-    pub(super) session: &'s NativeSession,
-    sink: &'s dyn ObservabilitySink,
-    started: Instant,
-    pub(super) binding: ContentBinding,
+    pub(super) content: Content<'s>,
     pub(super) direct: bool,
-    received: AtomicU64,
-    sent: AtomicU64,
+    remote: PeerId,
     changed: AtomicBool,
-    receipt: TransferReceipt,
-}
-
-impl fmt::Debug for Exchange<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Exchange")
-            .field("ticket_id", &self.receipt.ticket_id)
-            .field("direct", &self.direct)
-            .finish_non_exhaustive()
-    }
+    /// The peer does not implement range streams.
+    unsupported: AtomicBool,
 }
 
 impl<'s> Exchange<'s> {
-    pub fn new(
-        session: &'s NativeSession,
-        sink: &'s dyn ObservabilitySink,
-    ) -> Result<Self, StreamError> {
-        // A renewal during the exchange does not change the ticket named on its receipt.
-        let ticket = session.ticket()?;
-        let p = &ticket.payload;
-        if p.app_scope != 1 {
-            return Err(XferError::PolicyDenied.into());
-        }
-        let binding = p.binding.ok_or(XferError::BindingMismatch)?;
-        let peers = session.peers();
-        let local = if peers.remote == peers.initiator {
-            peers.responder
-        } else {
-            peers.initiator
-        };
+    /// Claims the content of the session's match, which works once per match.
+    pub fn new(session: &'s NativeSession) -> Result<Self, StreamError> {
+        // The claim comes last. A failure after it would use up the match.
+        let direct = session.route()? == ConnectionPath::Direct;
         Ok(Self {
-            session,
-            sink,
-            started: Instant::now(),
-            binding,
-            direct: session.route()? == ConnectionPath::Direct,
-            received: AtomicU64::new(0),
-            sent: AtomicU64::new(0),
+            content: session.content()?,
+            direct,
+            remote: session.peers().remote,
             changed: AtomicBool::new(false),
-            receipt: TransferReceipt {
-                audit_trace_id: p.audit_trace_id,
-                ticket_id: p.ticket_id,
-                app_id: p.app_id,
-                local_peer: local,
-                remote_peer: peers.remote,
-                content_id: Some(binding.content_id),
-                verified_bytes: 0,
-                sent_bytes: 0,
-                duration_ms: 0,
-                terminal_code: None,
-            },
+            unsupported: AtomicBool::new(false),
         })
     }
 
     pub const fn remote(&self) -> PeerId {
-        self.receipt.remote_peer
+        self.remote
     }
 
-    /// Serve one verified local range. This never counts proof or framing bytes.
-    /// A staged file that no longer matches its proof is reported to the sink once.
-    pub async fn serve(&self, seed: Arc<PartialSeed<'_>>) -> Result<RangeRequest, StreamError> {
-        let request = serve_partial_range(self.session, seed)
+    /// The only content that this session may transfer, under the mapping of its ticket.
+    pub const fn binding(&self) -> ContentBinding {
+        self.content.binding()
+    }
+
+    /// Serve one range request from a complete file or from a download that is still running.
+    /// Select a complete file by the whole [`Self::binding`], not only by its content ID.
+    ///
+    /// Waiting for a stream and the exchange on it each have a 30-second deadline. The peer has
+    /// to complete its request within 5 seconds and to take every 64 KiB of the reply within 10.
+    /// Drop the future to cancel the exchange. A successful return means the response was
+    /// submitted to QUIC, not acknowledged. Its payload counts as sent from the first write on,
+    /// never proof or framing bytes. An error ends this request, but the session only if its
+    /// ticket no longer holds.
+    ///
+    /// Once the download behind a partial file has ended, each call refuses one stream like
+    /// [`Self::decline`], or waits for one until the deadline, and then returns the error of
+    /// the download.
+    ///
+    /// A file that no longer matches its proof is reported to the sink once.
+    pub async fn serve<'a>(
+        &self,
+        seed: impl Into<Upload<'a>>,
+    ) -> Result<RangeRequest, StreamError> {
+        stream::serve(&self.content, &seed.into())
             .await
             .inspect_err(|error| {
                 if matches!(error, StreamError::Xfer(XferError::LocalDataChanged))
                     && !self.changed.swap(true, Ordering::Relaxed)
                 {
-                    self.emit(ObservabilityEventKind::LocalDataChanged {
-                        content_id: self.binding.content_id,
+                    self.content.emit(ObservabilityEventKind::LocalDataChanged {
+                        content_id: self.binding().content_id,
                     });
                 }
-            })?;
-        let range = request.byte_range()?;
-        add_bytes(&self.sent, range.end.saturating_sub(range.start));
-        Ok(request)
+            })
     }
 
-    pub(super) fn committed(&self, bytes: u64) {
-        add_bytes(&self.received, bytes);
+    /// Refuse the next stream while this host has nothing to serve: a range request with
+    /// [`AppErrorCode::Unavailable`], an unknown kind with [`AppErrorCode::Unsupported`]. This
+    /// fails only once the session has ended, so call it in a loop until then.
+    pub async fn decline(&self) -> Result<(), StreamError> {
+        stream::decline(&self.content).await
+    }
+
+    /// Fetch one range without a scheduler. Opening the stream, writing and reading share a
+    /// 30-second deadline. Dropping this future cancels the request and releases the lease.
+    /// The payload counts as received once [`PeerResponse::commit`] has verified it.
+    ///
+    /// Do not repeat it after [`AppErrorCode::Unsupported`]: the peer's answer holds for the
+    /// whole session, and every further call fails at once.
+    pub async fn fetch(&self, lease: RangeLease) -> Result<PeerResponse<'_>, StreamError> {
+        self.fetch_reserved(lease, None).await
+    }
+
+    pub(super) async fn fetch_reserved(
+        &self,
+        lease: RangeLease,
+        slot: Option<SemaphorePermit<'static>>,
+    ) -> Result<PeerResponse<'_>, StreamError> {
+        // The peer's answer holds for the whole session. Do not open another stream for it.
+        if self.unsupported.load(Ordering::Relaxed) {
+            return Err(StreamError::RemoteReset(AppErrorCode::Unsupported));
+        }
+        stream::fetch(&self.content, lease, slot)
+            .await
+            .inspect_err(|error| {
+                if matches!(error, StreamError::RemoteReset(AppErrorCode::Unsupported)) {
+                    self.unsupported.store(true, Ordering::Relaxed);
+                }
+            })
+    }
+
+    /// Whether the peer may be asked for ranges of `binding`.
+    pub(super) fn can_fetch(&self, binding: ContentBinding) -> bool {
+        self.binding() == binding
+            && !self.unsupported.load(Ordering::Relaxed)
+            && self.content.session().ticket().is_ok()
+    }
+
+    /// Queue one best-effort window of what `seed` can serve, not an acknowledgment. See
+    /// [`availability`] for the sequence numbers and when to send.
+    pub fn announce(&self, seed: &PartialSeed<'_>, sequence: u64) -> Result<(), AvailabilityError> {
+        availability::announce(&self.content, seed, sequence)
     }
 
     pub(super) fn bad_proof(&self) {
-        self.emit(ObservabilityEventKind::VerificationFailed {
-            peer_id: self.remote(),
-        });
+        self.content
+            .emit(ObservabilityEventKind::VerificationFailed {
+                peer_id: self.remote,
+            });
     }
 
-    fn emit(&self, kind: ObservabilityEventKind) {
-        let timestamp_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| millis(elapsed.as_millis()));
-        self.sink.emit(&ObservabilityEvent {
-            app_id: self.receipt.app_id,
-            ticket_id: Some(self.receipt.ticket_id),
-            audit_trace_id: Some(self.receipt.audit_trace_id),
-            timestamp_ms,
-            kind,
-        });
+    /// What this has transferred so far. Store it from time to time. After a crash, the host
+    /// states these counts with [`TransferReceipt::recovered`].
+    pub fn totals(&self) -> Totals {
+        self.content.totals()
     }
 
     /// Finish after upload and download work ends, even if the connection is now
     /// closed. Only pass locally confirmed errors, not a remote stream reset.
-    pub fn finish(mut self, code: Option<AppErrorCode>) -> TransferReceipt {
-        if let Some(code) = code {
-            self.receipt.terminal_code = Some(code.to_string());
-            if matches!(
-                code,
-                AppErrorCode::PolicyDenied
-                    | AppErrorCode::ContentRevoked
-                    | AppErrorCode::MappingRevoked
-            ) {
-                self.emit(ObservabilityEventKind::PolicyRejected {
-                    reason: code.to_string(),
-                });
-            }
-        }
-        self.receipt.duration_ms = millis(self.started.elapsed().as_millis());
-        let received = self.received.load(Ordering::Relaxed);
-        let sent = self.sent.load(Ordering::Relaxed);
-        self.receipt.verified_bytes = received;
-        self.receipt.sent_bytes = sent;
-        self.emit(ObservabilityEventKind::TransferCompleted {
-            verified_bytes: received.saturating_add(sent),
-        });
-        self.sink.emit_receipt(&self.receipt);
-        self.receipt
+    pub fn finish(self, code: Option<AppErrorCode>) -> TransferReceipt {
+        self.content.finish(code)
     }
-}
-
-fn millis(value: u128) -> u64 {
-    u64::try_from(value).unwrap_or(u64::MAX)
-}
-
-fn add_bytes(counter: &AtomicU64, bytes: u64) {
-    let _previous = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
-        Some(old.saturating_add(bytes))
-    });
 }
