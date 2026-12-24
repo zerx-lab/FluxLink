@@ -58,7 +58,7 @@ mod upgrade;
 use punch::Inbound;
 pub(crate) use punch::{canonical, reachable};
 
-pub use content::{Content, Totals};
+pub use content::{Content, Fault, Totals};
 pub use coordinate::TraversalState;
 pub use renewal::RenewalMessage;
 pub use session::{NativeSession, NativeStream, PacketCount, SessionCheck, SessionTicket};

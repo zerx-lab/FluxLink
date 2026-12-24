@@ -4,13 +4,15 @@
 
 use std::fmt;
 use std::future::poll_fn;
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
 use fluxlink_path::PathError;
-use fluxlink_path::native::{Content, NativeError, NativeStream, SessionCheck, SessionTicket};
+use fluxlink_path::native::{
+    Content, Fault, NativeError, NativeStream, SessionCheck, SessionTicket,
+};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::ContentId;
 use fluxlink_proto::registry::StreamKind;
@@ -80,6 +82,29 @@ impl StreamError {
         matches!(self, Self::Xfer(error) if error.should_penalize_peer())
     }
 
+    /// How the peer failed a request that ended with this error, or `None` if it was this end
+    /// that could not or did not want to go on. After a deadline, [`fetch`] looks closer.
+    const fn fault(&self) -> Option<Fault> {
+        match self {
+            Self::RemoteReset(_)
+            | Self::Timeout
+            | Self::Native(
+                // With `Quarantine`, this end closed the session for a violation of the peer.
+                NativeError::Connection(_)
+                | NativeError::Read(_)
+                | NativeError::Write(_)
+                | NativeError::Quarantine,
+            ) => Some(Fault::Refused),
+            // An uploader that gives up resets the stream, so it never cuts a reply short.
+            Self::Native(NativeError::TooLong)
+            | Self::Xfer(XferError::TruncatedResponse | XferError::TrailingResponse) => {
+                Some(Fault::BadBlock)
+            }
+            _ if self.should_penalize_peer() => Some(Fault::BadBlock),
+            _ => None,
+        }
+    }
+
     fn reset_code(&self) -> AppErrorCode {
         match self {
             Self::Native(NativeError::Path(PathError::AuthorizationDenied { code, .. })) => *code,
@@ -99,6 +124,13 @@ impl StreamError {
             Self::Xfer(error) => error.app_error_code().unwrap_or(AppErrorCode::PolicyDenied),
             _ => AppErrorCode::PolicyDenied,
         }
+    }
+}
+
+/// Put the peer's part in a failed request on the receipt.
+fn blame(content: &Content<'_>, error: &StreamError) {
+    if let Some(fault) = error.fault() {
+        content.blame(fault);
     }
 }
 
@@ -394,12 +426,33 @@ impl PeerResponse<'_> {
     /// Only a committed range counts on the receipt.
     pub fn commit(self, task: &mut DownloadTask<'_>) -> Result<CommittedRange, StreamError> {
         let range = self.lease.request().byte_range()?;
-        let committed =
-            task.commit_session_peer(&self.lease, &self.authorization, &self.encoded)?;
+        let committed = task
+            .commit_session_peer(&self.lease, &self.authorization, &self.encoded)
+            .inspect_err(|error| blame(self.content, error))?;
         self.content
             .count_verified(range.end.saturating_sub(range.start));
         Ok(committed)
     }
+}
+
+/// Runs `exchange` until its deadline. After that, `present` tells whether the peer was still
+/// there: `heard` counts its packets, and the keep-alive of an idle connection, after 25 of the
+/// 30 seconds of [`RANGE_TIMEOUT`], falls into the last third. A stray packet can put it off past
+/// the deadline. The peer then passes for one that is gone, the milder fault.
+async fn with_deadline<T>(
+    limit: Duration,
+    heard: impl Fn() -> u64,
+    present: &mut bool,
+    mut exchange: Pin<&mut impl Future<Output = Result<T, StreamError>>>,
+) -> Result<T, StreamError> {
+    let last = limit / 3;
+    if let Ok(result) = timeout(limit.saturating_sub(last), exchange.as_mut()).await {
+        return result;
+    }
+    let before = heard();
+    let result = timeout(last, exchange).await;
+    *present = heard() != before;
+    result.unwrap_or(Err(StreamError::Timeout))
 }
 
 /// `queued` tells whether the peer already holds another request of the same task.
@@ -420,22 +473,36 @@ pub(crate) async fn fetch<'x>(
     if lease.is_cancelled() {
         return Err(XferError::StaleRange.into());
     }
-    authorize(content, lease.binding())?;
+    // The peer may have left before the first request.
+    authorize(content, lease.binding()).inspect_err(|error| blame(content, error))?;
     let limit = lease.request().max_response_bytes()?;
     let slot = reserved
         .or_else(|| download_slot(false))
         .ok_or(StreamError::Busy)?;
     let request = lease.request().encode();
-    let exchange = async {
-        let mut stream = content.open_bi(StreamKind::Range, &request).await?;
-        stream.finish()?;
-        stream.read_to_end(limit).await
+    let mut stream = None;
+    let heard = || content.session().packets().received;
+    let mut present = false;
+    let result = {
+        let exchange = pin!(async {
+            let stream = stream.insert(content.open_bi(StreamKind::Range, &request).await?);
+            stream.finish()?;
+            Ok(stream.read_to_end(limit).await?)
+        });
+        tokio::select! {
+            biased;
+            () = lease.invalidated() => return Err(XferError::StaleRange.into()),
+            result = with_deadline(RANGE_TIMEOUT, heard, &mut present, exchange) => result,
+        }
     };
-    let encoded = tokio::select! {
-        biased;
-        () = lease.invalidated() => return Err(XferError::StaleRange.into()),
-        result = timeout(RANGE_TIMEOUT, exchange) => result.map_err(|_| StreamError::Timeout)??,
-    };
+    let encoded = result.inspect_err(|error| {
+        blame(content, error);
+        // One that has begun its reply is only slow, and one that is gone left like any other.
+        let begun = stream.as_ref().is_some_and(|stream| stream.received() > 0);
+        if matches!(error, StreamError::Timeout) && present && !begun {
+            content.blame(Fault::Stalled);
+        }
+    })?;
     Ok(PeerResponse {
         lease,
         authorization: content.session().authorization_check(),
@@ -482,6 +549,47 @@ mod tests {
         assert_eq!(others.len(), 4);
         drop((queues, more, others));
         assert_eq!(take_all(1, 1).len(), 8, "every slot came back");
+    }
+
+    #[test]
+    fn local_failures_blame_nobody() {
+        let io = XferError::Io {
+            detail: "disk full".into(),
+        };
+        for (error, fault) in [
+            (StreamError::Timeout, Some(Fault::Refused)),
+            (
+                StreamError::Native(NativeError::Quarantine),
+                Some(Fault::Refused),
+            ),
+            (StreamError::Busy, None),
+            (StreamError::Native(PathError::StaleConnection.into()), None),
+            (XferError::StaleRange.into(), None),
+            (XferError::ContentRevoked.into(), None),
+            (io.into(), None),
+        ] {
+            assert_eq!(error.fault(), fault, "{error}");
+        }
+    }
+
+    /// A laptop that goes to sleep during a request must not pass for one that ignores it.
+    #[tokio::test]
+    async fn a_deadline_tells_a_silent_peer_from_one_that_is_gone() {
+        const LIMIT: Duration = Duration::from_millis(600);
+        for (there_until, expected) in [(LIMIT, true), (LIMIT / 3, false)] {
+            let started = Instant::now();
+            // One packet every millisecond for as long as the peer is there.
+            let heard = || {
+                let there = started.elapsed().min(there_until);
+                u64::try_from(there.as_millis()).unwrap_or(u64::MAX)
+            };
+            let mut present = false;
+            let silence = pin!(pending::<Result<(), _>>());
+            let result = with_deadline(LIMIT, heard, &mut present, silence).await;
+            assert!(matches!(result, Err(StreamError::Timeout)), "{result:?}");
+            assert!(started.elapsed() >= LIMIT);
+            assert_eq!(present, expected, "there until {there_until:?}");
+        }
     }
 
     #[tokio::test]

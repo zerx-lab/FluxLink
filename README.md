@@ -97,6 +97,7 @@ flowchart TB
 | [`docs/08-relay-coordinated-traversal.md`](docs/08-relay-coordinated-traversal.md) | **经中继协调的困难 NAT 打洞：宿主接口、协议、安全约束与资源上限** |
 | [`docs/10-protocol-specification.md`](docs/10-protocol-specification.md) | **协议规范：票据授权、编号登记、消息字节格式、未知值处理、上限、版本与变更流程、未决问题** |
 | [`docs/11-host-integration.md`](docs/11-host-integration.md) | **宿主接入规范：接入步骤、带编号的要求与强制方、控制面接口、验收清单、违规后果** |
+| [`docs/12-acceleration-eligibility.md`](docs/12-acceleration-eligibility.md) | **加速资格：贡献或会员的规则、怎样确认共享是真的、协议与 FluxCloud 的分工、启用步骤** |
 | [`conformance/`](conformance/README.md) | 一致性向量：其他软件用来核对编码、解码与拒绝行为的字节样例 |
 
 ---

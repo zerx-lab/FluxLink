@@ -40,6 +40,8 @@ pub(super) struct Live {
     pub(super) peer: watch::Sender<PeerConn>,
     pub(super) guards: Arc<SessionGuards>,
     retired: AtomicBool,
+    /// This end closed the session because the peer broke the protocol. Set before `retired`.
+    violated: AtomicBool,
     ended: OnceLock<SessionCloseReason>,
     /// The latest `expires_at` of all tickets that the session has had or was offered. A claim
     /// on its content lasts until then. Locked before the record of the claims, so that a
@@ -161,12 +163,19 @@ impl Live {
         let lease = self.lease();
         lease.check(unix_time()?, self.guards.policy.as_ref())?;
         if self.retired.load(Ordering::Acquire) {
-            // Operations that notice a remote close later get its reason as well.
-            if let Some(SessionCloseReason::PeerClosed(_) | SessionCloseReason::RelayClosed(_)) =
-                self.ended.get()
+            // Operations that notice later that the connection ended get its reason as well.
+            if let Some(
+                SessionCloseReason::PeerClosed(_)
+                | SessionCloseReason::RelayClosed(_)
+                | SessionCloseReason::TransportLost,
+            ) = self.ended.get()
                 && let Some((error, _)) = self.closed()
             {
                 return Err(error.into());
+            }
+            // The peer must not pass for one that this end left.
+            if self.violated.load(Ordering::Acquire) {
+                return Err(NativeError::Quarantine);
             }
             return Err(PathError::StaleConnection.into());
         }
@@ -370,11 +379,14 @@ impl Live {
                 }
                 pending::<()>().await;
             };
-            tokio::select! {
+            let served = tokio::select! {
                 result = self.serve_control() => result,
                 result = coordinate::run(&self, signals) => result,
                 () = switching => Ok(()),
-            }
+            };
+            // Only the peer makes these fail.
+            self.violated.store(served.is_err(), Ordering::Release);
+            served
         });
         let result = loop {
             // A renewal moves the deadline, so the watch has to start again.
@@ -441,13 +453,15 @@ impl SessionCheck {
     }
 }
 
-/// Packets that this end has sent in a session, over all of its paths. Their loss tells a slow
-/// path from a slow peer. The peer sees only what arrives.
+/// Packets of a session, over all of its paths. The loss of its own packets tells this end a
+/// slow path from a slow peer. The peer sees only what arrives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketCount {
     pub sent: u64,
     /// Declared lost so far, including a few probes for a larger MTU.
     pub lost: u64,
+    /// UDP datagrams from the peer. One that is still there answers at least the keep-alive.
+    pub received: u64,
 }
 
 /// Authenticated native connection. [`Self::renew`] continues it on a fresh ticket.
@@ -493,6 +507,7 @@ impl NativeSession {
             peer: watch::Sender::new(peer),
             guards,
             retired: AtomicBool::new(false),
+            violated: AtomicBool::new(false),
             ended: OnceLock::new(),
             last_expiry: Mutex::new(admitted.expires_at()),
             renewing: tokio::sync::Mutex::new(()),
@@ -576,6 +591,7 @@ impl NativeSession {
         PacketCount {
             sent: stats.sent_packets,
             lost: stats.lost_packets,
+            received: stats.udp_rx.datagrams,
         }
     }
 
@@ -809,6 +825,11 @@ impl<'a> NativeStream<'a> {
         let _closed = (self.recv.stop(code), self.send.reset(code));
         self.finished = true;
         Ok(None)
+    }
+
+    /// Bytes read from the peer so far.
+    pub const fn received(&self) -> u64 {
+        self.received
     }
 
     /// Read one FIN-delimited response, checking the bound before growing the result.

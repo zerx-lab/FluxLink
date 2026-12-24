@@ -581,8 +581,13 @@ pub struct ObservabilityEvent {
 /// none, see [`TransferReceipt::unused`]. The prefix `OK_` means that nothing went wrong.
 pub const TERMINAL_UNUSED: &str = "OK_UNUSED";
 
+/// Terminal code of a receipt by an initiator that asked the responder for no data, but sent
+/// it some. This happens between two that download the same file at once.
+pub const TERMINAL_SENT_ONLY: &str = "OK_SENT_ONLY";
+
 /// Terminal code of a receipt by an end that tried to connect under the ticket, while no
-/// session was ever established, see [`TransferReceipt::unreachable`].
+/// session was ever established or the last one ended before this end could use it, see
+/// [`TransferReceipt::unreachable`].
 pub const TERMINAL_UNREACHABLE: &str = "ERR_UNREACHABLE";
 
 /// Terminal code of a receipt for a transfer that the host dropped without finishing it.
@@ -591,6 +596,13 @@ pub const TERMINAL_ABORTED: &str = "ERR_ABORTED";
 /// Terminal code of a receipt that was signed after the process lost the state of the
 /// transfer. Its byte counts are lower bounds.
 pub const TERMINAL_RECOVERED: &str = "ERR_RECOVERED";
+
+/// Terminal code of a receipt by an end to which the peer sent no part of a reply until the
+/// deadline, although it was still there, and no data after that.
+pub const TERMINAL_STALLED: &str = "ERR_STALLED";
+
+/// Terminal code of a receipt by an end to which the peer sent a reply that failed verification.
+pub const TERMINAL_BAD_BLOCK: &str = "ERR_BAD_BLOCK";
 
 /// A reporter's statement. Even corroboration does not prove the content of a direct transfer.
 ///
@@ -631,16 +643,16 @@ impl TransferReceipt {
     ///
     /// An end that asked for data must not state it, even if none arrived: the other end counts
     /// a write before it starts, and one counted byte makes this a dispute. Its receipt comes
-    /// from the transfer, with zero bytes. Use [`Self::unreachable`] if `local` tried and no
-    /// session was established, and [`Self::recovered`] if the process lost its state and
+    /// from the transfer, with zero bytes. Use [`Self::unreachable`] if `local` tried and got
+    /// no session that it could use, and [`Self::recovered`] if the process lost its state and
     /// cannot tell.
     pub fn unused(ticket: &TicketPayload, local: PeerId) -> Result<Self, ProtoError> {
         Self::empty(ticket, local, TERMINAL_UNUSED)
     }
 
     /// Statement of `local`, a party of `ticket`, that it tried to connect under the ticket,
-    /// but no session was ever established, whatever the reason. The other end may not have
-    /// noticed any attempt and state [`Self::unused`].
+    /// but no session was ever established, or the other end left before the transfer could
+    /// start. The other end may not have noticed any attempt and state [`Self::unused`].
     pub fn unreachable(ticket: &TicketPayload, local: PeerId) -> Result<Self, ProtoError> {
         Self::empty(ticket, local, TERMINAL_UNREACHABLE)
     }

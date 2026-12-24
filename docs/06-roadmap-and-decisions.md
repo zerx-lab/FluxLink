@@ -84,9 +84,9 @@
 |---|---|---|---|---|
 | **D6** | **FluxDown 新增依赖审批** | FluxDown 根规则禁止未经确认新增 dependency：涉及 `fluxlink-*`（git rev）、`noq >= 1.7.0`、`bao-tree 0.17+`、`blake3`、`igd-next 0.18+`、`crab_nat 0.8+`、`netdev 0.48+`、`tlog_tiles`/`tlog_checkpoint`/`tlog_cosignature`（agent Phase 3）、RFC 7050 系统 DNS 解析封装 | 确认允许列表与 `Cargo.lock` 固定策略 | Phase 1 |
 | **D7** | **FluxDown 遥测红线例外 #3（社区接入披露）** | 显式批准加入 FluxLink P2P 社区所需的 `ResourceKey` 上报/查询、对端 IP 暴露与带 `audit_trace_id` 的标准 `TransferReceipt` 审计回执，并确定官网/社区隐私政策措辞 | 默认关 + 显式同意 + 严格排除带 Cookie/鉴权/代理、非匿名 FTP 与 `private=1` PT 任务 | Phase 3 |
-| **D8** | **合规与法务审查** | 确认：① 家宽 PCDN 风险披露文案；② 非商业社区互助加速是否触及 B12 CDN 许可；③ 社区内容审核、五大审计台账留存周期与版权下架 / `PolicyEnvelope` 撤销流程 | 上线灰度前完成书面确认 | Phase 6 |
+| **D8** | **合规与法务审查** | 确认：① 家宽 PCDN 风险披露文案；② 非商业社区互助加速是否触及 B12 CDN 许可；③ 社区内容审核、五大审计台账留存周期与版权下架 / `PolicyEnvelope` 撤销流程；④ 会员付费后使用其他用户的上行（[加速资格](12-acceleration-eligibility.md)） | 上线灰度前完成书面确认；④ 在 `enforce` 之前完成 | Phase 6 |
 | **D9** | **基础设施与见证人** | ① 大陆 ≥2 不同 IP + 海外 ≥1 会合节点预算与选址；② 透明日志至少 1 个独立见证人（第三方或隔离独立实体） | 先上 2 大陆 + 1 亚太轻量双栈节点 | Phase 1 / Phase 3 |
-| **D10** | **互惠机制** | A. v1 二元制（开开关既享加速也承担做种；关则完全不参与）<br/>B. v1 就做签名收据信用账本 | **A（v1 二元制）**，避免账本复杂度与刷分对抗拖慢验证 | Phase 2 |
+| **D10** | **互惠机制** | A. v1 二元制（开开关既享加速也承担做种；关则完全不参与）<br/>B. v1 就做签名收据信用账本<br/>C. 贡献或会员二者居其一 | **C**：正在共享、近 7 天共享够久或者是会员，都可以使用加速，见 [12](12-acceleration-eligibility.md)。规则只在控制面执行。仍不做信用账本，避免账本复杂度与刷分对抗 | Phase 2 |
 | **D11** | **平台范围、私有接口与 Windows URO** | ① iOS 商店包编译期剔除；② 移动端 v1 不做种；③ 非商店 macOS 是否开启 `noq-udp/fast-apple-datapath`；④ Windows `set_gro(true)` URO 显式门控与自动降级 | ①②④ 必选；③ 默认关，仅非商店 macOS 按需开启 | Phase 5 / Phase 6 |
 
 ## 3. 收益预期校准（防误判）

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
-use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
+use fluxlink_path::native::{Fault, NativeEndpoint, NativeError, NativeSession, SessionGuards};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
     AuthDecision, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
@@ -24,7 +24,7 @@ use fluxlink_proto::ticket::{
     TicketId, TicketPayload,
 };
 use fluxlink_sock::DefaultNetworkPolicy;
-use tokio::time::timeout;
+use tokio::time::{sleep, timeout};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const CLIENT: u8 = 1;
@@ -458,6 +458,89 @@ async fn claimed_content_states_one_receipt_however_it_ends() -> TestResult {
         assert_eq!(receipt.local_peer, peer(CLIENT));
         assert_eq!(receipt.remote_peer, peer(SERVER));
     }
+    Ok(())
+}
+
+/// What happens on claimed content before it ends.
+#[derive(Debug, Clone, Copy)]
+enum Step {
+    Ask,
+    /// This end uploads to the peer.
+    Send,
+    Deliver,
+    Blame(Fault),
+}
+
+/// The control plane compares the peers of one download by these codes.
+#[tokio::test]
+async fn the_receipt_names_the_fault_of_the_peer() -> TestResult {
+    use Fault::{BadBlock, Refused, Stalled};
+    use Step::{Ask, Blame, Deliver, Send};
+    type Code = Option<&'static str>;
+    const UNUSED: Code = Some("OK_UNUSED");
+    const SENT_ONLY: Code = Some("OK_SENT_ONLY");
+    const REFUSED: Code = Some("ERR_UNAVAILABLE");
+    const STALLED: Code = Some("ERR_STALLED");
+    const BAD_BLOCK: Code = Some("ERR_BAD_BLOCK");
+    const ABORTED: Code = Some("ERR_ABORTED");
+    // The codes after finishing and after a drop.
+    let cases: [(&[Step], Code, Code); 12] = [
+        (&[], UNUSED, UNUSED),
+        (&[Send], SENT_ONLY, SENT_ONLY),
+        (&[Ask], None, ABORTED),
+        (&[Ask, Send], None, ABORTED),
+        (&[Send, Blame(Refused)], REFUSED, REFUSED),
+        (&[Ask, Blame(Refused)], REFUSED, REFUSED),
+        (&[Blame(Refused), Deliver], None, ABORTED),
+        (&[Deliver, Blame(Refused)], None, ABORTED),
+        (&[Blame(Stalled), Blame(Refused)], STALLED, STALLED),
+        (&[Deliver, Blame(Stalled)], STALLED, STALLED),
+        (&[Blame(Stalled), Deliver], None, ABORTED),
+        (&[Blame(BadBlock), Deliver], BAD_BLOCK, BAD_BLOCK),
+    ];
+    let nodes = nodes([true; 2])?;
+    let [client, _] = &nodes;
+    // Each case is a match of its own, because a match has one transfer.
+    let of_match = |id| ticket_of(AuditTraceId([id; 16]), id, AppScope::P2SP);
+    let mut id = 0;
+    for (steps, finished, dropped) in cases {
+        for (finishing, expected) in [(true, finished), (false, dropped)] {
+            id += 1;
+            let [near, _far] = sessions(&nodes, &of_match(id)?).await?;
+            let content = near.content()?;
+            for step in steps {
+                match *step {
+                    Ask => drop(content.open_bi(StreamKind::Range, b"request").await?),
+                    Send => content.count_sent(1),
+                    Deliver => content.count_verified(1),
+                    Blame(fault) => content.blame(fault),
+                }
+            }
+            sleep(Duration::from_millis(2)).await;
+            if finishing {
+                content.finish(None);
+            } else {
+                drop(content);
+            }
+            let receipts = client.take_receipts()?;
+            let [receipt] = receipts.as_slice() else {
+                return Err(format!("{steps:?}: {receipts:?}").into());
+            };
+            let code = receipt.terminal_code.as_deref();
+            assert_eq!(code, expected, "{steps:?}, finishing: {finishing}");
+            assert_eq!(receipt.duration_ms == 0, code == UNUSED, "{steps:?}");
+        }
+    }
+    let [near, far] = sessions(&nodes, &of_match(id + 1)?).await?;
+    // A responder is there to send.
+    let content = far.content()?;
+    content.count_sent(1);
+    assert_eq!(content.finish(None).terminal_code, None);
+    // What this end has confirmed itself comes first.
+    let content = near.content()?;
+    content.blame(BadBlock);
+    let receipt = content.finish(Some(AppErrorCode::PolicyDenied));
+    assert_eq!(receipt.terminal_code.as_deref(), Some("ERR_POLICY_DENIED"));
     Ok(())
 }
 

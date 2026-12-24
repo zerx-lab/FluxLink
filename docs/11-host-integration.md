@@ -199,35 +199,45 @@
 | 编号 | 级别 | 要求 | 强制方 | 验证 |
 |---|---|---|---|---|
 | FLH-RECEIPT-01 | 必须 | 设置 `SessionGuards::events` 来接收回执。没有设置时，两端都拒绝 `P2SP` 票据 | 库 | `p2sp_without_an_event_sink_is_refused_on_both_sides`、`relayed_p2sp_without_an_event_sink_is_refused_on_both_sides` |
-| FLH-RECEIPT-02 | 必须 | 每次传输最多产生一份回执。传输被丢弃时也产生，终止码是 `ERR_ABORTED` | 库 | `claimed_content_states_one_receipt_however_it_ends`、`a_dropped_exchange_emits_one_aborted_receipt`、`a_renewal_belongs_to_the_transfer_that_it_continues` |
+| FLH-RECEIPT-02 | 必须 | 每次传输最多产生一份回执。传输被丢弃时也产生 | 库 | `claimed_content_states_one_receipt_however_it_ends`、`a_dropped_exchange_emits_one_aborted_receipt`、`a_renewal_belongs_to_the_transfer_that_it_continues` |
 | FLH-RECEIPT-03 | 必须 | 作为发起方，为撮合得到的每张票据交一份回执，不论是否连上。控制面只在欠交超过下文的限度时暂停设备 | 控制面 | `cloud:receipt_debt_suspends_at_the_threshold`、`cloud:unused_receipts_lift_the_suspension` |
 | FLH-RECEIPT-04 | 必须 | 作为响应方，为每张传输过数据的票据交一份回执。没有人来连的票据可以不交。只有发起方的回执报告了字节时，控制面才会催交 | 控制面 | `cloud:receipt_debt_suspends_at_the_threshold`、`cloud:a_false_claim_does_not_lock_out_a_responder` |
 | FLH-RECEIPT-05 | 必须 | 用票据写明的本端节点私钥签名，由取得票据的账号提交 | 控制面 | `cloud:receipts_are_owned_idempotent_and_keep_conflicts` |
 | FLH-RECEIPT-06 | 必须 | 按下文“保存什么”存盘。写入磁盘之后，才进行下一步 | 宿主 | 接入验收 |
 | FLH-RECEIPT-07 | 必须 | 按下文的表选择终止码，包括传输中断和崩溃之后 | 宿主 | 接入验收 |
-| FLH-RECEIPT-08 | 不得 | 开始传输之后写 `OK_UNUSED` 或 `ERR_UNREACHABLE`，即使一个字节也没有收到：对方可能已经计数，这一对回执会有争议。也不得填写自己知道不真实的字节数 | 宿主 | 接入验收 |
+| FLH-RECEIPT-08 | 不得 | 要过或发过数据之后写 `OK_UNUSED` 或 `ERR_UNREACHABLE`，即使一个字节也没有收到：对方可能已经计数，这一对回执会有争议。也不得填写自己知道不真实的字节数 | 宿主 | 接入验收 |
 | FLH-RECEIPT-09 | 必须 | 回执的编码和签名与样例一致 | 宿主 | `conformance/v1/receipt.txt` |
 | FLH-RECEIPT-10 | 应当 | 传输期间大约每 10 秒保存一次 `Exchange::totals` 的两个字节数 | 宿主 | 接入验收 |
 | FLH-RECEIPT-11 | 必须 | 票据和回执按账号分开保存。另一个账号登录时，不用它提交前一个账号的回执，也不删除它们 | 宿主 | 接入验收 |
 | FLH-RECEIPT-12 | 必须 | 更换节点密钥或撤回同意之后，保留旧私钥来补签和补交回执，直到用它进行的最后一次公告或撮合过去 7 天 | 宿主 | 接入验收 |
+| FLH-RECEIPT-13 | 必须 | 对端拒绝提供、没有回应或者发来坏数据时，终止码写明是哪一种，不写成正常结束或者没有使用 | 库 | `the_receipt_names_the_fault_of_the_peer`、`a_peer_that_only_refuses_is_named_on_the_receipt`、`a_peer_that_leaves_before_it_delivers_is_named_on_the_receipt`、`a_peer_that_breaks_the_protocol_is_named_on_the_receipt`、`a_forged_or_cut_reply_is_named_on_the_receipt`、`a_deadline_tells_a_silent_peer_from_one_that_is_gone`、`local_failures_blame_nobody` |
 
 **写哪一种回执**
 
+从上到下，取第一种符合的情况：
+
 | 情况 | 终止码 | 字节数 | 使用库时 |
 |---|---|---|---|
-| 传输正常结束 | 没有 | 实际值 | `Exchange::finish(None)` |
-| 票据或策略到期、策略吊销，或者本机的错误结束了传输 | [10 第 4.3 节](10-protocol-specification.md)的标签。到期写 `ERR_POLICY_DENIED` | 实际值 | `Exchange::finish(Some(code))` |
-| 连接断开，或者任务被取消 | `ERR_ABORTED` | 实际值 | 丢弃 `Exchange` |
-| 本端尝试过连接，但没有建立会话 | `ERR_UNREACHABLE` | 0 | `TransferReceipt::unreachable` |
-| 本端在这张票下没有要过也没有发过数据，即从未尝试连接，或者连上之后没有开始传输。没有人来连的响应方也写它 | `OK_UNUSED` | 0 | `TransferReceipt::unused` |
 | 进程丢失了状态，重启后补签 | `ERR_RECOVERED` | 最后一次存盘的值，没有就写 0 | `TransferReceipt::recovered` |
+| 本端尝试过连接，但没有建立会话，或者还没有创建 `Exchange`，对端就结束了会话 | `ERR_UNREACHABLE` | 0 | `TransferReceipt::unreachable` |
+| 票据或策略到期、策略吊销，或者本机的错误结束了传输 | [10 第 4.3 节](10-protocol-specification.md)的标签。到期写 `ERR_POLICY_DENIED` | 实际值 | `Exchange::finish(Some(code))` |
+| 对端的回复不完整，或者没有通过校验 | `ERR_BAD_BLOCK` | 实际值 | 自动填写 |
+| 对端仍然在线，但是到时限为止没有回应请求，之后也没有再送到数据 | `ERR_STALLED` | 实际值 | 自动填写 |
+| 要数据时对端拒绝、超过时限或者已经离开，一次也没有送到 | `ERR_UNAVAILABLE` | 实际值 | 自动填写 |
+| 没有要过也没有发过数据，包括从未尝试连接。没有人来连的响应方也写它 | `OK_UNUSED` | 0 | 没有 `Exchange` 时用 `TransferReceipt::unused`，否则自动填写 |
+| 发起方没有要过数据，但是向对端发过 | `OK_SENT_ONLY` | 实际值 | 自动填写 |
+| 连接断开，或者任务被取消 | `ERR_ABORTED` | 实际值 | 丢弃 `Exchange` |
+| 传输正常结束 | 没有 | 实际值 | `Exchange::finish(None)` |
 
+- “自动填写”指 `Exchange::finish(None)` 和丢弃 `Exchange` 都会写它，宿主不必判断。
 - 字节数为 0 的两种回执，时长也写 0。补签的回执写最后一次存盘的时长，没有就写 0。
 - “开始传输”指创建 `Exchange`。自行实现时，指第一次打开或接受 `P2SP` 流，或者收发可用性数据报。携带票据的流 0 不算。
-- 开始传输之后没有收到任何数据，也按中断处理，写 0 和 `ERR_ABORTED`。
+- 要过数据、却没有收到任何数据时，写 0 和上表对应的终止码。
 - `OK_UNUSED` 和 `ERR_UNREACHABLE` 在票据到期时、或者决定不再尝试时签。签名之后不得再使用这张票据和它的续票。
 - 已经用过的票据不能再次建立会话，也不能再次开始传输（库返回 `ContentClaimed`）。这时不写回执：回执由已经开始的那次传输写。
-- 收到的错误码是对端的说法。只有本机自己确认的错误才写成终止码。
+- 收到的错误码是对端的说法，不照抄成终止码。对端不论用哪一种错误码拒绝，都写 `ERR_UNAVAILABLE`。
+- “已经离开”指会话结束了，而且不是本端决定的，包括对端违反协议、网络中断和中继结束会话。本端先发现的票据到期和策略吊销不算。
+- 控制面用发起方的回执判断对端是否真的提供了数据，见 3.11 节。因此本机的错误不得写成 `ERR_UNAVAILABLE`。要过数据、不足 15 秒就放弃的传输不算对端的失败，例如用户取消或者换了来源。更久之后仍然没有送到数据的算。
 
 **保存什么**
 
@@ -340,12 +350,59 @@
 
 - 票据、回执、已办结的投诉和已更换的旧公钥，在保留期结束后删除。保留期缺省 180 天，运营者可以设为 7 至 3650 天。票据和回执从会话的最后一张票到期起算，投诉从办结起算，旧公钥从控制面最后一次见到它起算。
 - 当前登记的公钥在账号存在期间一直保留，撤回同意之后也一样。
-- 账号注销后，删除它的上报佐证和已办结的投诉，最迟约一天后删除它的节点登记。以下记录**不会**随账号删除：
+- 账号注销后，删除它的上报佐证和已办结的投诉，最迟约一天后删除它的节点登记和共享记录。以下记录**不会**随账号删除：
   - 票据和回执，保留到保留期结束。
   - 已封禁的节点登记，永久保留。
   - 仍在生效的账号封禁。邮箱只以 HMAC 保存，封禁到期后删除，没有期限的一直保留。以后使用同一邮箱的账号会继承它。
   - 未办结的投诉，以及已经成立、但内容仍在待审的投诉。两者都去掉投诉人。
 - 治理日志和透明日志永久保留。
+
+### 3.11 加速资格
+
+运营者可以要求：账号近期共享过，或者是会员，才能使用别人的设备加速。规则由控制面执行，票据里没有这些信息。`/config` 的 `acceleration` 说明规则是否生效，见 4.3 节。规则的由来见 [12](12-acceleration-eligibility.md)。
+
+<!-- requirements -->
+| 编号 | 级别 | 要求 | 强制方 | 验证 |
+|---|---|---|---|---|
+| FLH-ACCEL-01 | 必须 | 规则生效后，没有资格的账号只能取得自己设备的票据 | 控制面 | `cloud:sharing_unlocks_community_devices_at_once_but_only_while_it_lasts`、`cloud:own_devices_help_without_a_basis_and_either_end_may_renew` |
+| FLH-ACCEL-02 | 必须 | 双方是不同账号时，只有发起方能续票。规则生效后，每次续票重新检查它的资格 | 控制面 | `cloud:community_sessions_end_once_the_requester_loses_its_basis` |
+| FLH-ACCEL-03 | 必须 | 没有在接受社区请求的设备，不为其他账号服务 | 控制面 | `cloud:switches_decide_who_helps_whom`、`cloud:a_helper_that_stops_accepting_is_not_renewed_for_others` |
+| FLH-ACCEL-04 | 必须 | “使用社区加速”“为社区提供加速”“帮我的其他设备”是三个独立的开关，默认都关闭，分别征得同意。公告的 `switches` 与它们一致 | 宿主 | 接入验收 |
+| FLH-ACCEL-05 | 必须 | [上传] 暂停或恢复共享之后立即重新公告，如实填写 `accepting` 和 `pausedBy` | 宿主 | 接入验收 |
+| FLH-ACCEL-06 | 必须 | [上传] 在公告中写了 `maxSessions` 时，会话再多也始终多接待一个 | 宿主 | 接入验收 |
+| FLH-ACCEL-07 | 必须 | 没有资格时照常从原始来源下载，并告诉用户原因和取得资格的办法 | 宿主 | 接入验收 |
+| FLH-ACCEL-08 | 必须 | `acceleration.mode` 不是 `open` 时，向用户显示它的共享状态，见 4.16 节。`enforceAt` 还没有到时，同时显示这个日期 | 宿主 | 接入验收 |
+
+**怎样取得资格**
+
+满足一项即可：
+
+- 是会员。
+- 账号下有一台设备正在共享。它可以使用另一个应用。
+- 账号近 7 天共享的时间达到 `acceleration.bankedMinutes`。几台设备同时共享，只算一次。
+
+只下载的软件不能共享。规则生效后，它的用户须是会员，或者在另一个应用里共享。
+
+**怎样算正在共享**
+
+控制面大约每 30 秒检查一次下列各项。时长以 5 分钟为一格，八成以上的检查都符合，这一格才计入。两次检查之间关过共享的，后一次不算符合。撤回公告和重新登记公钥也算关过。
+
+- 公告的 `accepting` 是 `true`，并且设备一直在读取收件箱。
+- `uploadBytesPerSec` 至少是 500000，或者 `uplinkBytesPerSec` 的三成，取较小的一个。没有写 `uplinkBytesPerSec` 时，至少是 500000。
+- 公告了至少一个能提供数据的内容。
+- 近 7 天通过过一次检查。代取发布之后，能够代取的设备不需要这一项和上一项。
+- 没有因为检查失败而暂停。账号下有设备近 30 天暂停过时，从来没有通过检查的其他设备也要先通过一次。
+
+**控制面怎样检查**
+
+- 每次撮合都是一次检查。依据是发起方的回执，不看响应方的说法。
+- 送到 256 KiB 以上、经过校验的数据，算作通过。
+- 响应方被要过数据却一次也没有送到、在线却不回应请求，或者发来坏数据，而同一次撮合中另一个网络的响应方正常送到了数据，算作失败。送到数据之后离线不算。
+- 双方在同一个网络出口后面时，通过和失败都不计。
+- 先后按签票的时刻计算，与回执什么时候交来无关。
+- 来自不同账号和不同网络的失败连续达到一定次数，设备就暂停计入。它仍会得到票据，通过检查之后恢复。
+- 控制面可以在一次撮合中另外附带至多 2 台设备来检查，因此票据可能比 `limit` 多。它们与其他票据没有区别，照常使用并交回执。
+- 附带的会话不受 `maxSessions` 限制，每台设备同时只有一个，所以宿主要始终多接待一个。拒绝它也算失败。
 
 ---
 
@@ -438,7 +495,8 @@
     "version": 1, "appId": 1000, "peerScope": "any", "preferLocal": true, "role": "full",
     "transfer": { "maxUploadBytesPerSec": 0, "maxUploadPercent": 100 },
     "linkedApps": [{ "appId": 1001, "name": "..." }]
-  }
+  },
+  "acceleration": { "mode": "open", "enforceAt": null, "bankedMinutes": 180, "contributorDevices": 3, "memberDevices": 5 }
 }
 ```
 
@@ -460,6 +518,7 @@
 | `connectionReports` | 布尔 | `true` 时才可以调用 4.15 节的接口 |
 | `verifiedOnlyClasses` | 文本列表 | 需要独立证据的文件类别，见 FLH-CONTENT-02 |
 | `sharing` | 对象 | 本应用的共享规则。没有登记的 `appId` 得到全局规则，`appId` 为 `null` |
+| `acceleration` | 对象 | 谁可以使用别人的设备加速，见 3.11 节 |
 
 `relays` 与 `probes` 的每一项：`rvId` 是节点名称，即票据中 `relay_target` 的名称；`peerId` 是节点公钥；`endpoints` 是 UDP 地址；`wsUrl` 是 UDP 不通时使用的 `wss://` 地址，可为 `null`；`region` 是供显示的地区。
 
@@ -488,6 +547,15 @@
 | `allowOnVpn` | 布尔 | 启用 VPN 期间，是否仍可上传以前不经 VPN 下载的内容 |
 | `minFreeDiskBytes` | 整数，字节 | 可用磁盘空间低于此值时，不为共享保留数据。`0` 表示不要求 |
 | `maxCacheAgeSecs` | 整数，秒 | 为共享保留的数据最长保存多久。`0` 表示不限 |
+
+`acceleration` 的字段：
+
+| 字段 | 类型 | 含义与处理 |
+|---|---|---|
+| `mode` | 文本 | `open`：不限制，不必提示用户。`observe`：不限制，显示共享状态。`enforce`：规则已经生效 |
+| `enforceAt` | 整数，Unix 秒，或 `null` | 规则生效的时间，至少提前 14 天公布。`null` 表示没有定下日期。日期可能改动，以最近一次读到的为准 |
+| `bankedMinutes` | 整数，分钟 | 关掉共享之后仍可使用，近 7 天须共享的时间 |
+| `contributorDevices`、`memberDevices` | 整数 | 一个账号最多几台设备同时加速。前者用于共享的账号，后者用于会员 |
 
 **启动时的下限。** `CommunityGuard::new` 需要最低序号和最低代次，低于它们的策略会被拒绝。取 `/config` 的值与本机保存的值中较大的一个。本机只保存来自已验签策略的值，不保存 `/config` 的值。
 
@@ -621,15 +689,17 @@ fluxlink-peer-register-v1
 - 各行之间是一个换行符（`0x0A`），末尾没有换行符。
 - `userId` 是访问令牌的 `sub`，`deviceId` 是访问令牌的 `dev`。`appId` 与 `timestamp` 用十进制。
 - 应答是 `{ generation }`，含义见 4.3 节。
-- 每次登记都会撤回这个节点现有的公告，登记之后必须重新公告。除此之外，重复登记同一个公钥没有影响。新公钥只取代同一账号在同一设备、同一应用中的旧公钥，旧公钥的票据仍然可以交回执。
+- 每次登记都会撤回这个节点现有的公告，登记之后必须重新公告。共享随之中断，见 3.11 节。除此之外，重复登记同一个公钥没有影响。新公钥只取代同一账号在同一设备、同一应用中的旧公钥，旧公钥的票据仍然可以交回执。
 - 公钥已经属于另一个账号时，它转到当前账号，原来的公告被撤回。
 
 ### 4.10 公告：`POST /peers/announce`
 
 ```json
 { "appId": 1000, "peerId": "...", "consent": true, "acceptLinkedApps": [1001],
+  "switches": { "useCommunity": true, "helpCommunity": true, "helpOwnDevices": true },
+  "accepting": true, "pausedBy": null, "assist": false, "maxSessions": 4,
   "network": { "ipv6": false, "inbound": false, "stableMapping": true },
-  "endpoints": ["203.0.113.7:40000"], "uploadBytesPerSec": 2000000, "ttlSecs": 600,
+  "endpoints": ["203.0.113.7:40000"], "uploadBytesPerSec": 2000000, "uplinkBytesPerSec": 8000000, "ttlSecs": 600,
   "policySequence": 1700000000000,
   "items": [{ "mappingId": "...", "spans": [[0, 734003200]], "coDownload": false }] }
 ```
@@ -645,6 +715,12 @@ fluxlink-peer-register-v1
 | `acceptLinkedApps` | 整数列表 | 本机作为**响应方**时接受的关联应用，最多 64 个。没有关联的编号不起作用。省略等于空列表 |
 | `endpoints` | 地址列表 | 本机可能被连接的地址，最多 64 个。公网和私网地址各保留 8 个。省略表示没有 |
 | `uploadBytesPerSec` | 整数，字节/秒 | 愿意提供的上传速度。`0` 或省略表示不上传，不会被选为数据来源 |
+| `uplinkBytesPerSec` | 整数，字节/秒 | 实测的上行带宽。`0` 或省略表示不知道。只用来判断是否算正在共享 |
+| `switches` | 对象 | 用户打开了哪些开关，三项都要写：`useCommunity` 使用社区加速，`helpCommunity` 为社区提供加速，`helpOwnDevices` 帮我的其他设备。省略整个对象表示都已打开。都没有打开时返回 `fluxlink_consent_required` |
+| `accepting` | 布尔 | 现在接受其他账号的请求。省略等于 `true`。没有打开 `helpCommunity` 时总是按 `false` 处理。`false` 时不会被选为其他账号的响应方，已有的会话也不再续票 |
+| `pausedBy` | 文本 | 打开了 `helpCommunity`、但是 `accepting` 为 `false` 的原因：`metered`（按流量计费的网络）、`schedule`（不在允许的时段）、`daily_limit`（达到每日上传量）、`battery`、`vpn`、`disk` 或 `other`。只用来向用户显示 |
+| `assist` | 布尔 | 能够代取，即替别人访问原始来源。代取还没有发布，现在写 `false` 或省略 |
+| `maxSessions` | 整数 | 最多同时接待几个会话。`0` 或省略表示不限。按上传速度填写，每个会话至少分到约 100 KB/s，否则一次请求可能超过 30 秒的时限。每张还在有效期内、本机没有交回执的票据算一个，控制面也这样计算。另外始终多接待一个，见 FLH-ACCEL-06 |
 | `network.ipv6` | 布尔 | 有可用的 IPv6 |
 | `network.inbound` | 布尔 | 外部可以主动连入：有公网地址，或已建立端口映射 |
 | `network.stableMapping` | 布尔 | NAT 对不同目标使用同一个公网端口 |
@@ -680,7 +756,7 @@ fluxlink-peer-register-v1
 |---|---|---|
 | `appId`、`peerId`、`consent`、`mappingId` | 必填 | 本机要有未过期的公告 |
 | `wanted` | 区间 | 本机还缺的一个区间，用来挑选有数据的对端。省略表示整个文件 |
-| `limit` | 整数 | 最多需要几张票据，至少写 1。没有用上的票据也要交回执，因此只写用得上的数量。省略或超出时取控制面的上限 |
+| `limit` | 整数 | 最多需要几张票据，至少写 1。没有用上的票据也要交回执，因此只写用得上的数量。省略或超出时取控制面的上限。控制面可以另外附带至多 2 张，见 3.11 节 |
 | `relay` | 布尔 | `true` 表示希望经中继连接。省略等于 `false`。双方不能直接连接时，控制面不看这个值：允许中继就签发中继票据，否则跳过该对端 |
 | `acceptLinkedApps` | 整数列表 | 本机作为**发起方**时接受的关联应用，最多 64 个。省略等于空列表 |
 | `preferPeers`、`excludePeers` | 节点标识列表 | 优先选用的对端（最多 16 个，按顺序）和不要选用的对端（最多 64 个） |
@@ -689,7 +765,7 @@ fluxlink-peer-register-v1
 应答：
 
 ```json
-{ "policySequence": 1700000000001, "reason": null, "retryAfterSecs": null,
+{ "policySequence": 1700000000001, "reason": null, "retryAfterSecs": null, "locked": null,
   "tickets": [{
     "ticket": "...", "ticketId": "...", "traceId": "...", "expiresAt": 1700000300,
     "peer": { "peerId": "...", "appId": 1000, "endpoints": ["198.51.100.4:41000"],
@@ -702,6 +778,7 @@ fluxlink-peer-register-v1
 - `ticket` 是票据原文。`ticketId`、`traceId` 和 `expiresAt` 就是票据中的 `ticket_id`、`audit_trace_id` 和 `expires_at`。
 - `peer.appId` 是对端的应用。它与自己的 `appId` 不同时，对端来自关联应用。
 - `relay` 为 `null` 时直接连接 `peer.endpoints`，否则按下文经中继连接，字段见 4.3 节。一张票据同一时间只打开一个连接，因此逐个尝试地址。
+- `locked` 不为 `null` 时，本次只在自己的设备中选择，`tickets` 仍可能不为空。它的形式是 `{ reason, sharedMinutes, requiredMinutes, deviceLimit }`。`reason` 是 `not_contributing`（没有资格）或 `device_limit`（同时加速的设备已经达到 `deviceLimit` 台）。`sharedMinutes` 是近 7 天共享的分钟数，`requiredMinutes` 是关掉共享后仍可使用所需的分钟数。
 
 `tickets` 为空时，`reason` 说明原因，`retryAfterSecs` 说明多少秒后值得再试：
 
@@ -712,6 +789,7 @@ fluxlink-peer-register-v1
 | `all_busy` | 持有者都达到了上限，或者本机与它们之间没有结束的票据太多。已经结束的传输先交回执 |
 | `account_quota` | 本账号每分钟的票据数已满 |
 | `incompatible` | 双方不能直接连接，也没有可用的中继 |
+| `acceleration_locked` | 不能使用别人的设备，自己的设备中也没有可用的。原因见 `locked` |
 
 **经中继连接。** 双方都立即用这张票据调用 `relay_control::join`。`RelayEndpoint` 的 `instance` 取自票据的 `relay_instance`，其余取自 `relay`。
 
@@ -748,7 +826,8 @@ fluxlink-peer-register-v1
 ```
 
 - 四个字段都必填。`ticketId` 写当前使用的票据。应答是 `{ ticket, ticketId, traceId, expiresAt, policySequence }`，含义与撮合的应答相同。
-- **由发起方续票。** 控制面可以拒绝响应方的请求，因此不得依赖响应方续票。
+- **由发起方续票。** 双方是不同账号时，响应方的请求一律返回 `fluxlink_initiator_only`。双方是同一账号的两台设备时，任一端都可以续票。
+- 规则生效后，发起方失去资格时返回 `fluxlink_acceleration_locked`，见 3.11 节。
 - 有效期过半之后才能续票。过早时返回 `fluxlink_renewal_too_early`，应答给出等待的秒数。
 - 重复请求得到同一张最新的票据。发起方的回执被采信之后，不能再续票。
 - 把新票据交给 `NativeSession::renew`。它会转交给对端和中继，传输不会中断。失败时用同一张票据重试。
@@ -809,14 +888,17 @@ fluxlink-peer-register-v1
 
 ### 4.16 其他接口
 
-**`GET /me`** 给出当前账号的状态：
+**`GET /me?appId=<编号>`** 给出当前账号的状态。`appId` 决定 `acceleration` 按哪个应用的规则计算，省略时按全局规则：
 
 ```json
 { "eligible": false, "reason": "banned", "ban": { "reason": "...", "expiresAt": null },
   "peers": [{ "peerId": "...", "deviceId": "...", "appId": 1000, "status": "active", "current": true, "online": true,
               "createdAt": "2026-11-05T07:30:00Z", "lastSeenAt": "2026-11-05T08:00:00Z", "block": null }],
   "contribution30d": { "ticketsServed": 3, "ticketsReceived": 5, "uploadedBytes": 1048576, "downloadedBytes": 2097152 },
-  "limits": { "dailyReports": 50, "reportsUsed": 2 } }
+  "limits": { "dailyReports": 50, "reportsUsed": 2 },
+  "acceleration": { "available": true, "basis": "sharing", "sharedMinutes": 35, "requiredMinutes": 180,
+    "devices": [{ "deviceId": "...", "appId": 1000, "current": true, "sharing": true,
+                  "reason": null, "pausedBy": null, "sharedMinutes": 35 }] } }
 ```
 
 - `eligible` 为 `false` 时，`reason` 是 `disabled`（社区没有开放）、`banned`（账号被封禁）或 `rollout`（账号还没有入选）。
@@ -824,6 +906,11 @@ fluxlink-peer-register-v1
 - `peers[].status` 是 `active`、`replaced`（已被新的公钥取代）或 `blocked`（已封禁）。`peers[].current` 表示属于本设备。
 - `contribution30d` 是近 30 天的统计，来自回执，没有经过核实。
 - `limits` 是 24 小时内可以上报的次数和已经用掉的次数。
+- `acceleration` 说明账号现在能否使用别人的设备加速，见 3.11 节。暂时读不到时为 `null`，此时不受限制。
+  - `available` 是现在能否使用。规则没有生效时总是 `true`。
+  - `basis` 是按规则可以使用的依据：`member`（会员）、`sharing`（正在共享）、`shared`（近 7 天共享的时间足够），或 `null`（没有依据）。
+  - `sharedMinutes` 和 `requiredMinutes` 的含义与撮合应答的 `locked` 相同。
+  - `devices` 逐台说明是否算正在共享。`reason` 是现在不符合的一项：`paused`（没有接受请求）、`offline`（没有读取收件箱）、`low_upload`（上传速度太低）、`suspended`（检查失败，已暂停）、`no_content`（没有可以提供的内容）或 `unproven`（要先通过一次检查）。都符合时为 `null`。刚刚恢复符合时，`sharing` 可能还是 `false`。
 
 **`GET /me/complaints?limit=<条数>&offset=<起点>`** 列出自己的投诉。`limit` 是 1–100，默认 20。应答是 `{ total, items }`，每项有 `id`、`mappingId`、`fileName`、`category`、`detail`、`status`、`resolution`（处理说明）、`createdAt` 和 `handledAt`。`status` 是 `open`（未办结）、`resolved`（已处理）或 `dismissed`（已驳回）。
 
@@ -837,9 +924,11 @@ fluxlink-peer-register-v1
 |---|---|---|
 | `validation_error` | 400 | 请求格式不对，包括 `X-Fluxlink-Spec` 不是十进制整数。这是软件缺陷，不要重试 |
 | `unauthorized` | 401 | 按 4.2 节刷新令牌，再重试一次 |
+| `fluxlink_acceleration_locked` | 403 | 账号失去了资格，不能续票。会话到期后从原始来源继续下载，并按 FLH-ACCEL-07 告诉用户 |
 | `fluxlink_app_denied` | 403 | 应用没有登记、已停用或凭据无效。停止社区功能，联系运营者 |
 | `fluxlink_consent_required` | 403 | 缺少 `consent: true`。先征得用户同意，不得自动改写 |
 | `fluxlink_device_required` | 403 | 令牌没有绑定设备。请用户重新登录 |
+| `fluxlink_initiator_only` | 403 | 这个会话只能由发起方续票。不要重试，等待对端送来新票据 |
 | `fluxlink_invalid_proof` | 403 | 登记证明无效或过期。提示用户校准系统时间，重新签名后再试一次 |
 | `fluxlink_member_banned`、`fluxlink_peer_blocked` | 403 | 账号或设备被封禁。停止社区功能，向用户显示 `GET /me` 给出的原因 |
 | `fluxlink_not_in_rollout` | 403 | 账号还没有入选。停止社区功能 |
@@ -902,7 +991,7 @@ fluxlink-peer-register-v1
 
 **回执**
 
-- [ ] 传输途中断开连接。软件交了 `ERR_ABORTED` 回执，并用新的票据继续。（FLH-RECEIPT-07、FLH-RECEIPT-08）
+- [ ] 收到一部分数据之后断开连接。软件交了 `ERR_ABORTED` 回执，并用新的票据继续。（FLH-RECEIPT-07、FLH-RECEIPT-08）
 - [ ] 传输途中强行结束进程。重启之后，软件交了 `ERR_RECOVERED` 回执，字节数是最后一次存盘的值。回执被采信之后再重启一次，本机的每个端点仍然拒绝原来的票据。（FLH-RECEIPT-06、FLH-RECEIPT-10、FLH-POLICY-11）
 - [ ] 让对端不可达，再领取一张票据而不使用。软件分别交了 `ERR_UNREACHABLE` 和 `OK_UNUSED` 回执。（FLH-RECEIPT-03、FLH-RECEIPT-07）
 - [ ] 让控制面返回 `fluxlink_receipts_overdue`。软件自动补交，然后恢复。（FLH-RECEIPT-07）
@@ -925,6 +1014,14 @@ fluxlink-peer-register-v1
 - [ ] 撤回同意。社区会话立即结束，公告被撤回，已有票据的回执仍然提交。私钥和票据在期限结束时删除。（FLH-EXIT-01、FLH-EXIT-03、FLH-EXIT-07）
 - [ ] [上传] 只为共享保留的数据被删除。（FLH-EXIT-04）
 - [ ] 软件说明了怎样注销账号，以及哪些记录会保留。（FLH-EXIT-06）
+
+**加速资格**
+
+- [ ] 三个开关默认都关闭，可以分别打开。只打开其中一个时，公告的 `switches` 与它一致。（FLH-ACCEL-04）
+- [ ] [上传] 触发一种暂停条件，例如切换到按流量计费的网络。软件立即重新公告，`accepting` 是 `false`，`pausedBy` 写明原因。条件消失后恢复。（FLH-ACCEL-05）
+- [ ] [上传] 占满 `maxSessions` 个会话，再让另一个对端连接。它仍然能取得数据。（FLH-ACCEL-06）
+- [ ] 让撮合返回 `locked`。软件从原始来源完成下载，并说明原因、近 7 天共享的时间和取得资格的办法。（FLH-ACCEL-07）
+- [ ] 把 `acceleration.mode` 改为 `observe`，并设定 `enforceAt`。软件显示共享状态和这个日期。（FLH-ACCEL-08）
 
 ---
 

@@ -19,8 +19,8 @@ use crate::{PartialSeed, RangeLease, RangeRequest, XferError};
 /// ends once [`NativeSession::ticket`] fails. Otherwise the peer's streams get no answer.
 /// After the session has ended, every call here fails at once.
 ///
-/// The receipt goes to the session's event sink, exactly once: on [`Self::finish`], or with
-/// `ERR_ABORTED` when this is dropped before, see [`Content`].
+/// The receipt goes to the session's event sink, exactly once: on [`Self::finish`], or when
+/// this is dropped before, see [`Content`].
 #[derive(Debug)]
 pub struct Exchange<'s> {
     pub(super) content: Content<'s>,
@@ -99,6 +99,10 @@ impl<'s> Exchange<'s> {
     ///
     /// Do not repeat it after [`AppErrorCode::Unsupported`]: the peer's answer holds for the
     /// whole session, and every further call fails at once.
+    ///
+    /// Await one request before the next. The deadline of a second one also runs while the peer
+    /// still answers the first, and the receipt then says that the peer ignored it. Only
+    /// [`Swarm`](crate::swarm::Swarm) keeps several requests open at one peer.
     pub async fn fetch(&self, lease: RangeLease) -> Result<PeerResponse<'_>, StreamError> {
         self.fetch_reserved(lease, None).await
     }
@@ -148,7 +152,9 @@ impl<'s> Exchange<'s> {
     }
 
     /// Finish after upload and download work ends, even if the connection is now
-    /// closed. Only pass locally confirmed errors, not a remote stream reset.
+    /// closed. Only pass locally confirmed errors, not a remote stream reset. Never pass
+    /// [`AppErrorCode::Unavailable`] for a failure of this end: on a receipt it accuses the
+    /// peer of having refused every request.
     pub fn finish(self, code: Option<AppErrorCode>) -> TransferReceipt {
         self.content.finish(code)
     }

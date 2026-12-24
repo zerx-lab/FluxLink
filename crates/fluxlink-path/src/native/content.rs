@@ -1,10 +1,14 @@
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Instant;
 
 use bytes::Bytes;
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{ObservabilityEventKind, TERMINAL_ABORTED, TransferReceipt};
+use fluxlink_proto::control::{
+    ObservabilityEventKind, TERMINAL_ABORTED, TERMINAL_BAD_BLOCK, TERMINAL_SENT_ONLY,
+    TERMINAL_STALLED, TERMINAL_UNUSED, TransferReceipt,
+};
 use fluxlink_proto::registry::StreamKind;
 use fluxlink_proto::ticket::ContentBinding;
 
@@ -17,20 +21,43 @@ use crate::events::EventKeys;
 ///
 /// This is an interface for implementing the messages registered in [`StreamKind`], not for
 /// host data. Hosts transfer content with `fluxlink_xfer::swarm::Exchange`, which counts every
-/// byte. Without it, the caller has to use [`Self::count_sent`] and [`Self::count_verified`].
+/// byte. Without it, the caller has to use [`Self::count_sent`], [`Self::count_verified`] and
+/// [`Self::blame`].
 ///
-/// The receipt goes to the session's event sink, exactly once: on [`Self::finish`], or with
-/// [`TERMINAL_ABORTED`] when this is dropped before. It names the ticket with which the
-/// session was admitted, so both ends name the same one even after a renewal. The host signs
-/// the emitted statement using its endpoint identity.
+/// The receipt goes to the session's event sink, exactly once: on [`Self::finish`], or when
+/// this is dropped before. Its terminal code is the error with which this end finished, or
+/// else the [`Fault`] of the peer. Without either it is [`TERMINAL_UNUSED`] if nothing was
+/// asked or sent, [`TERMINAL_SENT_ONLY`] if an initiator asked for nothing, and
+/// [`TERMINAL_ABORTED`] after a drop.
+///
+/// The receipt names the ticket with which the session was admitted, so both ends name the
+/// same one even after a renewal. The host signs the emitted statement using its endpoint
+/// identity.
 pub struct Content<'s> {
     session: &'s NativeSession,
     events: &'s SessionEvents,
     binding: ContentBinding,
     started: Instant,
+    /// This end opened a stream, so it asked for data.
+    asked: AtomicBool,
     verified: AtomicU64,
     sent: AtomicU64,
+    fault: Mutex<Option<Fault>>,
     finished: bool,
+}
+
+/// How the peer failed a request, as this end saw it. The receipt states it, because the
+/// control plane compares the peers of one download by it. From mild to severe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Fault {
+    /// It reset the request, was too slow for the deadline, or the session ended other than by
+    /// a decision of this end. This counts only while the peer has delivered nothing: later it
+    /// may be out of upload slots, short of bandwidth or offline.
+    Refused,
+    /// It was still there, but sent no part of the reply until the deadline.
+    Stalled,
+    /// Its reply was malformed or failed verification. Nothing makes up for this.
+    BadBlock,
 }
 
 /// What a session has transferred so far. A host that stores this can answer for the ticket
@@ -64,8 +91,10 @@ impl<'s> Content<'s> {
             events,
             binding,
             started: Instant::now(),
+            asked: AtomicBool::new(false),
             verified: AtomicU64::new(0),
             sent: AtomicU64::new(0),
+            fault: Mutex::new(None),
             finished: false,
         }
     }
@@ -86,6 +115,7 @@ impl<'s> Content<'s> {
         message: &[u8],
     ) -> Result<NativeStream<'s>, NativeError> {
         self.session.ticket()?;
+        self.asked.store(true, Ordering::Relaxed);
         let mut stream = self.session.open().await?;
         let mut opening = Vec::with_capacity(message.len().saturating_add(1));
         opening.push(kind.as_u8());
@@ -116,9 +146,21 @@ impl<'s> Content<'s> {
         add(&self.sent, bytes);
     }
 
-    /// Count payload from the peer once it is verified and committed.
+    /// Count payload from the peer once it is verified and committed. It makes up for earlier
+    /// requests that the peer refused or left unanswered.
     pub fn count_verified(&self, bytes: u64) {
         add(&self.verified, bytes);
+        let mut fault = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        if *fault != Some(Fault::BadBlock) {
+            *fault = None;
+        }
+    }
+
+    /// Record a request that the peer failed, never one that this end gave up. The worst fault
+    /// since the last verified payload goes on the receipt.
+    pub fn blame(&self, fault: Fault) {
+        let mut worst = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        *worst = (*worst).max(Some(fault));
     }
 
     pub fn totals(&self) -> Totals {
@@ -136,7 +178,9 @@ impl<'s> Content<'s> {
     }
 
     /// Finish after upload and download work ends, even if the connection is now
-    /// closed. Only pass locally confirmed errors, not a remote stream reset.
+    /// closed. Only pass locally confirmed errors, not a remote stream reset. Never pass
+    /// [`AppErrorCode::Unavailable`] for a failure of this end: on a receipt it accuses the
+    /// peer of having refused every request.
     pub fn finish(mut self, code: Option<AppErrorCode>) -> TransferReceipt {
         if let Some(code) = code
             && matches!(
@@ -150,20 +194,40 @@ impl<'s> Content<'s> {
                 reason: code.to_string(),
             });
         }
-        self.settle(code.map(|code| code.to_string()))
+        self.settle(code.map(|code| code.to_string()), None)
     }
 
-    /// Emits the receipt. The flag comes first, so that unwinding from the sink cannot emit
-    /// another one.
-    fn settle(&mut self, terminal_code: Option<String>) -> TransferReceipt {
+    /// Emits the receipt with the first that applies: the `confirmed` error of this end, the
+    /// fault of the peer, that this end did not ask it for anything, or `otherwise`. The flag
+    /// comes first, so that unwinding from the sink cannot emit another one.
+    fn settle(&mut self, confirmed: Option<String>, otherwise: Option<&str>) -> TransferReceipt {
         self.finished = true;
         let Totals {
             verified_bytes,
             sent_bytes,
-            duration_ms,
+            mut duration_ms,
         } = self.totals();
+        let fault = *self.fault.get_mut().unwrap_or_else(PoisonError::into_inner);
+        let unasked = !*self.asked.get_mut() && verified_bytes == 0;
         let ticket = &self.session.admission_ticket().payload;
         let peers = self.session.peers();
+        let terminal_code = confirmed.or_else(|| {
+            let code = match fault {
+                Some(Fault::BadBlock) => TERMINAL_BAD_BLOCK,
+                Some(Fault::Stalled) => TERMINAL_STALLED,
+                Some(Fault::Refused) if verified_bytes == 0 => {
+                    return Some(AppErrorCode::Unavailable.to_string());
+                }
+                _ if unasked && sent_bytes == 0 => {
+                    duration_ms = 0;
+                    TERMINAL_UNUSED
+                }
+                // For a responder this is the usual case.
+                _ if unasked && ticket.initiator_pk == peers.local() => TERMINAL_SENT_ONLY,
+                _ => otherwise?,
+            };
+            Some(code.to_owned())
+        });
         let receipt = TransferReceipt {
             audit_trace_id: ticket.audit_trace_id,
             ticket_id: ticket.ticket_id,
@@ -187,7 +251,7 @@ impl<'s> Content<'s> {
 impl Drop for Content<'_> {
     fn drop(&mut self) {
         if !self.finished {
-            self.settle(Some(TERMINAL_ABORTED.to_owned()));
+            self.settle(None, Some(TERMINAL_ABORTED));
         }
     }
 }

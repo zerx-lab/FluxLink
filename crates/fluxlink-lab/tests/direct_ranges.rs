@@ -10,7 +10,7 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
+use fluxlink_path::native::{Content, NativeEndpoint, NativeError, NativeSession, SessionGuards};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
     AuthDecision, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision,
@@ -29,8 +29,8 @@ use fluxlink_xfer::stream::{PeerResponse, StreamError, Upload};
 use fluxlink_xfer::swarm::Exchange;
 use fluxlink_xfer::{
     CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, DownloadSnapshot, DownloadTask, FileSeed,
-    MAX_RANGE_GROUPS, RangeLease, RangeRequest, RootTrust, XferError, compute_outboard,
-    encode_validated_range, import_outboard,
+    MAX_RANGE_GROUPS, RANGE_REQUEST_WIRE_LEN, RangeLease, RangeRequest, RootTrust, XferError,
+    compute_outboard, encode_validated_range, import_outboard,
 };
 use tokio::sync::Notify;
 use tokio::time::{Instant, sleep, timeout};
@@ -783,6 +783,147 @@ async fn a_dropped_exchange_emits_one_aborted_receipt() -> TestResult {
     Ok(())
 }
 
+/// Answer the next range request with `reply`, whatever it asks for.
+async fn answer(content: &Content<'_>, reply: &[u8]) -> TestResult {
+    let mut stream = content.accept_bi().await?;
+    assert_eq!(stream.read_kind().await?, Some(StreamKind::Range));
+    stream.read_to_end(RANGE_REQUEST_WIRE_LEN).await?;
+    stream.write_all(reply).await?;
+    stream.finish()?;
+    Ok(())
+}
+
+/// A refusal is excused by later data, whichever reason the peer gave for it.
+#[tokio::test]
+async fn a_peer_that_only_refuses_is_named_on_the_receipt() -> TestResult {
+    for delivers in [false, true] {
+        let link = Direct::new().await?;
+        let ends = link.exchanges()?;
+        let mut task = link.task(link.binding)?;
+        let [downloader, uploader] = &ends;
+        let lease = task.begin_range(0, 1)?;
+        let (refused, declined) = timeout(LIMIT, async {
+            tokio::join!(downloader.fetch(lease), uploader.decline())
+        })
+        .await?;
+        declined?;
+        assert!(matches!(refused, Err(StreamError::RemoteReset(_))));
+        if delivers {
+            let lease = task.begin_range(0, 1)?;
+            link.fetch(&ends, lease).await?.commit(&mut task)?;
+        }
+        let [downloader, _uploader] = ends;
+        assert_eq!(
+            downloader.finish(None).terminal_code.as_deref(),
+            (!delivers).then_some("ERR_UNAVAILABLE")
+        );
+    }
+    Ok(())
+}
+
+/// Ways to spoil a sound reply.
+#[derive(Debug, Clone, Copy)]
+enum Forgery {
+    Altered,
+    Cut,
+    Empty,
+}
+
+#[tokio::test]
+async fn a_forged_or_cut_reply_is_named_on_the_receipt() -> TestResult {
+    for forgery in [Forgery::Altered, Forgery::Cut, Forgery::Empty] {
+        let link = Direct::new().await?;
+        let mut task = link.task(link.binding)?;
+        let downloader = Exchange::new(&link.downloader)?;
+        let forger = link.uploader.content()?;
+        let lease = task.begin_range(0, 1)?;
+        let (_, index) = compute_outboard(&link.data)?;
+        let mut reply = encode_validated_range(&link.data, &index, lease.request())?.to_vec();
+        let last = reply.pop().ok_or("empty reply")?;
+        match forgery {
+            Forgery::Altered => reply.push(!last),
+            Forgery::Cut => {}
+            Forgery::Empty => reply.clear(),
+        }
+        let (fetched, answered) = timeout(LIMIT, async {
+            tokio::join!(downloader.fetch(lease), answer(&forger, &reply))
+        })
+        .await?;
+        answered?;
+        assert!(fetched?.commit(&mut task).is_err(), "{forgery:?}");
+        assert_eq!(
+            downloader.finish(None).terminal_code.as_deref(),
+            Some("ERR_BAD_BLOCK"),
+            "{forgery:?}"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaves {
+    BeforeTheRequest,
+    DuringTheRequest,
+    /// Closing right after a reply must not hide that nothing of it could be used.
+    AfterReplying,
+}
+
+#[tokio::test]
+async fn a_peer_that_leaves_before_it_delivers_is_named_on_the_receipt() -> TestResult {
+    for leaves in [
+        Leaves::BeforeTheRequest,
+        Leaves::DuringTheRequest,
+        Leaves::AfterReplying,
+    ] {
+        let link = Direct::new().await?;
+        let mut task = link.task(link.binding)?;
+        let [client, server] = &link.endpoints;
+        let ticket = SignedTicket::decode(&link.downloader.ticket()?.encode())?;
+        let (address, remote) = (server.local_addr()?, ticket.payload.responder_pk);
+        let (near, far) = timeout(LIMIT, async {
+            tokio::try_join!(client.connect(address, remote, ticket), server.accept())
+        })
+        .await??;
+        let downloader = Exchange::new(&near)?;
+        let fetch = downloader.fetch(task.begin_range(0, 1)?);
+        let gone = || async { while downloader.decline().await.is_ok() {} };
+        let fetched = match leaves {
+            Leaves::BeforeTheRequest => {
+                drop(far);
+                timeout(LIMIT, gone()).await?;
+                timeout(LIMIT, fetch).await?
+            }
+            Leaves::DuringTheRequest => {
+                // The request stays open while the peer leaves.
+                let leaving = async move { drop(far) };
+                timeout(LIMIT, async { tokio::join!(fetch, leaving) })
+                    .await?
+                    .0
+            }
+            Leaves::AfterReplying => {
+                let content = far.content()?;
+                let (fetched, answered) = timeout(LIMIT, async {
+                    tokio::join!(fetch, answer(&content, b"anything"))
+                })
+                .await?;
+                answered?;
+                drop(content);
+                drop(far);
+                timeout(LIMIT, gone()).await?;
+                fetched
+            }
+        };
+        assert_eq!(fetched.is_ok(), leaves == Leaves::AfterReplying);
+        assert!(fetched.and_then(|reply| reply.commit(&mut task)).is_err());
+        assert_eq!(
+            downloader.finish(None).terminal_code.as_deref(),
+            Some("ERR_UNAVAILABLE"),
+            "{leaves:?}"
+        );
+    }
+    Ok(())
+}
+
 /// A second peer of the uploader. It passes admission with the downloader's ticket and then
 /// writes what the library's own client never would. Keep the endpoint with its connection.
 async fn raw_peer(link: &Direct) -> TestResult<(noq::Endpoint, noq::Connection, NativeSession)> {
@@ -814,6 +955,39 @@ async fn raw_peer(link: &Direct) -> TestResult<(noq::Endpoint, noq::Connection, 
     let (connection, session) =
         timeout(LIMIT, async { tokio::join!(presenting, server.accept()) }).await?;
     Ok((raw, connection?, session?))
+}
+
+/// Breaking the protocol makes this end close the session. That must not pass for leaving it.
+#[tokio::test]
+async fn a_peer_that_breaks_the_protocol_is_named_on_the_receipt() -> TestResult {
+    let link = Direct::new().await?;
+    let (_raw, connection, session) = raw_peer(&link).await?;
+    let mut task = link.task(link.binding)?;
+    let downloader = Exchange::new(&session)?;
+    let fetch = downloader.fetch(task.begin_range(0, 1)?);
+    let breaking = async {
+        // Dropping the reply would finish it, so hold it until the connection ends.
+        let (_reply, mut request) = connection.accept_bi().await?;
+        request
+            .read_to_end(RANGE_REQUEST_WIRE_LEN.saturating_add(1))
+            .await?;
+        // A control message always has a type.
+        connection.open_uni().await?.finish()?;
+        connection.closed().await;
+        TestResult::Ok(())
+    };
+    let (fetched, broken) = timeout(LIMIT, async { tokio::join!(fetch, breaking) }).await?;
+    broken?;
+    assert!(
+        matches!(fetched, Err(StreamError::Native(NativeError::Quarantine))),
+        "{fetched:?}"
+    );
+    drop(fetched);
+    assert_eq!(
+        downloader.finish(None).terminal_code.as_deref(),
+        Some("ERR_UNAVAILABLE")
+    );
+    Ok(())
 }
 
 /// Sends a complete request. The reply arrives on the returned stream.
