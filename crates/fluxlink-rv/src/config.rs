@@ -270,7 +270,7 @@ fn argument(raw: &OsStr) -> Result<&str, ConfigError> {
     ))
 }
 
-/// Parses CLI arguments (excluding argv[0]) into a validated [`CliAction`].
+/// Parses CLI arguments (excluding `argv[0]`) into a validated [`CliAction`].
 pub fn parse_args<I, S>(args: I) -> Result<CliAction, ConfigError>
 where
     I: IntoIterator<Item = S>,

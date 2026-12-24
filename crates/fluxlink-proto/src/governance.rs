@@ -383,8 +383,8 @@ fn covered(revoked: &BTreeSet<PolicyTarget>, grant: &LiveGrant) -> bool {
 
 impl Directory {
     /// `live_grant_limit` bounds the grants kept for revocation. Each one stays for its
-    /// lifetime plus [`MAX_POLICY_LEASE_SECS`], so allow for the peak issue rate times
-    /// that sum. A full ledger refuses new grants.
+    /// lifetime plus the longest policy lease, 60 seconds, so allow for the peak issue rate
+    /// times that sum. A full ledger refuses new grants.
     ///
     /// One policy holds at most 16,384 targets. A target in [`Rules::revoked`], or turning
     /// relaying off, covers any number of grants. Rules that do not allow relaying, the
