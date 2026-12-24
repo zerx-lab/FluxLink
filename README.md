@@ -95,6 +95,7 @@ flowchart TB
 | [`docs/06-roadmap-and-decisions.md`](docs/06-roadmap-and-decisions.md) | Phase 0–7 实施计划与量化门禁（含多协议扩展与开放社区生态）、已定案 ADR（D1–D5、D12–D13）与待拍板项（D6–D11）、多协议与跨协议互助收益校准及未来组网演进基线 |
 | [`docs/07-community-governance-and-protocol-extensibility.md`](docs/07-community-governance-and-protocol-extensibility.md) | **P2P 社区四层边界、多协议 `ResourceKey` 扩展模型、跨协议互助规范、五大可管可查资产台账、三道内容可控技术闭环、核心库治理/审计原语** |
 | [`docs/08-relay-coordinated-traversal.md`](docs/08-relay-coordinated-traversal.md) | **经中继协调的困难 NAT 打洞：宿主接口、协议、安全约束与资源上限** |
+| [`docs/09-verified-multi-source-download.md`](docs/09-verified-multi-source-download.md) | **可校验的多来源下载与代取（设计稿）：校验依据、代取协议、调度、FluxCloud 改动与实施顺序** |
 | [`docs/10-protocol-specification.md`](docs/10-protocol-specification.md) | **协议规范：票据授权、编号登记、消息字节格式、未知值处理、上限、版本与变更流程、未决问题** |
 | [`docs/11-host-integration.md`](docs/11-host-integration.md) | **宿主接入规范：接入步骤、带编号的要求与强制方、控制面接口、验收清单、违规后果** |
 | [`docs/12-acceleration-eligibility.md`](docs/12-acceleration-eligibility.md) | **加速资格：贡献或会员的规则、怎样确认共享是真的、协议与 FluxCloud 的分工、启用步骤** |
