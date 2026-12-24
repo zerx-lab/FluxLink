@@ -51,6 +51,31 @@
 - **P2SP 群体建连与吞吐**。tracker 的排序可能改变可用候选比例，收益取决于候选供给、共享故障域、回退条件和实际可用上行。统计单对直连率与任务获得至少一个直连的比例，并分别比较真实好吞吐和源站节省流量。
 - **不直接嵌入 `easytier-core` 的原因**：它耦合了虚拟网路由/对端管理/共享密钥模型、未发 crates.io、同网互信不适用于陌生人防反射场景；且其 LGPL-3.0 许可与本仓已拍板的 **Apache-2.0** 不可兼容，严禁复用其代码。
 
+### 2.4 UDP 打洞策略的源码对比
+
+以下依据 2026-12 的源码版本：EasyTier `0e65855`（LGPL-3.0）、frp `1faa8c6`（Apache-2.0）、Tailscale `71dd0c8`（BSD-3-Clause）、iroh `8c8b4be`、Nebula `928dc0c`、ZeroTier `899352e`（MPL-2.0）、NetBird `1d65edc`、rust-libp2p `d1d9a59`。数值是代码中的常量，不代表实测效果。
+
+| 项目 | socket | 端口与轮次 | 发送节奏 | 多个公网 IP | 低 TTL | 端口预测 | 源文件 |
+|---|---|---|---|---|---|---|---|
+| EasyTier | 对称对锥形 84 个；双侧易预测对称各 25 个 | 随机阶段每次 RPC 扫两段，每段 600–800 个端口，第 3 轮起递减，下限 180 | 每端口每 IP 发 3 包，端口间隔 1 ms；失败后退避 1–64 秒 | 每个端口发往全部公网 IPv4 | 未见 | 从基准端口按增减方向试 50 个，发两遍，未命中再随机；双侧易预测时偏移 20 | `hole_punch/udp/{client,server,socket_array,connector}.rs` |
+| frp | 1 个；模式 2、4 的接收方 257 个 | 发送方随机 1000 个端口；范围扫描半径最大 10；单次尝试只发一遍 | 随机端口间隔 15 ms，范围扫描间隔 2 ms | 发往对端全部已观测 IP | 接收方依次尝试 7、4 和正常 TTL；发送方的响应晚 1 秒，部分模式再延迟 2–10 秒 | 端口差 1–5 视为规律变化，扫描邻近端口；模式 4 与随机端口并用 | `pkg/nathole/{analysis,classify,controller,nathole}.go` |
+| Tailscale 客户端 | IPv4、IPv6 各 1 个 | 只试候选地址 | 探测间隔 5 秒，收到 `CallMeMaybe` 时立即探测 | 公布多次观测到的全部地址 | 未见 | 无；仅增加“STUN IP + 本地固定端口”候选 | `wgengine/magicsock/{magicsock,endpoint}.go`、`net/netcheck/netcheck.go` |
+| iroh | 未核实 | 只试候选地址，最多 32 个 | 候选变化时立即重试，否则至少间隔 5 秒；逐包节奏在 `noq` 中，未核实 | 候选可含多个地址 | 未核实 | 无；同样增加“公网 IP + 本地端口”候选 | `iroh/src/socket.rs`、`iroh/src/socket/remote_map/remote_state.rs` |
+| Nebula | 未核实 | 只试 lighthouse 给出的地址 | 默认延迟 1 秒；可选的反向应答默认延迟 5 秒 | 发往全部允许的地址 | 未设置 | 无 | `punchy.go`、`lighthouse.go` |
+| ZeroTier | 沿用收到通知的 socket | 每次 `RENDEZVOUS` 一个地址和端口 | 同一对节点至少间隔 30 秒 | 定期推送本机及观测到的地址 | 先发一个 TTL 为 2 的 4 字节包，随即发 `ECHO`，不等待 | 无 | `node/{IncomingPacket,Switch,Peer,SelfAwareness}.cpp` |
+| NetBird | 与 WireGuard 共用 | ICE 候选，另加一个“公网 IP + 关联端口”候选 | 由 ICE 控制；部分连通时重试 3 次，此后每小时一次 | 由 ICE 候选决定 | 未见 | 无 | `client/internal/peer/worker_ice.go`、`client/internal/peer/guard/` |
+| rust-libp2p DCUtR | 默认复用监听端口 | 只试交换的地址，最多 3 次 | 一方等待 RTT/2 后拨号，另一方收到 `Sync` 立即拨号 | 尝试交换的全部候选 | 未见 | 无 | `protocols/dcutr/src/` |
+
+Tailscale 发布的客户端、iroh 和 Nebula 都不含端口猜测代码。Tailscale 文章中的生日碰撞推导不代表其客户端的行为。
+
+FluxLink 只借鉴思路，未使用上述项目的代码：
+
+- 搜索对端的全部公网地址（EasyTier、frp）。
+- 端口预测与随机端口并用（EasyTier、frp）。
+- 先发低 TTL 包打开本地 NAT，延迟后再正常探测（frp）。
+
+具体行为见[端口预测与多 socket 打洞](02-nat-traversal-and-punch.md#42-端口预测与多-socket-打洞)。
+
 ---
 
 ## 3. 公开实测数据与最新论文/标准基线
