@@ -548,6 +548,33 @@ pub enum SourceKind {
     Custom,
 }
 
+/// Proof that one mapping passed [`Review::validate`], its only constructor. Later
+/// changes in the host's catalog do not reach a copy; see the host contract on
+/// [`Directory`](super::Directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enrollment {
+    mapping_id: [u8; 16],
+    source: SourceKind,
+    classification: Classification,
+}
+
+impl Enrollment {
+    pub const fn binding(self) -> ContentBinding {
+        ContentBinding {
+            content_id: self.classification.id,
+            mapping_id: self.mapping_id,
+        }
+    }
+
+    pub const fn source(self) -> SourceKind {
+        self.source
+    }
+
+    pub const fn classification(self) -> Classification {
+        self.classification
+    }
+}
+
 /// Evidence for one mapping, supplied by the authenticated catalog reviewer.
 /// The host validates privacy, credentials, redirects, version, and independent
 /// origin evidence before submitting this record. Never deserialize it from a peer.
@@ -563,7 +590,9 @@ pub struct Review<'a> {
 }
 
 impl Review<'_> {
-    pub(super) fn validate(&self) -> Result<(ContentBinding, SourceKind), GovernanceError> {
+    /// Accept only an active, public, consented mapping with independent evidence whose
+    /// length, and BLAKE3 digest if it has one, match the classified content.
+    pub fn validate(&self) -> Result<Enrollment, GovernanceError> {
         let id = self.classification.id;
         if self.mapping_id == [0; 16]
             || self.status != ContentStatus::Active
@@ -597,12 +626,10 @@ impl Review<'_> {
         if length != id.total_bytes {
             return Err(GovernanceError::ConflictingEvidence);
         }
-        Ok((
-            ContentBinding {
-                content_id: id,
-                mapping_id: self.mapping_id,
-            },
+        Ok(Enrollment {
+            mapping_id: self.mapping_id,
             source,
-        ))
+            classification: self.classification,
+        })
     }
 }

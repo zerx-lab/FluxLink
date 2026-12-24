@@ -1,27 +1,25 @@
 //! Deterministic, I/O-free issuer for a trusted community host. One instance owns
-//! the catalog and active grants for a signing domain. Serialize writes, persist
-//! the catalog, issued tickets and revision floors in the host. A fresh instance
-//! must not reuse mapping or ticket IDs, or roll back the policy high-water mark.
+//! the active grants for a signing domain; the host owns the catalog. Serialize
+//! writes, persist the catalog, issued tickets and revision floors in the host. Never
+//! reuse mapping or ticket IDs, or roll back the policy high-water mark.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 
-use crate::ProtoError;
-use crate::control::{
-    ContentId, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry,
-};
+use crate::control::{PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry};
 use crate::revocation::{MAX_POLICY_LEASE_SECS, MAX_REVOKED_TARGETS, PolicyError, PolicyState};
 use crate::ticket::{
-    AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags,
-    TicketId, TicketPayload,
+    AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
+    TicketPayload,
 };
+use crate::{AppErrorCode, ProtoError};
 
 mod classification;
 mod matching;
 
-pub use classification::{Classification, FileClass, Review, SourceKind};
+pub use classification::{Classification, Enrollment, FileClass, Review, SourceKind};
 pub use matching::{Connectivity, Offer, Selection};
 
 #[derive(Debug, thiserror::Error)]
@@ -32,11 +30,11 @@ pub enum GovernanceError {
     ConflictingEvidence,
     #[error("resource, participant or transport is not eligible for community exchange")]
     Ineligible,
-    #[error("a fresh full policy covering the current directory is required")]
+    #[error("a successful publication of a fresh policy revision is required")]
     SnapshotRequired,
-    #[error("a mapping or an active ticket already has this ID")]
+    #[error("an active ticket already has this ID")]
     Duplicate,
-    #[error("the grant ledger, the mapping ledger or the policy target budget is full")]
+    #[error("the grant ledger or the policy target budget is full")]
     Capacity,
     #[error(transparent)]
     Policy(#[from] PolicyError),
@@ -47,15 +45,45 @@ pub enum GovernanceError {
 /// Complete ruleset, not a patch. Resolve private business keys (account, region,
 /// domain) to their peer/app/mapping targets before publishing. Never send a URL
 /// or file name to a peer, observer or forwarding service.
+///
+/// The issuer applies the category rules (`denied_classes`, `denied_sources` and
+/// `max_file_bytes`) to every admission. Endpoints learn of them only as targets for
+/// the live grants they deny.
 #[derive(Debug, Default)]
 pub struct Rules {
     pub denied_classes: HashSet<FileClass>,
     pub denied_sources: HashSet<SourceKind>,
     pub max_file_bytes: Option<u64>,
+    /// Always published as given, and counted in full against the target budget whatever
+    /// `min_policy_epoch` is. Must include every mapping and content that the host
+    /// withdrew while a ticket issued from an earlier read may still be valid. See the
+    /// host contract on [`Directory`].
     pub revoked: BTreeSet<PolicyTarget>,
     /// Default downloads need no relay allocation. Enabling this still requires an
     /// explicit, separately approved target, activation and positive byte budget.
     pub allow_relay: bool,
+}
+
+impl Rules {
+    /// The target that enforces the category rule this enrollment breaks, if any, and
+    /// the code endpoints report for it. A denied content covers its mappings.
+    fn denial(&self, enrollment: &Enrollment) -> Option<(PolicyTarget, AppErrorCode)> {
+        let finding = enrollment.classification();
+        let id = finding.content_id();
+        if self.max_file_bytes.is_some_and(|max| id.total_bytes > max)
+            || self
+                .denied_classes
+                .iter()
+                .any(|&class| finding.includes(class))
+        {
+            return Some((PolicyTarget::Content(id), AppErrorCode::ContentRevoked));
+        }
+        if self.denied_sources.contains(&enrollment.source()) {
+            let id = enrollment.binding().mapping_id;
+            return Some((PolicyTarget::Mapping(id), AppErrorCode::MappingRevoked));
+        }
+        None
+    }
 }
 
 /// Identity authenticated by the host, after account, geography and quota checks.
@@ -65,7 +93,8 @@ pub struct Rules {
 pub struct Participant {
     pub app_id: u32,
     pub peer: PeerId,
-    pub binding: ContentBinding,
+    /// From the host's current review of the mapping, not from the peer.
+    pub enrollment: Enrollment,
     pub consent: bool,
 }
 
@@ -104,12 +133,16 @@ impl Grant {
         epoch: u64,
         allow_relay: bool,
     ) -> Result<TicketPayload, GovernanceError> {
+        let binding = self.initiator.enrollment.binding();
         if self.initiator.app_id != self.responder.app_id
-            || self.initiator.binding != self.responder.binding
+            || binding != self.responder.enrollment.binding()
             || self.ticket_id.0 == [0; 16]
             || self.audit_trace_id.0 == [0; 16]
         {
             return Err(GovernanceError::Ineligible);
+        }
+        if self.initiator.enrollment != self.responder.enrollment {
+            return Err(GovernanceError::ConflictingEvidence);
         }
         let (relay_target, relay_instance, relay_quota_bytes, flags) = match self.route {
             Route::Direct => (RelayTarget::Direct, [0; 16], 0, TicketFlags::empty()),
@@ -162,7 +195,7 @@ impl Grant {
             responder_pk: self.responder.peer,
             relay_target,
             relay_instance,
-            binding: Some(self.initiator.binding),
+            binding: Some(binding),
             relay_quota_bytes,
             punch_budget: self.punch_budget,
             issued_at: now,
@@ -180,29 +213,61 @@ impl Grant {
 #[derive(Debug)]
 struct LiveGrant {
     ticket: SignedTicket,
+    enrollment: Enrollment,
     retired: bool,
 }
 
-/// Compile category rules into signed, exact v2 content and mapping targets.
-/// A new mirror waits for publication without interrupting unrelated downloads.
+/// Issuer over live grants. It keeps no catalog, so neither the number of usable
+/// mappings nor the cost of a publication depends on how many the host has reviewed.
+///
+/// Admission and issuance apply the published [`Rules`] to the [`Enrollment`] that each
+/// participant carries. Publication compiles category rules into signed, exact v2
+/// content and mapping targets, only for live grants that the rules deny.
+///
+/// # Host contract
+///
+/// A mapping ID names one content and one source forever, and all mirrors of a content
+/// share one classification. This type cannot notice that an [`Enrollment`] is outdated,
+/// so [`Rules::revoked`] must contain at every publication:
+///
+/// - [`PolicyTarget::Mapping`] for each mapping that was frozen, retired or blocked;
+/// - [`PolicyTarget::Content`] for each content that was taken down or blocked;
+/// - [`PolicyTarget::Content`] for each reclassified content whose current classes these
+///   rules deny. Track every reclassified content, because a rule that denies its new
+///   classes can come later than the change.
+///
+/// The duty starts with the first revision after the change. It ends once no earlier read
+/// can still reach [`Self::issue`], and the revision that omits the target either
+///
+/// - has an `issued_at` no earlier than the `expires_at` of every ticket issued from an
+///   earlier read, or
+/// - has a `min_policy_epoch` above the last sequence published before it, which revokes
+///   all those tickets. Use this when the withdrawn targets do not fit in one policy.
+///
+/// Raising `min_policy_epoch` alone is not enough: it neither shrinks [`Rules::revoked`]
+/// nor stops a later issuance from an outdated read.
+///
+/// Live grants keep the classes they were issued with. After a content is corrected from a
+/// denied class to an allowed one, it can therefore stay refused until the grants issued
+/// before the correction expire or fall below `min_policy_epoch`.
+///
+/// A new instance does not know the grants of the previous process, and its first full
+/// policy replaces every target that endpoints hold. Until those tickets expire, the host
+/// must itself list targets for all of them that the rules deny or that were ever
+/// revoked, including by category rules and by bans lifted since. Alternatively, raise
+/// `min_policy_epoch` above the last sequence of the previous process, which revokes all
+/// of its tickets.
 #[derive(Debug)]
 pub struct Directory {
-    contents: BTreeMap<ContentId, Classification>,
-    mappings: BTreeMap<[u8; 16], Mapping>,
-    retired_mappings: BTreeSet<[u8; 16]>,
     policy: PolicyState,
-    published: BTreeSet<PolicyTarget>,
+    /// The rules in force, with `revoked` extended to all published targets.
+    rules: Rules,
     dirty: bool,
-    allow_relay: bool,
     capacity: usize,
     live: HashMap<TicketId, LiveGrant>,
-}
-
-#[derive(Debug)]
-struct Mapping {
-    id: ContentId,
-    kind: SourceKind,
-    registered_at: u64,
+    /// Highest expiry and policy epoch among the grants that `prune` dropped.
+    pruned_expiry: i64,
+    pruned_epoch: u64,
 }
 
 /// Copy a target for wire entries while keeping the published set owned separately.
@@ -253,131 +318,54 @@ impl Directory {
     /// lifetime plus [`MAX_POLICY_LEASE_SECS`], so allow for the peak issue rate times
     /// that sum. A full ledger refuses new grants.
     ///
-    /// One policy holds at most 16,384 targets. A ban, including turning relaying off, needs
-    /// one target for any number of grants. Rules that do not allow relaying, the default,
-    /// always spend that one. Lifting a ban needs one target per live grant that it
-    /// revoked, so a ban can always be published, while lifting it may have to wait for
-    /// those grants to expire. See [`Self::publish`].
+    /// One policy holds at most 16,384 targets. A target in [`Rules::revoked`], or turning
+    /// relaying off, covers any number of grants. Rules that do not allow relaying, the
+    /// default, always spend one. A category rule needs one target per distinct content or
+    /// mapping that it denies among the live grants, except for grants that such a broader
+    /// target already covers. Lifting a ban needs one target per live grant that it
+    /// revoked, so it may have to wait for those grants to expire. See [`Self::publish`]
+    /// for recovery when the targets do not fit.
     pub fn new(min_sequence: u64, min_epoch: u64, live_grant_limit: usize) -> Self {
         Self {
-            contents: BTreeMap::new(),
-            mappings: BTreeMap::new(),
-            retired_mappings: BTreeSet::new(),
             policy: PolicyState::new(min_sequence, min_epoch),
-            published: BTreeSet::new(),
+            rules: Rules::default(),
             dirty: true,
-            allow_relay: false,
             capacity: live_grant_limit,
             live: HashMap::new(),
+            pruned_expiry: i64::MIN,
+            pruned_epoch: 0,
         }
-    }
-
-    /// Register a reviewed immutable mapping, not a raw peer report. Registering a
-    /// second mirror cannot reclassify existing content or reuse an old mapping ID.
-    pub fn enroll(&mut self, review: &Review<'_>) -> Result<ContentBinding, GovernanceError> {
-        let (binding, source) = review.validate()?;
-        if self.mappings.contains_key(&binding.mapping_id)
-            || self.retired_mappings.contains(&binding.mapping_id)
-        {
-            return Err(GovernanceError::Duplicate);
-        }
-        // Reserve a tombstone for every active mapping; retirement must never
-        // require evicting an old ID. Leave half the policy budget for other bans.
-        if self
-            .mappings
-            .len()
-            .saturating_add(self.retired_mappings.len())
-            >= MAX_REVOKED_TARGETS / 2
-        {
-            return Err(GovernanceError::Capacity);
-        }
-        let stored = self
-            .contents
-            .entry(binding.content_id)
-            .or_insert(review.classification);
-        if *stored != review.classification {
-            return Err(GovernanceError::ConflictingEvidence);
-        }
-        self.mappings.insert(
-            binding.mapping_id,
-            Mapping {
-                id: binding.content_id,
-                kind: source,
-                registered_at: self.policy.last_sequence(),
-            },
-        );
-        Ok(binding)
-    }
-
-    /// Replace the trusted finding for *all* mirrors after independent review.
-    pub fn reclassify(&mut self, review: Classification) -> Result<(), GovernanceError> {
-        let previous = self
-            .contents
-            .get_mut(&review.content_id())
-            .ok_or(GovernanceError::Ineligible)?;
-        *previous = review;
-        self.dirty = true;
-        Ok(())
-    }
-
-    /// Remove a mapping from the catalog and retire live grants bound to it.
-    /// When no other mapping refers to the content, its classification is removed too.
-    /// Publish a new snapshot or delta to propagate the retirement to endpoints.
-    pub fn retire_mapping(&mut self, mapping_id: [u8; 16]) -> Result<(), GovernanceError> {
-        let mapping = self
-            .mappings
-            .remove(&mapping_id)
-            .ok_or(GovernanceError::Ineligible)?;
-        self.retired_mappings.insert(mapping_id);
-        let orphaned = !self.mappings.values().any(|other| other.id == mapping.id);
-        if orphaned {
-            self.contents.remove(&mapping.id);
-        }
-        for grant in self.live.values_mut() {
-            let Some(binding) = grant.ticket.payload.binding else {
-                continue;
-            };
-            if binding.mapping_id == mapping_id || (orphaned && binding.content_id == mapping.id) {
-                grant.retired = true;
-            }
-        }
-        self.dirty = true;
-        Ok(())
     }
 
     /// A receiver may apply any revision from its `issued_at`, which can precede the
     /// issuer's clock by up to one policy lease. Forget a grant only once no such
-    /// revision could reach a receiver that still sees the ticket as active.
+    /// revision could reach a receiver that still sees the ticket as active. That relies
+    /// on a clock that does not step back, so remember what the forgotten grants need.
     fn prune(&mut self, now: i64) {
         let horizon = now.saturating_sub(i64::from(MAX_POLICY_LEASE_SECS));
-        self.live
-            .retain(|_, grant| grant.ticket.payload.expires_at > horizon);
+        self.live.retain(|_, grant| {
+            let ticket = &grant.ticket.payload;
+            let keep = ticket.expires_at > horizon;
+            if !keep {
+                self.pruned_expiry = self.pruned_expiry.max(ticket.expires_at);
+                self.pruned_epoch = self.pruned_epoch.max(ticket.policy_epoch);
+            }
+            keep
+        });
     }
 
+    /// Whether this revision could reach a receiver on which a forgotten grant is active.
+    /// A revision that is current at `now` is dated less than one policy lease earlier,
+    /// so this needs a clock that ran ahead and then stepped back.
+    fn exposes_pruned(&self, revision: &PolicyRevision) -> bool {
+        revision.issued_at < self.pruned_expiry && revision.min_policy_epoch <= self.pruned_epoch
+    }
+
+    /// Extend the given targets to every live grant that the rules deny or that an
+    /// earlier policy revoked.
     fn targets(&self, rules: &mut Rules, revision: &PolicyRevision) {
         if !rules.allow_relay {
             rules.revoked.insert(PolicyTarget::Relaying);
-        }
-        rules.revoked.extend(
-            self.retired_mappings
-                .iter()
-                .copied()
-                .map(PolicyTarget::Mapping),
-        );
-        for (&id, finding) in &self.contents {
-            if rules.max_file_bytes.is_some_and(|max| id.total_bytes > max)
-                || rules
-                    .denied_classes
-                    .iter()
-                    .any(|&class| finding.includes(class))
-            {
-                rules.revoked.insert(PolicyTarget::Content(id));
-            }
-        }
-        for (&id, mapping) in &self.mappings {
-            if rules.denied_sources.contains(&mapping.kind) {
-                rules.revoked.insert(PolicyTarget::Mapping(id));
-            }
         }
         let keys: HashSet<&str> = rules
             .revoked
@@ -387,21 +375,29 @@ impl Directory {
                 _ => None,
             })
             .collect();
-        let tickets: Vec<_> = self
+        // A set, because many grants can share one denied content or mapping. Only the
+        // given targets count as cover, so the result does not depend on iteration order.
+        let expanded: HashSet<PolicyTarget> = self
             .live
             .iter()
-            .filter(|(_, grant)| {
+            .filter_map(|(&id, grant)| {
                 let ticket = &grant.ticket.payload;
                 // Expiry or the epoch floor, which never decreases, already denies these.
-                ticket.expires_at > revision.issued_at
-                    && ticket.policy_epoch >= revision.min_policy_epoch
-                    && grant.retired
-                    && !keys.contains(grant.ticket.key_id.as_str())
-                    && !covered(&rules.revoked, ticket)
+                if ticket.expires_at <= revision.issued_at
+                    || ticket.policy_epoch < revision.min_policy_epoch
+                    || keys.contains(grant.ticket.key_id.as_str())
+                {
+                    return None;
+                }
+                let target = match rules.denial(&grant.enrollment) {
+                    Some((target, _)) => target,
+                    None if grant.retired => PolicyTarget::Ticket(id),
+                    None => return None,
+                };
+                (!covered(&rules.revoked, ticket)).then_some(target)
             })
-            .map(|(&id, _)| PolicyTarget::Ticket(id))
             .collect();
-        rules.revoked.extend(tickets);
+        rules.revoked.extend(expanded);
     }
 
     fn entries(&self, targets: &BTreeSet<PolicyTarget>, full: bool) -> Vec<RevocationEntry> {
@@ -419,10 +415,10 @@ impl Directory {
         }
         let mut entries = Vec::new();
         // Free replaced targets first so a full ledger can rotate bans atomically.
-        for target in self.published.difference(targets) {
+        for target in self.rules.revoked.difference(targets) {
             entries.push(entry(target, PolicyAction::Clear));
         }
-        for target in targets.difference(&self.published) {
+        for target in targets.difference(&self.rules.revoked) {
             entries.push(entry(target, PolicyAction::Revoke));
         }
         entries
@@ -434,8 +430,17 @@ impl Directory {
     ///
     /// [`GovernanceError::Capacity`] means the rules and the affected live grants need
     /// more targets than one policy holds. Endpoints keep the previous policy until its
-    /// lease ends. To recover at once, raise `min_policy_epoch`: that revokes every older
-    /// ticket without spending targets, including tickets the rules would allow.
+    /// lease ends. To recover at once, raise `min_policy_epoch` above the last published
+    /// sequence: that revokes every older ticket, including tickets the rules would allow,
+    /// and live grants then need no targets. [`Rules::revoked`] still counts in full. If it
+    /// does not fit by itself, also omit the withdrawn targets as the host contract on
+    /// [`Directory`] permits.
+    ///
+    /// [`GovernanceError::SnapshotRequired`] means the revision is malformed or expired, or
+    /// is dated before the expiry of a grant that this instance has already forgotten. The
+    /// latter happens only when `now` steps back after running ahead. Raise
+    /// `min_policy_epoch` above the last published sequence, or wait until the clock has
+    /// passed that expiry.
     pub fn publish(
         &mut self,
         rules: Rules,
@@ -485,6 +490,9 @@ impl Directory {
             return Err(GovernanceError::SnapshotRequired);
         }
         self.prune(now);
+        if self.exposes_pruned(&revision) {
+            return Err(GovernanceError::SnapshotRequired);
+        }
         self.targets(&mut rules, &revision);
         if rules.revoked.len() > MAX_REVOKED_TARGETS {
             return Err(GovernanceError::Capacity);
@@ -497,44 +505,51 @@ impl Directory {
         // Clearing a class or peer rule can admit new grants, never resurrect a
         // still-unexpired grant that was invalidated by an earlier snapshot.
         // A temporary clock step-back is not a policy denial; only revocation retires.
-        for grant in self.live.values_mut() {
-            if matches!(
+        // Ask the category rules too: a denied grant that expires by `issued_at` has no
+        // target, but the next revision may be dated earlier.
+        for grant in self.live.values_mut().filter(|grant| !grant.retired) {
+            let revoked = matches!(
                 self.policy
                     .check_revocations(&grant.ticket.payload, &grant.ticket.key_id, now),
                 Err(PolicyError::Revoked { .. })
-            ) {
-                grant.retired = true;
-            }
+            );
+            grant.retired = revoked || rules.denial(&grant.enrollment).is_some();
         }
-        self.published = rules.revoked;
-        self.allow_relay = rules.allow_relay;
+        self.rules = rules;
         self.dirty = false;
         Ok(wire)
     }
 
-    /// Required before any announcement, directory answer or peer selection.
+    /// Required before any announcement, directory answer or peer selection. Applies the
+    /// published rules to the enrollment as given; the host contract on [`Directory`]
+    /// covers a review that changed after the host read it.
     pub fn admit(&self, member: Participant, now: i64) -> Result<(), GovernanceError> {
         if self.dirty {
             return Err(GovernanceError::SnapshotRequired);
         }
-        let mapping = self
-            .mappings
-            .get(&member.binding.mapping_id)
-            .ok_or(GovernanceError::Ineligible)?;
-        if member.app_id == 0 || !member.consent || mapping.id != member.binding.content_id {
+        if member.app_id == 0 || !member.consent {
             return Err(GovernanceError::Ineligible);
         }
-        if mapping.registered_at >= self.policy.last_sequence() {
-            return Err(GovernanceError::SnapshotRequired);
-        }
+        let binding = member.enrollment.binding();
         self.policy.check_member(member.app_id, member.peer, now)?;
-        self.policy.check_binding(member.binding, now)?;
+        if let Some((_, code)) = self.rules.denial(&member.enrollment) {
+            return Err(PolicyError::Revoked {
+                code,
+                reason: "denied by a category rule".into(),
+            }
+            .into());
+        }
+        self.policy.check_binding(binding, now)?;
         Ok(())
     }
 
     /// Both independently authenticated participants must opt in. Persist the
     /// result before returning its encoded bytes to either participant. The host
     /// allocates globally unique ticket/trace IDs and pins approved relay instances.
+    ///
+    /// Both parties pass [`Self::admit`] under the rules in force during this call, not
+    /// those at the time of an earlier selection. They must carry the same enrollment;
+    /// different findings for one binding are [`GovernanceError::ConflictingEvidence`].
     pub fn issue(
         &mut self,
         grant: Grant,
@@ -544,7 +559,8 @@ impl Directory {
     ) -> Result<&SignedTicket, GovernanceError> {
         self.admit(grant.initiator, now)?;
         self.admit(grant.responder, now)?;
-        let payload = grant.payload(now, self.policy.last_sequence(), self.allow_relay)?;
+        let enrollment = grant.initiator.enrollment;
+        let payload = grant.payload(now, self.policy.last_sequence(), self.rules.allow_relay)?;
         if key_id.is_empty() {
             return Err(GovernanceError::Ineligible);
         }
@@ -563,6 +579,7 @@ impl Directory {
         Ok(&slot
             .insert(LiveGrant {
                 ticket,
+                enrollment,
                 retired: false,
             })
             .ticket)

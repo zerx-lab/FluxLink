@@ -180,7 +180,7 @@ impl Network {
         let classification = Classification::inspect(&script, Some("application/x-sh"))?;
         let id = classification.content_id();
         let mut directory = Directory::new(1, 1, 8);
-        let binding = directory.enroll(&Review {
+        let enrollment = Review {
             mapping_id: [41; 16],
             classification,
             status: ContentStatus::Active,
@@ -192,7 +192,9 @@ impl Network {
             visibility: &[SourceVisibility::PublicAnonymous],
             trust: Trust::Verified,
             consent: true,
-        })?;
+        }
+        .validate()?;
+        let binding = enrollment.binding();
         let governance = SigningKey::from_bytes(&[19; 32]);
         let issuer = SigningKey::from_bytes(&[23; 32]);
         let envelope = directory.publish(
@@ -220,7 +222,7 @@ impl Network {
         let member = |peer: PeerId| Participant {
             app_id: 1,
             peer,
-            binding,
+            enrollment,
             consent: true,
         };
         let grant = Grant {

@@ -275,7 +275,6 @@ fn a_declared_type_is_matched_by_meaning_and_never_overrides_the_bytes() -> Test
 
 #[test]
 fn no_protocol_can_enroll_with_a_false_length_or_weak_trust() -> TestResult {
-    let mut host = Community::new()?;
     let finding = Classification::inspect(EXE, None)?;
     let id = finding.content_id();
     let resources = |total_bytes: u64| {
@@ -311,7 +310,7 @@ fn no_protocol_can_enroll_with_a_false_length_or_weak_trust() -> TestResult {
     for total_bytes in [0, 1, id.total_bytes + 1, u64::MAX] {
         for resource in resources(total_bytes) {
             assert!(matches!(
-                host.directory.enroll(&review(2, finding, &resource)),
+                review(2, finding, &resource).validate(),
                 Err(GovernanceError::ConflictingEvidence)
             ));
         }
@@ -323,15 +322,15 @@ fn no_protocol_can_enroll_with_a_false_length_or_weak_trust() -> TestResult {
             Trust::Unverified,
         ] {
             assert!(matches!(
-                host.directory.enroll(&Review {
+                Review {
                     trust,
                     ..review(mapping, finding, &resource)
-                }),
+                }
+                .validate(),
                 Err(GovernanceError::Ineligible)
             ));
         }
-        host.directory
-            .enroll(&review(mapping, finding, &resource))?;
+        review(mapping, finding, &resource).validate()?;
     }
     for (digest, conflicting) in [(vec![9; 32], true), (vec![9; 31], false), (vec![], false)] {
         let resource = ResourceKey::StrongDigest {
@@ -339,7 +338,7 @@ fn no_protocol_can_enroll_with_a_false_length_or_weak_trust() -> TestResult {
             digest,
             total_bytes: id.total_bytes,
         };
-        match host.directory.enroll(&review(20, finding, &resource)) {
+        match review(20, finding, &resource).validate() {
             Err(GovernanceError::ConflictingEvidence) => assert!(conflicting),
             Err(GovernanceError::Ineligible) => assert!(!conflicting),
             other => return Err(format!("unexpected enrollment: {other:?}").into()),
@@ -351,26 +350,23 @@ fn no_protocol_can_enroll_with_a_false_length_or_weak_trust() -> TestResult {
 #[test]
 fn a_content_takedown_follows_the_bytes_to_a_new_mapping_and_protocol() -> TestResult {
     let mut host = Community::new()?;
-    let id = host.original.content_id;
-    let takedown = || Rules {
-        revoked: [PolicyTarget::Content(id)].into(),
-        ..Rules::default()
-    };
-    host.publish(1, takedown())?;
-    host.directory.retire_mapping(host.original.mapping_id)?;
-    host.publish(2, takedown())?;
-    // The publisher returns under a new ID, a new protocol and a harmless-looking review.
-    let returned = host.directory.enroll(&review(
-        2,
-        Classification::reviewed(id, &[FileClass::Data])?,
-        &ResourceKey::Ed2k {
-            ed2k_md4: [4; 16],
-            file_size: id.total_bytes,
+    let id = host.original.binding().content_id;
+    let receiver = host.publish(
+        1,
+        Rules {
+            revoked: [PolicyTarget::Content(id)].into(),
+            ..Rules::default()
         },
-    ))?;
-    let receiver = host.publish(3, takedown())?;
+    )?;
+    // The publisher returns under a new ID, a new protocol and a harmless-looking review.
+    let resource = ResourceKey::Ed2k {
+        ed2k_md4: [4; 16],
+        file_size: id.total_bytes,
+    };
+    let harmless = Classification::reviewed(id, &[FileClass::Data])?;
+    let returned = review(2, harmless, &resource).validate()?;
     assert!(matches!(
-        receiver.check_binding(returned, NOW),
+        receiver.check_binding(returned.binding(), NOW),
         Err(PolicyError::Revoked {
             code: AppErrorCode::ContentRevoked,
             ..
@@ -379,39 +375,6 @@ fn a_content_takedown_follows_the_bytes_to_a_new_mapping_and_protocol() -> TestR
     assert!(matches!(
         host.issue(grant(returned, 1, Route::Direct)),
         Err(GovernanceError::Policy(PolicyError::Revoked { .. }))
-    ));
-    Ok(())
-}
-
-#[test]
-fn churning_mappings_cannot_push_out_an_old_tombstone() -> TestResult {
-    let mut host = Community::new()?;
-    let finding = Classification::inspect(EXE, None)?;
-    let resource = http("https://b.example/app", finding.content_id());
-    let churn = |id: u128| Review {
-        mapping_id: id.to_be_bytes(),
-        ..review(1, finding, &resource)
-    };
-    host.directory.retire_mapping(host.original.mapping_id)?;
-    let mut enrolled = 1_u128;
-    let refused = loop {
-        match host.directory.enroll(&churn(enrolled)) {
-            Ok(binding) => host.directory.retire_mapping(binding.mapping_id)?,
-            Err(error) => break error,
-        }
-        enrolled += 1;
-        assert!(enrolled <= 16_384, "tombstones are not bounded");
-    };
-    assert!(matches!(refused, GovernanceError::Capacity));
-    assert!(matches!(
-        host.directory.enroll(&review(1, finding, &resource)),
-        Err(GovernanceError::Duplicate)
-    ));
-    // Every tombstone still fits in one policy next to relaying-off and other bans.
-    let receiver = host.publish(1, app_bans(8_191))?;
-    assert!(matches!(
-        receiver.check_binding(host.original, NOW),
-        Err(PolicyError::Revoked { .. })
     ));
     Ok(())
 }

@@ -54,13 +54,11 @@ impl Offer<'_> {
         if self.available_bytes.len() > MAX_SPANS || self.upload_bytes_per_sec == 0 {
             return None;
         }
+        let content = self.participant.enrollment.binding().content_id;
         let mut end = 0;
         let mut useful = 0_u64;
         for span in self.available_bytes {
-            if span.start < end
-                || span.is_empty()
-                || span.end > self.participant.binding.content_id.total_bytes
-            {
+            if span.start < end || span.is_empty() || span.end > content.total_bytes {
                 return None;
             }
             end = span.end;
@@ -104,7 +102,7 @@ impl Directory {
         let local = request.requester;
         self.admit(local, now)?;
         if request.wanted_bytes.is_empty()
-            || request.wanted_bytes.end > local.binding.content_id.total_bytes
+            || request.wanted_bytes.end > local.enrollment.binding().content_id.total_bytes
         {
             return Err(GovernanceError::Ineligible);
         }
@@ -116,7 +114,7 @@ impl Directory {
         for offer in offers {
             let peer = offer.participant;
             if peer.peer == local.peer
-                || peer.binding != local.binding
+                || peer.enrollment != local.enrollment
                 || peer.app_id != local.app_id
                 || offer.expires_at <= now
                 || self.admit(peer, now).is_err()

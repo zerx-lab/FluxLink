@@ -6,12 +6,12 @@ use fluxlink_proto::control::{
     PolicyTarget, ResourceKey,
 };
 use fluxlink_proto::governance::{
-    Classification, Connectivity, Directory, FileClass, GovernanceError, Grant, Offer, Participant,
-    Review, Route, Rules, Selection, SourceKind,
+    Classification, Connectivity, Directory, Enrollment, FileClass, GovernanceError, Grant, Offer,
+    Participant, Review, Route, Rules, Selection, SourceKind,
 };
 use fluxlink_proto::revocation::{PolicyError, PolicyState};
 use fluxlink_proto::ticket::{
-    AuditTraceId, ContentBinding, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
+    AuditTraceId, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
 };
 
 #[path = "governance/adversarial.rs"]
@@ -41,19 +41,19 @@ fn review(id: u8, classification: Classification, resource: &ResourceKey) -> Rev
     }
 }
 
-fn member(binding: ContentBinding, id: u8) -> Participant {
+fn member(enrollment: Enrollment, id: u8) -> Participant {
     Participant {
         app_id: 1,
         peer: PeerId([id; 32]),
-        binding,
+        enrollment,
         consent: true,
     }
 }
 
-fn grant(binding: ContentBinding, id: u8, route: Route) -> Grant {
+fn grant(enrollment: Enrollment, id: u8, route: Route) -> Grant {
     Grant {
-        initiator: member(binding, 1),
-        responder: member(binding, 2),
+        initiator: member(enrollment, 1),
+        responder: member(enrollment, 2),
         ticket_id: TicketId([id; 16]),
         audit_trace_id: AuditTraceId([id; 16]),
         lifetime_secs: 120,
@@ -66,20 +66,16 @@ fn grant(binding: ContentBinding, id: u8, route: Route) -> Grant {
 struct Community {
     directory: Directory,
     key: SigningKey,
-    original: ContentBinding,
+    original: Enrollment,
 }
 
 impl Community {
     fn new() -> Result<Self, GovernanceError> {
-        let mut directory = Directory::new(1, 1, 16);
         let finding = Classification::inspect(EXE, None)?;
-        let original = directory.enroll(&review(
-            1,
-            finding,
-            &http("https://a.example/app.exe", finding.content_id()),
-        ))?;
+        let resource = http("https://a.example/app.exe", finding.content_id());
+        let original = review(1, finding, &resource).validate()?;
         Ok(Self {
-            directory,
+            directory: Directory::new(1, 1, 16),
             key: SigningKey::from_bytes(&[42; 32]),
             original,
         })
@@ -121,106 +117,119 @@ fn class_ban_follows_bytes_across_names_and_protocols_but_source_ban_is_local()
     let mut host = Community::new()?;
     let finding = Classification::inspect(EXE, Some("application/octet-stream"))?;
     let id = finding.content_id();
-    let renamed = host.directory.enroll(&review(
-        2,
-        finding,
-        &http("https://b.example/photo.jpg", id),
-    ))?;
-    let ftp = host.directory.enroll(&review(
-        3,
-        finding,
-        &ResourceKey::FtpUrl {
-            normalized_url: "ftp://c.example/book.pdf".into(),
-            total_bytes: id.total_bytes,
-            mdtm: None,
-        },
-    ))?;
+    let photo = http("https://b.example/photo.jpg", id);
+    let renamed = review(2, finding, &photo).validate()?;
+    let book = ResourceKey::FtpUrl {
+        normalized_url: "ftp://c.example/book.pdf".into(),
+        total_bytes: id.total_bytes,
+        mdtm: None,
+    };
+    let ftp = review(3, finding, &book).validate()?;
+    host.publish(1, Rules::default())?;
+    let from_ftp = host.issue(grant(ftp, 5, Route::Direct))?;
     let frozen = host.publish(
-        1,
+        2,
         Rules {
             denied_sources: [SourceKind::Ftp].into(),
             ..Rules::default()
         },
     )?;
     assert!(matches!(
-        frozen.check_binding(ftp, NOW),
+        frozen.check_binding(ftp.binding(), NOW),
         Err(PolicyError::Revoked {
             code: AppErrorCode::MappingRevoked,
             ..
         })
     ));
-    assert!(host.issue(grant(ftp, 1, Route::Direct)).is_err());
-    for binding in [host.original, renamed] {
-        frozen.check_binding(binding, NOW)?;
-        host.directory.admit(member(binding, 1), NOW)?;
+    assert!(frozen.check_ticket(&from_ftp, NOW).is_err());
+    assert!(matches!(
+        host.issue(grant(ftp, 1, Route::Direct)),
+        Err(GovernanceError::Policy(PolicyError::Revoked {
+            code: AppErrorCode::MappingRevoked,
+            ..
+        }))
+    ));
+    for enrollment in [host.original, renamed] {
+        frozen.check_binding(enrollment.binding(), NOW)?;
+        host.directory.admit(member(enrollment, 1), NOW)?;
     }
     let old = host.issue(grant(renamed, 2, Route::Direct))?;
     frozen.check_ticket(&old, NOW)?;
 
     let banned = host.publish(
-        2,
+        3,
         Rules {
             denied_classes: [FileClass::Executable].into(),
             ..Rules::default()
         },
     )?;
-    for binding in [host.original, renamed, ftp] {
+    for enrollment in [host.original, renamed, ftp] {
         assert!(matches!(
-            banned.check_binding(binding, NOW),
+            banned.check_binding(enrollment.binding(), NOW),
             Err(PolicyError::Revoked {
                 code: AppErrorCode::ContentRevoked,
                 ..
             })
         ));
-        assert!(host.issue(grant(binding, 3, Route::Direct)).is_err());
+        assert!(host.issue(grant(enrollment, 3, Route::Direct)).is_err());
     }
     assert!(matches!(
         banned.check_ticket(&old, NOW),
         Err(PolicyError::Revoked { .. })
     ));
-    let cleared = host.publish(3, Rules::default())?;
-    assert!(old.payload.is_active_at(NOW));
-    assert!(matches!(
-        cleared.check_ticket(&old, NOW),
-        Err(PolicyError::Revoked { .. })
-    ));
+    let cleared = host.publish(4, Rules::default())?;
+    for ticket in [&old, &from_ftp] {
+        assert!(ticket.payload.is_active_at(NOW));
+        assert!(matches!(
+            cleared.check_ticket(ticket, NOW),
+            Err(PolicyError::Revoked { .. })
+        ));
+    }
     let fresh = host.issue(grant(renamed, 4, Route::Direct))?;
     cleared.check_ticket(&fresh, NOW)?;
     Ok(())
 }
 
 #[test]
-fn new_mapping_waits_for_policy_without_stopping_approved_downloads()
+fn a_changed_classification_is_enforced_for_old_and_new_reads()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
     host.publish(1, Rules::default())?;
-    let id = host.original.content_id;
-    let mirror = host.directory.enroll(&review(
-        9,
-        Classification::inspect(EXE, None)?,
-        &http("https://b.example/other", id),
-    ))?;
-    assert!(matches!(
-        host.directory.admit(member(mirror, 1), NOW),
-        Err(GovernanceError::SnapshotRequired)
-    ));
+    let id = host.original.binding().content_id;
+    let other = http("https://b.example/other", id);
+    let mirror = review(9, Classification::inspect(EXE, None)?, &other).validate()?;
+    host.directory.admit(member(mirror, 1), NOW)?;
     let old = host.issue(grant(host.original, 1, Route::Direct))?;
     let next = host.publish(2, Rules::default())?;
     next.check_ticket(&old, NOW)?;
-    host.directory.admit(member(mirror, 1), NOW)?;
-    host.directory.reclassify(Classification::reviewed(
-        id,
-        &[FileClass::Executable, FileClass::Installer],
-    )?)?;
+
+    let changed = Classification::reviewed(id, &[FileClass::Executable, FileClass::Document])?;
+    let reread = review(9, changed, &other).validate()?;
+    // The rule cannot know that the earlier reads are outdated, so the host lists the content.
     let blocked = host.publish(
         3,
         Rules {
-            denied_classes: [FileClass::Installer].into(),
+            denied_classes: [FileClass::Document].into(),
+            revoked: [PolicyTarget::Content(id)].into(),
             ..Rules::default()
         },
     )?;
     assert!(blocked.check_ticket(&old, NOW).is_err());
-    assert!(host.directory.admit(member(mirror, 1), NOW).is_err());
+    for enrollment in [host.original, mirror, reread] {
+        assert!(host.directory.admit(member(enrollment, 1), NOW).is_err());
+        assert!(host.issue(grant(enrollment, 2, Route::Direct)).is_err());
+    }
+    // Once no earlier read remains, the rule alone denies the current classification.
+    let settled = host.publish(
+        4,
+        Rules {
+            denied_classes: [FileClass::Document].into(),
+            ..Rules::default()
+        },
+    )?;
+    assert!(settled.check_ticket(&old, NOW).is_err());
+    assert!(host.directory.admit(member(reread, 1), NOW).is_err());
+    assert!(host.issue(grant(reread, 2, Route::Direct)).is_err());
     Ok(())
 }
 
@@ -236,7 +245,7 @@ fn enrollment_requires_consistent_independent_public_evidence()
         Err(GovernanceError::ConflictingEvidence)
     ));
     let mut host = Community::new()?;
-    let id = host.original.content_id;
+    let id = host.original.binding().content_id;
     let source = http("https://b.example/app.bin", id);
     let finding = Classification::inspect(EXE, None)?;
     let valid = review(2, finding, &source);
@@ -262,21 +271,20 @@ fn enrollment_requires_consistent_independent_public_evidence()
             ..valid
         },
     ] {
-        assert!(matches!(
-            host.directory.enroll(&invalid),
-            Err(GovernanceError::Ineligible)
-        ));
+        let result = invalid.validate();
+        assert!(matches!(result, Err(GovernanceError::Ineligible)));
     }
+    // Both parties must carry the same finding for the content.
+    let enrollment = valid.validate()?;
     let conflicting = Classification::reviewed(id, &[FileClass::Image])?;
+    host.publish(1, Rules::default())?;
+    let mut request = grant(enrollment, 1, Route::Direct);
+    request.responder.enrollment = review(2, conflicting, &source).validate()?;
     assert!(matches!(
-        host.directory.enroll(&review(2, conflicting, &source)),
+        host.issue(request),
         Err(GovernanceError::ConflictingEvidence)
     ));
-    host.directory.enroll(&valid)?;
-    assert!(matches!(
-        host.directory.enroll(&valid),
-        Err(GovernanceError::Duplicate)
-    ));
+    host.issue(grant(enrollment, 1, Route::Direct))?;
     Ok(())
 }
 
@@ -299,13 +307,9 @@ fn nested_payload_requires_review_and_remains_subject_to_class_bans()
     let nested = Classification::reviewed(id, &[FileClass::Archive, FileClass::Script])?;
     let mut host = Community::new()?;
     host.publish(1, Rules::default())?;
-    let binding =
-        host.directory
-            .enroll(&review(2, nested, &http("https://a.example/data.zip", id)))?;
-    assert!(matches!(
-        host.directory.admit(member(binding, 1), NOW),
-        Err(GovernanceError::SnapshotRequired)
-    ));
+    let resource = http("https://a.example/data.zip", id);
+    let enrollment = review(2, nested, &resource).validate()?;
+    host.issue(grant(enrollment, 1, Route::Direct))?;
     let policy = host.publish(
         2,
         Rules {
@@ -314,10 +318,11 @@ fn nested_payload_requires_review_and_remains_subject_to_class_bans()
         },
     )?;
     assert!(matches!(
-        policy.check_binding(binding, NOW),
+        policy.check_binding(enrollment.binding(), NOW),
         Err(PolicyError::Revoked { .. })
     ));
-    policy.check_binding(host.original, NOW)?;
+    assert!(host.directory.admit(member(enrollment, 1), NOW).is_err());
+    policy.check_binding(host.original.binding(), NOW)?;
     Ok(())
 }
 
@@ -599,7 +604,7 @@ fn delta_publication_applies_relative_to_base_sequence() -> Result<(), Box<dyn s
 #[test]
 fn clock_step_back_does_not_retire_a_healthy_grant() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
+    let enrollment = host.original;
     let key = host.key.verifying_key();
     let revision = |sequence, issued_at, expires_at| PolicyRevision {
         sequence,
@@ -619,7 +624,7 @@ fn clock_step_back_does_not_retire_a_healthy_grant() -> Result<(), Box<dyn std::
     receiver.apply_verified_envelope(PolicyEnvelope::decode(&wire)?, &key, 1_000)?;
     let ticket = {
         let signed = host.directory.issue(
-            grant(binding, 1, Route::Direct),
+            grant(enrollment, 1, Route::Direct),
             "issuer".into(),
             &host.key,
             1_010,
@@ -667,12 +672,9 @@ fn rollback_does_not_hide_a_temporary_ban() -> Result<(), Box<dyn std::error::Er
         NOW + 10,
     )?;
     let ticket = SignedTicket::decode(&ticket.encode())?;
-    let mut ban = Rules::default();
-    ban.revoked
-        .insert(PolicyTarget::Mapping(host.original.mapping_id));
-    host.publish(2, ban)?;
+    host.publish(2, mapping_ban(host.original))?;
     let receiver = host.publish(3, Rules::default())?;
-    receiver.check_binding(host.original, NOW + 11)?;
+    receiver.check_binding(host.original.binding(), NOW + 11)?;
     assert!(matches!(
         receiver.check_ticket(&ticket, NOW + 11),
         Err(PolicyError::Revoked { .. })
@@ -688,10 +690,7 @@ fn backdated_snapshot_keeps_retired_grants_revoked_until_they_expire_everywhere(
     host.publish(1, Rules::default())?;
     let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
     let expiry = ticket.payload.expires_at;
-    let mut ban = Rules::default();
-    ban.revoked
-        .insert(PolicyTarget::Mapping(host.original.mapping_id));
-    host.publish(2, ban)?;
+    host.publish(2, mapping_ban(host.original))?;
 
     // The issuer is already past the ticket's expiry, but dates the lifted ban
     // earlier to tolerate receivers whose clocks run behind.
@@ -712,7 +711,7 @@ fn backdated_snapshot_keeps_retired_grants_revoked_until_they_expire_everywhere(
     let slow = expiry.saturating_sub(5);
     let mut receiver = PolicyState::new(1, 1);
     receiver.apply_verified_envelope(PolicyEnvelope::decode(&wire)?, &key, slow)?;
-    receiver.check_binding(host.original, slow)?;
+    receiver.check_binding(host.original.binding(), slow)?;
     assert!(matches!(
         receiver.check_ticket(&ticket, slow),
         Err(PolicyError::Revoked { .. })
@@ -793,11 +792,11 @@ fn a_full_ledger_does_not_forget_grants_a_backdated_snapshot_must_cover()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
     host.publish(1, Rules::default())?;
-    let binding = host.original;
+    let enrollment = host.original;
     let mut expiry = NOW;
     for id in 1..=16 {
         expiry = host
-            .issue(grant(binding, id, Route::Direct))?
+            .issue(grant(enrollment, id, Route::Direct))?
             .payload
             .expires_at;
     }
@@ -819,7 +818,7 @@ fn a_full_ledger_does_not_forget_grants_a_backdated_snapshot_must_cover()
             now,
         )?;
         let issued = host.directory.issue(
-            grant(binding, 17, Route::Direct),
+            grant(enrollment, 17, Route::Direct),
             "issuer".into(),
             &host.key,
             now,
@@ -932,6 +931,13 @@ fn turning_relaying_off_takes_one_target_for_any_number_of_grants()
     Ok(())
 }
 
+fn mapping_ban(enrollment: Enrollment) -> Rules {
+    Rules {
+        revoked: [PolicyTarget::Mapping(enrollment.binding().mapping_id)].into(),
+        ..Rules::default()
+    }
+}
+
 fn app_bans(count: u32) -> Rules {
     Rules {
         revoked: (0..count)
@@ -947,11 +953,12 @@ fn retired_grants_do_not_spend_the_target_budget_while_their_mapping_is_banned()
     let mut host = Community::new()?;
     host.publish(1, Rules::default())?;
     let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
-    host.directory.retire_mapping(host.original.mapping_id)?;
-    // Relaying-off and the mapping tombstone take the last two slots, on the first ban
-    // and on its renewal.
+    // Relaying-off and the mapping take the last two slots, on the first ban and on its
+    // renewal.
     for sequence in [2, 3] {
-        let receiver = host.publish(sequence, app_bans(16_382))?;
+        let mut rules = app_bans(16_382);
+        rules.revoked.extend(mapping_ban(host.original).revoked);
+        let receiver = host.publish(sequence, rules)?;
         assert!(matches!(
             receiver.check_ticket(&ticket, NOW),
             Err(PolicyError::Revoked {
@@ -999,8 +1006,7 @@ fn retirement_delta_and_snapshot_block_binding_without_ticket()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
     let mut receiver = host.publish(1, Rules::default())?;
-    receiver.check_binding(host.original, NOW)?;
-    host.directory.retire_mapping(host.original.mapping_id)?;
+    receiver.check_binding(host.original.binding(), NOW)?;
     let revision = PolicyRevision {
         sequence: 2,
         base_sequence: Some(1),
@@ -1009,7 +1015,7 @@ fn retirement_delta_and_snapshot_block_binding_without_ticket()
         expires_at: EXPIRY,
     };
     let wire = host.directory.publish_delta(
-        Rules::default(),
+        mapping_ban(host.original),
         revision,
         "policy".into(),
         &host.key,
@@ -1020,9 +1026,9 @@ fn retirement_delta_and_snapshot_block_binding_without_ticket()
         &host.key.verifying_key(),
         NOW,
     )?;
-    for state in [receiver, host.publish(3, Rules::default())?] {
+    for state in [receiver, host.publish(3, mapping_ban(host.original))?] {
         assert!(matches!(
-            state.check_binding(host.original, NOW),
+            state.check_binding(host.original.binding(), NOW),
             Err(PolicyError::Revoked {
                 code: AppErrorCode::MappingRevoked,
                 ..
@@ -1033,50 +1039,396 @@ fn retirement_delta_and_snapshot_block_binding_without_ticket()
 }
 
 #[test]
-fn retiring_a_mapping_withdraws_it_and_revokes_its_live_grants()
+fn a_revoked_mapping_blocks_admission_and_issuance_but_not_a_mirror()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
+    let enrollment = host.original;
     host.publish(1, Rules::default())?;
-    let ticket = host.issue(grant(binding, 1, Route::Direct))?;
+    let ticket = host.issue(grant(enrollment, 1, Route::Direct))?;
     host.publish(2, Rules::default())?
         .check_ticket(&ticket, NOW)?;
-    host.directory.retire_mapping(binding.mapping_id)?;
-    for (data, url) in [
-        (EXE, "https://a.example/app.exe"),
-        (b"%PDF-1.7", "https://b.example/doc"),
-    ] {
-        let finding = Classification::inspect(data, None)?;
-        assert!(matches!(
-            host.directory
-                .enroll(&review(1, finding, &http(url, finding.content_id()))),
-            Err(GovernanceError::Duplicate)
-        ));
-    }
-    assert!(matches!(
-        host.directory.retire_mapping(binding.mapping_id),
-        Err(GovernanceError::Ineligible)
-    ));
-    assert!(matches!(
-        host.directory.admit(member(binding, 1), NOW),
-        Err(GovernanceError::SnapshotRequired)
-    ));
-    let id = binding.content_id;
-    let replacement = host.directory.enroll(&review(
-        2,
-        Classification::reviewed(id, &[FileClass::Image])?,
-        &http("https://b.example/replacement", id),
-    ))?;
-    assert_eq!(replacement.content_id, id);
-    let retired = host.publish(3, Rules::default())?;
+    let retired = host.publish(3, mapping_ban(enrollment))?;
     assert!(matches!(
         retired.check_ticket(&ticket, NOW),
         Err(PolicyError::Revoked { .. })
     ));
+    for refused in [
+        host.directory.admit(member(enrollment, 1), NOW),
+        host.issue(grant(enrollment, 2, Route::Direct)).map(drop),
+    ] {
+        assert!(matches!(
+            refused,
+            Err(GovernanceError::Policy(PolicyError::Revoked {
+                code: AppErrorCode::MappingRevoked,
+                ..
+            }))
+        ));
+    }
+    let id = enrollment.binding().content_id;
+    let resource = http("https://b.example/replacement", id);
+    let replacement = review(2, enrollment.classification(), &resource).validate()?;
+    assert_eq!(replacement.binding().content_id, id);
+    let fresh = host.issue(grant(replacement, 3, Route::Direct))?;
+    retired.check_ticket(&fresh, NOW)?;
+    Ok(())
+}
+
+#[test]
+fn a_category_ban_revokes_exactly_the_affected_grants_and_lifting_it_revives_none()
+-> Result<(), Box<dyn std::error::Error>> {
+    let content = |id: u8, total_bytes| ContentId {
+        blake3_root_hash: [id; 32],
+        total_bytes,
+    };
+    let (large, small) = (content(7, 4096), content(8, 64));
+    let image = Classification::reviewed(small, &[FileClass::Image])?;
+    let ftp = ResourceKey::FtpUrl {
+        normalized_url: "ftp://c.example/photo".into(),
+        total_bytes: small.total_bytes,
+        mdtm: None,
+    };
+    let enrollments = [
+        Community::new()?.original,
+        review(
+            2,
+            Classification::reviewed(large, &[FileClass::Data])?,
+            &http("https://b.example/data", large),
+        )
+        .validate()?,
+        review(3, image, &ftp).validate()?,
+        // The same content as the FTP mapping, from a source that stays allowed.
+        review(4, image, &http("https://b.example/photo", small)).validate()?,
+    ];
+    let class = Rules {
+        denied_classes: [FileClass::Executable].into(),
+        ..Rules::default()
+    };
+    let size = Rules {
+        max_file_bytes: Some(4095),
+        ..Rules::default()
+    };
+    let source = Rules {
+        denied_sources: [SourceKind::Ftp].into(),
+        ..Rules::default()
+    };
+    for (affected, rules) in [class, size, source].into_iter().enumerate() {
+        let mut host = Community::new()?;
+        host.publish(1, Rules::default())?;
+        let mut tickets = Vec::new();
+        for (id, enrollment) in (1..).zip(enrollments) {
+            tickets.push(host.issue(grant(enrollment, id, Route::Direct))?);
+        }
+        let banned = host.publish(2, rules)?;
+        for (at, enrollment) in enrollments.into_iter().enumerate() {
+            let admitted = host.directory.admit(member(enrollment, 1), NOW);
+            assert_eq!(admitted.is_ok(), at != affected, "{at} under {affected}");
+        }
+        let lifted = host.publish(3, Rules::default())?;
+        for receiver in [banned, lifted] {
+            for (at, ticket) in tickets.iter().enumerate() {
+                let checked = receiver.check_ticket(ticket, NOW);
+                assert_eq!(checked.is_ok(), at != affected, "{at} under {affected}");
+            }
+        }
+        for (id, enrollment) in (11..).zip(enrollments) {
+            host.issue(grant(enrollment, id, Route::Direct))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn lifting_a_class_ban_does_not_revive_grants_for_receivers_running_behind()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
+    let expiry = ticket.payload.expires_at;
+    let ban = Rules {
+        denied_classes: [FileClass::Executable].into(),
+        ..Rules::default()
+    };
+    // The ban has no target for a ticket that expires when it takes effect, but the next
+    // revision is dated earlier and can still meet the ticket alive.
+    let mut wire = None;
+    for (sequence, issued_at, rules) in [
+        (2, expiry, ban),
+        (3, expiry.saturating_sub(10), Rules::default()),
+    ] {
+        wire = Some(host.directory.publish(
+            rules,
+            PolicyRevision {
+                sequence,
+                base_sequence: None,
+                min_policy_epoch: 1,
+                issued_at,
+                expires_at: issued_at.saturating_add(40),
+            },
+            "policy".into(),
+            &host.key,
+            expiry.saturating_add(1),
+        )?);
+    }
+    let slow = expiry.saturating_sub(5);
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(
+        PolicyEnvelope::decode(&wire.ok_or("no policy")?)?,
+        &host.key.verifying_key(),
+        slow,
+    )?;
     assert!(matches!(
-        host.directory.admit(member(binding, 1), NOW),
-        Err(GovernanceError::Ineligible)
+        receiver.check_ticket(&ticket, slow),
+        Err(PolicyError::Revoked { .. })
     ));
+    Ok(())
+}
+
+/// A distinct mapping of a distinct content for each `id`.
+fn numbered(id: u128) -> Result<Enrollment, GovernanceError> {
+    let content = ContentId {
+        blake3_root_hash: *blake3::hash(&id.to_be_bytes()).as_bytes(),
+        total_bytes: 16,
+    };
+    let finding = Classification::reviewed(content, &[FileClass::Data])?;
+    Review {
+        mapping_id: id.to_be_bytes(),
+        ..review(1, finding, &http("https://a.example/data", content))
+    }
+    .validate()
+}
+
+/// Publish a snapshot with the longest lease, dated 5 seconds back for slow receivers.
+fn publish_at(
+    host: &mut Community,
+    now: i64,
+    sequence: u64,
+    min_policy_epoch: u64,
+    rules: Rules,
+) -> Result<PolicyEnvelope, GovernanceError> {
+    let wire = host.directory.publish(
+        rules,
+        PolicyRevision {
+            sequence,
+            base_sequence: None,
+            min_policy_epoch,
+            issued_at: now.saturating_sub(5),
+            expires_at: now.saturating_add(55),
+        },
+        "policy".into(),
+        &host.key,
+        now,
+    )?;
+    Ok(PolicyEnvelope::decode(&wire)?)
+}
+
+fn data_ban() -> Rules {
+    Rules {
+        denied_classes: [FileClass::Data].into(),
+        ..Rules::default()
+    }
+}
+
+#[test]
+fn usable_mappings_are_unlimited_and_a_ban_beyond_the_budget_recovers_by_epoch()
+-> Result<(), Box<dyn std::error::Error>> {
+    const MAPPINGS: u128 = 20_001;
+    let mut host = Community::new()?;
+    host.directory = Directory::new(1, 1, usize::try_from(MAPPINGS + 1)?);
+    host.publish(1, Rules::default())?;
+    for id in 1..=MAPPINGS {
+        let enrollment = numbered(id)?;
+        host.directory.admit(member(enrollment, 1), NOW)?;
+        let request = Grant {
+            ticket_id: TicketId(id.to_be_bytes()),
+            ..grant(enrollment, 1, Route::Direct)
+        };
+        host.directory
+            .issue(request, "issuer".into(), &host.key, NOW)?;
+    }
+    // Healthy grants need no targets; only relaying-off is listed.
+    let healthy = publish_at(&mut host, NOW, 2, 1, Rules::default())?;
+    assert_eq!(healthy.entries.len(), 1);
+    // Every live grant has its own content, more than one policy can name.
+    assert!(matches!(
+        publish_at(&mut host, NOW, 3, 1, data_ban()),
+        Err(GovernanceError::Capacity)
+    ));
+    assert!(matches!(
+        host.directory.admit(member(host.original, 1), NOW),
+        Err(GovernanceError::SnapshotRequired)
+    ));
+    // The same ban fits next to a target that already covers all those grants.
+    for (sequence, cover) in [
+        (3, PolicyTarget::GlobalKillSwitch),
+        (4, PolicyTarget::AppId(1)),
+        (5, PolicyTarget::Peer(PeerId([2; 32]))),
+    ] {
+        let mut rules = data_ban();
+        rules.revoked.insert(cover);
+        let policy = publish_at(&mut host, NOW, sequence, 1, rules)?;
+        assert_eq!(policy.entries.len(), 2);
+    }
+    // Without the cover, each of those grants needs a target of its own again.
+    assert!(matches!(
+        publish_at(&mut host, NOW, 6, 1, Rules::default()),
+        Err(GovernanceError::Capacity)
+    ));
+    let recovered = publish_at(&mut host, NOW, 6, 6, data_ban())?;
+    assert_eq!(recovered.entries.len(), 1);
+    let fresh = Grant {
+        ticket_id: TicketId([0xff; 16]),
+        ..grant(host.original, 1, Route::Direct)
+    };
+    host.issue(fresh)?;
+    Ok(())
+}
+
+#[test]
+fn admitted_mappings_without_grants_cost_no_targets() -> Result<(), Box<dyn std::error::Error>> {
+    for mappings in [0, 1, 20_001] {
+        let mut host = Community::new()?;
+        host.publish(1, Rules::default())?;
+        for id in 1..=mappings {
+            host.directory.admit(member(numbered(id)?, 1), NOW)?;
+        }
+        let policy = publish_at(&mut host, NOW, 2, 1, data_ban())?;
+        assert_eq!(policy.entries.len(), 1);
+        let denied = member(numbered(1)?, 1);
+        assert!(host.directory.admit(denied, NOW).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn lifting_a_class_ban_by_delta_keeps_the_old_ticket_refused()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The second ban is also covered by a broader target, which is lifted with it.
+    for cover in [None, Some(PolicyTarget::AppId(1))] {
+        let mut host = Community::new()?;
+        let mut receiver = host.publish(1, Rules::default())?;
+        let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
+        receiver.check_ticket(&ticket, NOW)?;
+        let ban = Rules {
+            denied_classes: [FileClass::Executable].into(),
+            revoked: cover.into_iter().collect(),
+            ..Rules::default()
+        };
+        for (base, rules) in [(1_u64, ban), (2, Rules::default())] {
+            let wire = host.directory.publish_delta(
+                rules,
+                PolicyRevision {
+                    sequence: base.saturating_add(1),
+                    base_sequence: Some(base),
+                    min_policy_epoch: 1,
+                    issued_at: NOW,
+                    expires_at: EXPIRY,
+                },
+                "policy".into(),
+                &host.key,
+                NOW,
+            )?;
+            let envelope = PolicyEnvelope::decode(&wire)?;
+            receiver.apply_verified_envelope(envelope, &host.key.verifying_key(), NOW)?;
+            assert!(matches!(
+                receiver.check_ticket(&ticket, NOW),
+                Err(PolicyError::Revoked { .. })
+            ));
+        }
+        receiver.check_binding(host.original.binding(), NOW)?;
+        let fresh = host.issue(grant(host.original, 2, Route::Direct))?;
+        receiver.check_ticket(&fresh, NOW)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_clock_that_ran_ahead_cannot_make_a_ban_miss_forgotten_grants()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
+    let ban = || Rules {
+        denied_classes: [FileClass::Executable].into(),
+        ..Rules::default()
+    };
+    // Far enough ahead to forget the grant, which is still valid once the clock returns.
+    let ahead = ticket.payload.expires_at.saturating_add(60);
+    publish_at(&mut host, ahead, 2, 1, Rules::default())?;
+    let now = NOW + 10;
+    for rules in [ban(), Rules::default()] {
+        assert!(matches!(
+            publish_at(&mut host, now, 3, 1, rules),
+            Err(GovernanceError::SnapshotRequired)
+        ));
+    }
+    let envelope = publish_at(&mut host, now, 3, 3, ban())?;
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(envelope, &host.key.verifying_key(), now)?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, now),
+        Err(PolicyError::Revoked { .. })
+    ));
+    // The floor stays, so later revisions need no further increase.
+    publish_at(&mut host, now, 4, 3, Rules::default())?;
+    Ok(())
+}
+
+#[test]
+fn forgetting_expired_grants_never_blocks_publication_under_ordinary_clocks()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let mut sequence = 0;
+    // Longer than several ticket lifetimes, with a small step back after every publication.
+    for id in 1..=40 {
+        let now = NOW + 20 * i64::from(id);
+        for clock in [now - 5, now, now - 5, now] {
+            sequence += 1;
+            publish_at(&mut host, clock, sequence, 1, Rules::default())?;
+        }
+        host.directory.issue(
+            grant(host.original, id, Route::Direct),
+            "issuer".into(),
+            &host.key,
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn withdrawals_beyond_the_budget_are_replaced_by_a_higher_epoch()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    host.publish(1, Rules::default())?;
+    let ticket = host.issue(grant(host.original, 1, Route::Direct))?;
+    let withdrawn = || {
+        let mut rules = mapping_ban(host.original);
+        rules
+            .revoked
+            .extend((1..=16_384_u128).map(|id| PolicyTarget::Mapping(id.to_be_bytes())));
+        rules
+    };
+    let (first, second) = (withdrawn(), withdrawn());
+    // The epoch alone does not shrink the targets that the host lists.
+    for (epoch, rules) in [(1, first), (2, second)] {
+        assert!(matches!(
+            publish_at(&mut host, NOW, 2, epoch, rules),
+            Err(GovernanceError::Capacity)
+        ));
+    }
+    let envelope = publish_at(&mut host, NOW, 2, 2, Rules::default())?;
+    assert_eq!(envelope.entries.len(), 1);
+    let mut receiver = PolicyState::new(1, 1);
+    receiver.apply_verified_envelope(envelope, &host.key.verifying_key(), NOW)?;
+    assert!(matches!(
+        receiver.check_ticket(&ticket, NOW),
+        Err(PolicyError::Revoked { .. })
+    ));
+    let id = host.original.binding().content_id;
+    let resource = http("https://b.example/mirror", id);
+    let mirror = review(2, host.original.classification(), &resource).validate()?;
+    let fresh = host.issue(grant(mirror, 2, Route::Direct))?;
+    receiver.check_ticket(&fresh, NOW)?;
     Ok(())
 }
 
@@ -1084,7 +1436,7 @@ fn retiring_a_mapping_withdraws_it_and_revokes_its_live_grants()
 fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
+    let enrollment = host.original;
     let relay = |quota_bytes| Route::Relay {
         target: RelayTarget::Rv {
             rv_id: "rv-1".into(),
@@ -1095,7 +1447,7 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
     };
     host.publish(1, Rules::default())?;
     assert!(matches!(
-        host.issue(grant(binding, 1, relay(1024))),
+        host.issue(grant(enrollment, 1, relay(1024))),
         Err(GovernanceError::Ineligible)
     ));
     let enabled = host.publish(
@@ -1106,7 +1458,7 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
         },
     )?;
     assert!(matches!(
-        host.issue(grant(binding, 2, relay(0))),
+        host.issue(grant(enrollment, 2, relay(0))),
         Err(GovernanceError::Ineligible)
     ));
     // `grant` names peers 1 and 2 as the parties, and neither can be the relay.
@@ -1120,7 +1472,7 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
             quota_bytes: 1024,
             tunnel: false,
         };
-        match host.issue(grant(binding, id, route)) {
+        match host.issue(grant(enrollment, id, route)) {
             Ok(ticket) => {
                 assert!(eligible, "relay {relay}");
                 assert!(
@@ -1135,10 +1487,10 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
             }
         }
     }
-    let direct = host.issue(grant(binding, 3, Route::Direct))?;
+    let direct = host.issue(grant(enrollment, 3, Route::Direct))?;
     assert_eq!(direct.payload.relay_target, RelayTarget::Direct);
     assert!(!direct.payload.flags.contains(TicketFlags::ALLOW_RELAY_DATA));
-    let forwarded = host.issue(grant(binding, 4, relay(1024)))?;
+    let forwarded = host.issue(grant(enrollment, 4, relay(1024)))?;
     assert!(
         forwarded
             .payload
@@ -1156,18 +1508,18 @@ fn relay_requires_explicit_authority_and_disabling_it_preserves_direct()
     Ok(())
 }
 
-fn selection(binding: ContentBinding) -> Selection {
+fn selection(enrollment: Enrollment) -> Selection {
     Selection {
-        requester: member(binding, 1),
+        requester: member(enrollment, 1),
         network: Connectivity::default(),
         wanted_bytes: 4..12,
         limit: 16,
     }
 }
 
-fn offer(binding: ContentBinding, id: u8) -> Offer<'static> {
+fn offer(enrollment: Enrollment, id: u8) -> Offer<'static> {
     Offer {
-        participant: member(binding, id),
+        participant: member(enrollment, id),
         network: Connectivity::default(),
         available_bytes: &[0..2, 4..12],
         co_download: false,
@@ -1180,13 +1532,13 @@ fn offer(binding: ContentBinding, id: u8) -> Offer<'static> {
 fn discovery_and_grants_require_current_policy_and_both_members()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
-    let request = selection(binding);
-    let offers = [offer(binding, 2), offer(binding, 3)];
+    let enrollment = host.original;
+    let request = selection(enrollment);
+    let offers = [offer(enrollment, 2), offer(enrollment, 3)];
     assert!(host.directory.select(&request, &offers, NOW).is_err());
-    assert!(host.issue(grant(binding, 1, Route::Direct)).is_err());
+    assert!(host.issue(grant(enrollment, 1, Route::Direct)).is_err());
     let current = host.publish(1, Rules::default())?;
-    let ticket = host.issue(grant(binding, 2, Route::Direct))?;
+    let ticket = host.issue(grant(enrollment, 2, Route::Direct))?;
     current.check_ticket(&ticket, NOW)?;
     assert!(host.directory.select(&request, &offers, EXPIRY).is_err());
     assert!(matches!(
@@ -1202,9 +1554,9 @@ fn discovery_and_grants_require_current_policy_and_both_members()
     )?;
     assert_eq!(
         host.directory.select(&request, &offers, NOW)?,
-        [member(binding, 3).peer]
+        [member(enrollment, 3).peer]
     );
-    assert!(host.issue(grant(binding, 3, Route::Direct)).is_err());
+    assert!(host.issue(grant(enrollment, 3, Route::Direct)).is_err());
     assert!(matches!(
         revoked.check_ticket(&ticket, NOW),
         Err(PolicyError::Revoked { .. })
@@ -1217,7 +1569,7 @@ fn discovery_and_grants_require_current_policy_and_both_members()
         },
     )?;
     assert!(host.directory.select(&request, &offers, NOW).is_err());
-    assert!(host.issue(grant(binding, 4, Route::Direct)).is_err());
+    assert!(host.issue(grant(enrollment, 4, Route::Direct)).is_err());
     assert!(matches!(
         blocked.check_member(1, request.requester.peer, NOW),
         Err(PolicyError::Revoked { .. })
@@ -1229,46 +1581,47 @@ fn discovery_and_grants_require_current_policy_and_both_members()
 fn tracker_excludes_stale_irrelevant_and_ineligible_offers_and_deduplicates_peers()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
+    let enrollment = host.original;
     host.publish(1, Rules::default())?;
     let offers = [
-        offer(binding, 1),
+        offer(enrollment, 1),
         Offer {
             expires_at: NOW,
-            ..offer(binding, 2)
+            ..offer(enrollment, 2)
         },
         Offer {
             available_bytes: &[0..1, 2..4],
-            ..offer(binding, 3)
+            ..offer(enrollment, 3)
         },
         Offer {
             available_bytes: &[0..8, 6..12],
-            ..offer(binding, 4)
+            ..offer(enrollment, 4)
         },
         Offer {
             participant: Participant {
                 consent: false,
-                ..member(binding, 5)
+                ..member(enrollment, 5)
             },
-            ..offer(binding, 5)
+            ..offer(enrollment, 5)
         },
         Offer {
             participant: Participant {
                 app_id: 2,
-                ..member(binding, 6)
+                ..member(enrollment, 6)
             },
-            ..offer(binding, 6)
+            ..offer(enrollment, 6)
         },
         Offer {
             available_bytes: &[],
-            ..offer(binding, 7)
+            ..offer(enrollment, 7)
         },
-        offer(binding, 8),
-        offer(binding, 8),
+        offer(enrollment, 8),
+        offer(enrollment, 8),
     ];
     assert_eq!(
-        host.directory.select(&selection(binding), &offers, NOW)?,
-        [member(binding, 8).peer]
+        host.directory
+            .select(&selection(enrollment), &offers, NOW)?,
+        [member(enrollment, 8).peer]
     );
     Ok(())
 }
@@ -1277,9 +1630,9 @@ fn tracker_excludes_stale_irrelevant_and_ineligible_offers_and_deduplicates_peer
 fn tracker_prefers_useful_reachable_peers_on_distinct_exits_and_allows_co_downloads()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
+    let enrollment = host.original;
     host.publish(1, Rules::default())?;
-    let mut request = selection(binding);
+    let mut request = selection(enrollment);
     request.limit = 2;
     let reachable = Connectivity {
         inbound: true,
@@ -1293,23 +1646,23 @@ fn tracker_prefers_useful_reachable_peers_on_distinct_exits_and_allows_co_downlo
             egress: Some(30),
             ..reachable
         },
-        ..offer(binding, 2)
+        ..offer(enrollment, 2)
     };
     assert_eq!(
         host.directory
             .select(&request, std::slice::from_ref(&simultaneous), NOW)?,
-        [member(binding, 2).peer]
+        [member(enrollment, 2).peer]
     );
     let offers = [
         simultaneous,
         Offer {
             network: reachable,
             available_bytes: &[0..1, 4..5],
-            ..offer(binding, 6)
+            ..offer(enrollment, 6)
         },
         Offer {
             network: reachable,
-            ..offer(binding, 4)
+            ..offer(enrollment, 4)
         },
         Offer {
             network: Connectivity {
@@ -1317,12 +1670,12 @@ fn tracker_prefers_useful_reachable_peers_on_distinct_exits_and_allows_co_downlo
                 ..Connectivity::default()
             },
             upload_bytes_per_sec: 10_000,
-            ..offer(binding, 5)
+            ..offer(enrollment, 5)
         },
     ];
     assert_eq!(
         host.directory.select(&request, &offers, NOW)?,
-        [member(binding, 4).peer, member(binding, 5).peer]
+        [member(enrollment, 4).peer, member(enrollment, 5).peer]
     );
     Ok(())
 }
@@ -1330,7 +1683,7 @@ fn tracker_prefers_useful_reachable_peers_on_distinct_exits_and_allows_co_downlo
 #[test]
 fn issuer_alone_decides_on_renewal_and_tunnels() -> Result<(), Box<dyn std::error::Error>> {
     let mut host = Community::new()?;
-    let binding = host.original;
+    let enrollment = host.original;
     host.publish(
         1,
         Rules {
@@ -1348,9 +1701,9 @@ fn issuer_alone_decides_on_renewal_and_tunnels() -> Result<(), Box<dyn std::erro
         rv_id: "rv-1".into(),
     };
 
-    let plain = host.issue(grant(binding, 1, route(rv(), false)))?;
+    let plain = host.issue(grant(enrollment, 1, route(rv(), false)))?;
     assert_eq!(plain.payload.flags, TicketFlags::ALLOW_RELAY_DATA);
-    let tunnelled = host.issue(grant(binding, 2, route(rv(), true)))?;
+    let tunnelled = host.issue(grant(enrollment, 2, route(rv(), true)))?;
     assert_eq!(
         tunnelled.payload.flags,
         TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_TCP_FALLBACK)
@@ -1360,11 +1713,11 @@ fn issuer_alone_decides_on_renewal_and_tunnels() -> Result<(), Box<dyn std::erro
         static_endpoints: vec!["203.0.113.7:443".parse()?],
     };
     assert!(matches!(
-        host.issue(grant(binding, 3, route(member_relay, true))),
+        host.issue(grant(enrollment, 3, route(member_relay, true))),
         Err(GovernanceError::Ineligible)
     ));
 
-    let mut request = grant(binding, 4, Route::Direct);
+    let mut request = grant(enrollment, 4, Route::Direct);
     request.renewable = true;
     let renewable = host.issue(request)?;
     assert_eq!(renewable.payload.flags, TicketFlags::ALLOW_REFRESH);
