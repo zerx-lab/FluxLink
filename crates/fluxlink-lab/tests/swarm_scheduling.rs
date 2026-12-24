@@ -7,6 +7,7 @@ mod network;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -217,6 +218,88 @@ async fn one_peer_answers_queued_requests_out_of_order() -> TestResult {
     );
     drop(swarm);
     assert!(!net.files.published("a")?);
+    task.publish()?;
+    assert_eq!(net.files.read("a")?, data);
+    Ok(())
+}
+
+/// The origin answers only when `DEPTH` requests wait for it, so a coordinator that waits
+/// for each reply never gets one.
+#[tokio::test]
+async fn the_origin_gets_its_next_requests_before_it_answers() -> TestResult {
+    let net = Network::new().await?;
+    let data = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    let together = tokio::sync::Barrier::new(DEPTH);
+    let open = AtomicUsize::new(0);
+    let most = AtomicUsize::new(0);
+    let mut task = net.files.task("a", &net.a.watch, net.binding)?;
+    let options = Options {
+        origin_requests: DEPTH,
+        ..options(1, NEVER)
+    };
+    let mut swarm = Swarm::new(&mut task, options)?;
+    let mut origin = |request| {
+        let now = open.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        most.fetch_max(now, Ordering::Relaxed);
+        let (net, together) = (&net, &together);
+        async move {
+            together.wait().await;
+            net.files.origin(request, Duration::ZERO).await
+        }
+    };
+    timeout(LIMIT, async {
+        while let Some(item) = swarm.next(&mut origin).await? {
+            open.fetch_sub(1, Ordering::Relaxed);
+            assert!(matches!(item.commit(&index)?, Progress::Committed(_)));
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    assert_eq!(most.load(Ordering::Relaxed), DEPTH);
+    assert_eq!(
+        swarm.contribution().origin_bytes,
+        net.binding.content_id.total_bytes
+    );
+    drop(swarm);
+    task.publish()?;
+    assert_eq!(net.files.read("a")?, data);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_origin_request_does_not_disturb_the_others() -> TestResult {
+    let net = Network::new().await?;
+    let data = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    let asked = AtomicUsize::new(0);
+    let mut task = net.files.task("a", &net.a.watch, net.binding)?;
+    let mut swarm = Swarm::new(&mut task, options(1, NEVER))?;
+    let mut origin = |request| {
+        let fails = asked.fetch_add(1, Ordering::Relaxed) == 1;
+        let net = &net;
+        async move {
+            if fails {
+                return Err(std::io::Error::other("connection reset"));
+            }
+            net.files.origin(request, Duration::from_millis(20)).await
+        }
+    };
+    let mut failures = 0;
+    timeout(LIMIT, async {
+        while let Some(item) = swarm.next(&mut origin).await? {
+            match item.commit(&index) {
+                Ok(progress) => assert!(matches!(progress, Progress::Committed(_))),
+                Err(SwarmError::Origin(_)) => failures += 1,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    // Eight groups and one repetition: nothing else was cancelled or asked for twice.
+    assert_eq!((failures, asked.load(Ordering::Relaxed)), (1, 9));
+    drop(swarm);
     task.publish()?;
     assert_eq!(net.files.read("a")?, data);
     Ok(())

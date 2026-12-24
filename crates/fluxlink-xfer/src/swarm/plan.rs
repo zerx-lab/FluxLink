@@ -14,6 +14,8 @@ use super::{
 
 const HINT_LIFETIME: Duration = Duration::from_secs(10);
 const ADAPTIVE_MIN_GROUPS: u64 = 16;
+// 1 MiB. A slow peer proves its rate soon, and a fast one loses at most a round trip.
+const FIRST_GROUPS: u64 = 64;
 
 /// Four full-size requests fill the 16 MiB connection window of a session.
 pub(super) const MAX_PIPELINE: usize = 4;
@@ -59,6 +61,22 @@ struct Served {
     start: Instant,
     done: Instant,
     bytes: u64,
+}
+
+/// What the task still needs, and the measured rate of all its sources together.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Remaining {
+    pub(super) bytes: u64,
+    pub(super) rate: u64,
+}
+
+impl Remaining {
+    /// What a source of `rate` delivers of it until all sources together are done. Any more
+    /// in its queue would hold up the end of the task.
+    fn share(self, rate: u64) -> u64 {
+        let bytes = u128::from(self.bytes) * u128::from(rate);
+        u64::try_from(bytes.div_ceil(u128::from(self.rate.max(1)))).unwrap_or(u64::MAX)
+    }
 }
 
 /// Peers needed to reach `target` if new ones deliver the average of the measured `rates`.
@@ -183,7 +201,7 @@ impl Supply {
         self.rate
     }
 
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             groups: Vec::new(),
             sequence: None,
@@ -244,16 +262,29 @@ impl Supply {
         self.delivered
     }
 
-    /// Whether a peer holding `held` requests of `queued` bytes may get one more.
-    /// Without a rate, or after a failure, one request at a time must prove it first.
-    pub(super) fn admits(&self, held: usize, queued: u64, max: u32) -> bool {
-        held == 0
-            || (held < self.depth
-                && self.failures == 0
-                && self.rate.is_some_and(|rate| {
-                    let next = adaptive_groups(self.rate, max) * CHUNK_GROUP_SIZE_BYTES;
-                    queued.saturating_add(next) <= rate.saturating_mul(PIPELINE_SECONDS)
-                }))
+    /// The size of one more request for a peer that holds `held` of them with `queued`
+    /// bytes, or `None` if it has enough to do. An idle peer always gets one. Without a
+    /// rate, or after a failure, one request at a time must prove it first.
+    pub(super) fn next_groups(
+        &self,
+        held: usize,
+        queued: u64,
+        max: u32,
+        remaining: Remaining,
+    ) -> Option<u64> {
+        let share = self.rate.map_or(u64::MAX, |rate| remaining.share(rate));
+        let room = share.saturating_sub(queued);
+        let groups = adaptive_groups(self.rate, max)
+            .min(room.div_ceil(CHUNK_GROUP_SIZE_BYTES))
+            .max(ADAPTIVE_MIN_GROUPS.min(u64::from(max)));
+        let ahead = held < self.depth
+            && self.failures == 0
+            && room > 0
+            && self.rate.is_some_and(|rate| {
+                let next = groups * CHUNK_GROUP_SIZE_BYTES;
+                queued.saturating_add(next) <= rate.saturating_mul(PIPELINE_SECONDS)
+            });
+        (held == 0 || ahead).then_some(groups)
     }
 
     /// The range this idle source should race: the one expected to finish last among
@@ -447,6 +478,15 @@ impl Gaps {
         self.missing.is_empty()
     }
 
+    /// Bytes without a confirmed copy, whether requested or not.
+    pub(super) fn bytes(&self) -> u64 {
+        let spans = self.missing.iter();
+        spans
+            .map(|(start, end)| end.saturating_sub(*start))
+            .fold(0, u64::saturating_add)
+            .saturating_mul(CHUNK_GROUP_SIZE_BYTES)
+    }
+
     pub(super) fn confirm(&mut self, request: &RangeRequest) {
         let first = request.start_group;
         let last = first.saturating_add(u64::from(request.group_count));
@@ -466,15 +506,14 @@ impl Gaps {
         self.first(0..self.total, 1, flights, edges_only).is_none()
     }
 
-    /// The next range of this offer that nobody else has claimed.
+    /// The next range of this offer that nobody else has claimed, up to `groups` long.
     pub(super) fn unclaimed(
         &self,
         supply: &Supply,
         flights: &[Flight<'_>],
-        max: u32,
+        groups: u64,
         edges_only: bool,
     ) -> Option<Range<u64>> {
-        let groups = adaptive_groups(supply.rate, max);
         // Prefer bytes outside this participant's origin partition, then steal any
         // other useful work. A peer never reserves unadvertised or stale bytes.
         for window in [
@@ -499,27 +538,28 @@ impl Gaps {
         &self,
         supply: &Supply,
         flights: &[Flight<'_>],
-        max: u32,
+        groups: u64,
         edges_only: bool,
     ) -> Option<Range<u64>> {
-        if let Some(gap) = self.unclaimed(supply, flights, max, edges_only) {
+        if let Some(gap) = self.unclaimed(supply, flights, groups, edges_only) {
             return Some(gap);
         }
         // A last advertisement can arrive just after the origin has claimed the
-        // remaining bytes. Race that exact lease, but never a partial overlap or
+        // remaining bytes. Race its latest lease, but never a partial overlap or
         // a third copy. The first verified and synced reply cancels the loser.
-        let origin = flights.iter().find(|flight| flight.peer.is_none())?;
-        let span = origin.span();
-        if self.missing.len() == 1
-            && self.missing.get(&span.start) == Some(&span.end)
-            && !flights
-                .iter()
-                .any(|flight| flight.peer.is_some() && flight.request == origin.request)
-            && supply.covers(&span)
-        {
-            return Some(span);
+        let origin = || flights.iter().filter(|flight| flight.peer.is_none());
+        let claimed = origin().map(Flight::bytes).fold(0, u64::saturating_add);
+        if claimed != self.bytes() {
+            return None;
         }
-        None
+        let raced = |request| {
+            flights
+                .iter()
+                .any(|flight| flight.peer.is_some() && flight.request == request)
+        };
+        origin()
+            .rfind(|flight| !raced(flight.request) && supply.covers(&flight.span()))
+            .map(Flight::span)
     }
 
     pub(super) fn for_origin(
@@ -539,6 +579,18 @@ impl Gaps {
                     self.last(0..self.total, max, flights)
                 }
             })
+    }
+
+    /// A further range while the origin still holds others. It stays in the home partition:
+    /// another participant may be about to deliver the rest.
+    pub(super) fn queued_for_origin(
+        &self,
+        flights: &[Flight<'_>],
+        options: Options,
+        edges_only: bool,
+    ) -> Option<Range<u64>> {
+        let max = u64::from(options.groups_per_request);
+        self.first(self.home.clone(), max, flights, edges_only)
     }
 
     fn first(
@@ -665,7 +717,7 @@ fn adaptive_groups(rate: Option<u64>, max: u32) -> u64 {
     let max = u64::from(max);
     let min = ADAPTIVE_MIN_GROUPS.min(max);
     match rate {
-        None => max,
+        None => FIRST_GROUPS.min(max),
         Some(rate) => {
             let target = rate.saturating_mul(3).div_ceil(2);
             target.div_ceil(CHUNK_GROUP_SIZE_BYTES).clamp(min, max)
@@ -757,6 +809,16 @@ mod tests {
         Ok(supply)
     }
 
+    /// So much that no source has enough to do.
+    const PLENTY: Remaining = Remaining {
+        bytes: u64::MAX,
+        rate: 1,
+    };
+
+    fn admits(peer: &Supply, held: usize, queued: u64) -> bool {
+        peer.next_groups(held, queued, 256, PLENTY).is_some()
+    }
+
     #[test]
     fn peer_limit_covers_the_downlink_target() -> Result<(), Box<dyn std::error::Error>> {
         let limit =
@@ -794,12 +856,77 @@ mod tests {
     }
 
     #[test]
+    fn idle_peers_race_the_latest_of_several_origin_requests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let gaps = make_gaps(&[(0, 8)], 0..8, 8);
+        let peer = supply(std::iter::once(0..8).collect(), 8)?;
+        let race = |flights: &[Flight<'_>]| gaps.for_peer(&peer, flights, 8, false);
+        let mut flights = vec![flight(None, 0, 4), flight(None, 4, 4)];
+        same(&race(&flights), &Some(4..8))?;
+        // The next idle peer takes the one before, and a third finds two copies of each.
+        flights.push(flight(Some(1), 4, 4));
+        same(&race(&flights), &Some(0..4))?;
+        flights.push(flight(Some(2), 0, 4));
+        same(&race(&flights), &None)?;
+        // As long as a peer alone owes a range, the task does not wait for the origin.
+        same(&race(&[flight(None, 0, 4), flight(Some(1), 4, 4)]), &None)
+    }
+
+    #[test]
+    fn queued_origin_requests_leave_other_partitions_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let gaps = make_gaps(&[(0, 16)], 0..8, 16);
+        let options = Options {
+            participants: 2,
+            groups_per_request: 4,
+            ..Options::default()
+        };
+        let queued = |flights: &[Flight<'_>]| gaps.queued_for_origin(flights, options, false);
+        let mut flights = vec![flight(None, 0, 4)];
+        same(&queued(&flights), &Some(4..8))?;
+        flights.push(flight(None, 4, 4));
+        same(&queued(&flights), &None)?;
+        // Once idle, it helps out from the far end.
+        same(&gaps.for_origin(&flights, options, false), &Some(12..16))
+    }
+
+    #[test]
+    fn near_the_end_each_source_takes_only_its_share() -> Result<(), Box<dyn std::error::Error>> {
+        let full = 256 * CHUNK_GROUP_SIZE_BYTES;
+        let peer = rated(full);
+        let next = |held, queued, bytes, rate| {
+            peer.next_groups(held, queued, 256, Remaining { bytes, rate })
+        };
+        // It delivers one of the four full requests that are missing.
+        same(&next(0, 0, 4 * full, 4 * full), &Some(256))?;
+        same(&next(1, full, 4 * full, 4 * full), &None)?;
+        // Then half a request, a part of which it already holds.
+        same(&next(0, 0, 2 * full, 4 * full), &Some(128))?;
+        same(&next(1, full / 4, 2 * full, 4 * full), &Some(64))?;
+        // The only source queues everything that is left, whatever its rate divides to.
+        same(&next(2, 2 * full, 3 * full, full), &Some(256))?;
+        let odd = rated(999_983);
+        let small = ADAPTIVE_MIN_GROUPS * CHUNK_GROUP_SIZE_BYTES;
+        let alone = Remaining {
+            bytes: 3 * small,
+            rate: 999_983,
+        };
+        same(&odd.next_groups(2, 2 * small, 256, alone), &Some(16))?;
+        // An idle source is worth a try even if its share is less than a request.
+        same(&next(0, 0, 1, u64::MAX), &Some(ADAPTIVE_MIN_GROUPS))
+    }
+
+    #[test]
     fn timed_out_request_is_retried_at_a_size_the_peer_can_finish()
     -> Result<(), Box<dyn std::error::Error>> {
-        let full = 256 * CHUNK_GROUP_SIZE_BYTES;
+        let full = FIRST_GROUPS * CHUNK_GROUP_SIZE_BYTES;
         let gaps = make_gaps(&[(0, 256)], 0..0, 256);
         let mut peer = supply(std::iter::once(0..256).collect(), 256)?;
-        same(&gaps.for_peer(&peer, &[], 256, false), &Some(0..256))?;
+        let next = |peer: &Supply| {
+            let groups = peer.next_groups(0, 0, 256, PLENTY)?;
+            gaps.for_peer(peer, &[], groups, false)
+        };
+        same(&next(&peer), &Some(0..64))?;
         peer.failed(&StreamError::Timeout, full, Duration::from_secs(30));
         peer.refresh(
             Availability {
@@ -808,7 +935,7 @@ mod tests {
             },
             256,
         )?;
-        same(&gaps.for_peer(&peer, &[], 256, false), &Some(0..16))?;
+        same(&next(&peer), &Some(0..16))?;
         // Failures that say nothing about throughput keep the measured size.
         let mut busy = supply(Vec::new(), 256)?;
         busy.failed(&StreamError::Busy, full, Duration::from_secs(30));
@@ -1050,7 +1177,7 @@ mod tests {
         let commit = |peer: &mut Supply| {
             let since = peer.delivered();
             peer.measured(1_000_000, since, Instant::now(), Duration::from_millis(100));
-            peer.admits(1, 0, 256)
+            admits(peer, 1, 0)
         };
         let mut peer = rated(10_000_000);
         for _ in 2..REGROW_AFTER {
@@ -1067,20 +1194,20 @@ mod tests {
     fn pipeline_depth_follows_evidence_and_the_request_deadline()
     -> Result<(), Box<dyn std::error::Error>> {
         let full = 256 * CHUNK_GROUP_SIZE_BYTES;
-        same(&Supply::new().admits(0, 0, 256), &true)?;
-        same(&Supply::new().admits(1, full, 256), &false)?;
+        same(&admits(&Supply::new(), 0, 0), &true)?;
+        same(&admits(&Supply::new(), 1, full), &false)?;
         let mut fast = rated(10_000_000);
-        same(&fast.admits(3, 3 * full, 256), &true)?;
-        same(&fast.admits(4, 4 * full, 256), &false)?;
+        same(&admits(&fast, 3, 3 * full), &true)?;
+        same(&admits(&fast, 4, 4 * full), &false)?;
         // The smallest request already takes this peer 26 s. A second would time out.
         let smallest = ADAPTIVE_MIN_GROUPS * CHUNK_GROUP_SIZE_BYTES;
-        same(&rated(10_000).admits(1, smallest, 256), &false)?;
-        same(&rated(80_000).admits(1, smallest, 256), &true)?;
-        same(&rated(80_000).admits(2, 2 * smallest, 256), &false)?;
+        same(&admits(&rated(10_000), 1, smallest), &false)?;
+        same(&admits(&rated(80_000), 1, smallest), &true)?;
+        same(&admits(&rated(80_000), 2, 2 * smallest), &false)?;
 
         fast.refused(2);
-        same(&fast.admits(1, full, 256), &true)?;
-        same(&fast.admits(2, 2 * full, 256), &false)?;
+        same(&admits(&fast, 1, full), &true)?;
+        same(&admits(&fast, 2, 2 * full), &false)?;
         for _ in 0..REGROW_AFTER {
             fast.measured(
                 full,
@@ -1089,9 +1216,9 @@ mod tests {
                 Duration::from_millis(100),
             );
         }
-        same(&fast.admits(2, 2 * full, 256), &true)?;
+        same(&admits(&fast, 2, 2 * full), &true)?;
         fast.failed(&StreamError::Timeout, u64::MAX, Duration::ZERO);
-        same(&fast.admits(1, 0, 256), &false)
+        same(&admits(&fast, 1, 0), &false)
     }
 
     #[test]
@@ -1164,7 +1291,8 @@ mod tests {
 
     #[test]
     fn adaptive_request_size_keeps_documented_bounds() -> Result<(), Box<dyn std::error::Error>> {
-        same(&adaptive_groups(None, 256), &256)?;
+        same(&adaptive_groups(None, 256), &64)?;
+        same(&adaptive_groups(None, 4), &4)?;
         same(&adaptive_groups(Some(0), 256), &16)?;
         same(&adaptive_groups(Some(200_000), 256), &19)?;
         same(&adaptive_groups(Some(2_097_152), 256), &192)?;

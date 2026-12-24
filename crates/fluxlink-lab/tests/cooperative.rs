@@ -64,9 +64,9 @@ fn options(slot: u16) -> Options {
     Options {
         slot,
         participants: 2,
-        downlink_target: None,
         groups_per_request: 4,
         hedge_after: Duration::from_secs(2),
+        ..Options::default()
     }
 }
 

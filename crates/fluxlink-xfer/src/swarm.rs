@@ -31,9 +31,11 @@ mod link;
 mod plan;
 
 pub use link::Exchange;
-use plan::{Gaps, MAX_PEERS, MAX_PIPELINE, Source, Straggler, Supply, stragglers};
+use plan::{Gaps, MAX_PEERS, MAX_PIPELINE, Remaining, Source, Straggler, Supply, stragglers};
 
 const POLICY_POLL: Duration = Duration::from_millis(50);
+/// Each open origin request holds up to one full range in memory.
+const MAX_ORIGIN_REQUESTS: usize = 16;
 
 /// Distinct slots prefer disjoint origin partitions. They are a preference, never
 /// an exclusive reservation: a missing or slow peer does not strand its partition.
@@ -42,8 +44,12 @@ pub struct Options {
     pub slot: u16,
     pub participants: u16,
     pub groups_per_request: u32,
-    /// When all remaining work is in flight, allow the idle origin or an idle faster
-    /// peer to race a peer request that has been open this long.
+    /// Origin requests open at once, from 1 to 16. Every request waits for its first byte, so
+    /// a single one leaves the downlink idle between ranges. Those after the first stay within
+    /// this participant's partition. Use 1 for an origin that serves one request at a time.
+    pub origin_requests: usize,
+    /// When all remaining work is in flight, allow the origin or an idle faster peer to
+    /// race a peer request that has been open this long.
     pub hedge_after: Duration,
     /// Bytes per second that the host wants from peers. It limits the task to as many
     /// peers as this rate needs, from 8 to 16. `None` always allows 16.
@@ -56,6 +62,7 @@ impl Default for Options {
             slot: 0,
             participants: 1,
             groups_per_request: MAX_RANGE_GROUPS,
+            origin_requests: 4,
             hedge_after: Duration::from_secs(1),
             downlink_target: None,
         }
@@ -143,14 +150,16 @@ impl Flight<'_> {
     }
 }
 
-/// At most one origin request, and up to four per peer once its rate is known. Peer
-/// offers are hints, not permission to upload; only exact-ticket `fetch_range`
-/// responses can commit.
+/// Up to [`Options::origin_requests`] at the origin, and up to four per peer once its rate
+/// is known. Peer offers are hints, not permission to upload; only exact-ticket
+/// `fetch_range` responses can commit.
 pub struct Swarm<'s, 'guard> {
     task: &'s mut DownloadTask<'guard>,
     options: Options,
     gaps: Gaps,
     peers: BTreeMap<PeerId, Source<'s>>,
+    /// Only its measured rate is used.
+    origin: Supply,
     flights: Vec<Flight<'s>>,
     contribution: Contribution,
     // Total time from handing out an item to the next call. No reply can be seen then.
@@ -173,6 +182,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         if options.slot >= options.participants
             || usize::from(options.participants) > 1 + MAX_PEERS
             || !(1..=MAX_RANGE_GROUPS).contains(&options.groups_per_request)
+            || !(1..=MAX_ORIGIN_REQUESTS).contains(&options.origin_requests)
             || options.hedge_after.is_zero()
         {
             return Err(SwarmError::Options);
@@ -183,6 +193,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             task,
             options,
             peers: BTreeMap::new(),
+            origin: Supply::new(),
             flights: Vec::new(),
             contribution: Contribution::default(),
             paused: Duration::ZERO,
@@ -262,6 +273,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     /// Poll every active source concurrently. A shorter peer timeout does not
     /// require cancelling unrelated work. The origin adapter owns its I/O deadlines.
     /// `None` means all bytes are confirmed, not that final publication has occurred.
+    /// `origin` may be called again before its earlier reads have completed.
     pub async fn next<F, Fut>(
         &mut self,
         origin: &mut F,
@@ -270,7 +282,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         F: FnMut(RangeRequest) -> Fut,
         Fut: Future<Output = io::Result<OriginBlock>> + Send + 's,
     {
-        self.drive(|swarm, _| swarm.fill_origin(origin)).await
+        self.drive(|swarm, held, _| swarm.fill_origin(origin, held))
+            .await
     }
 
     /// Transfer only from authorized peers. Cancel any outstanding origin read,
@@ -279,8 +292,10 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     /// `NoSource`, not completion. Call `next` to resume origin assistance.
     pub async fn next_peer(&mut self) -> Result<Option<Pending<'_, 's, 'guard>>, SwarmError> {
         self.flights.retain(|flight| flight.peer.is_some());
-        self.drive(|swarm, waiting_for_slot| {
-            if !waiting_for_slot
+        self.origin = Supply::new();
+        self.drive(|swarm, held, waiting_for_slot| {
+            if held == 0
+                && !waiting_for_slot
                 && swarm.flights.is_empty()
                 && !swarm.peers.values().any(Source::listening)
             {
@@ -293,7 +308,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
 
     async fn drive(
         &mut self,
-        mut supplement: impl FnMut(&mut Self, bool) -> Result<(), SwarmError>,
+        mut supplement: impl FnMut(&mut Self, usize, bool) -> Result<(), SwarmError>,
     ) -> Result<Option<Pending<'_, 's, 'guard>>, SwarmError> {
         self.paused = self.paused_until_now();
         self.handed_out = None;
@@ -312,10 +327,11 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         .await;
         loop {
             self.recheck()?;
-            let waiting_for_slot = self.fill_peers(0..1)?;
-            supplement(self, waiting_for_slot)?;
             // Queue ahead only after every idle source, the origin included, had its turn.
-            self.fill_peers(1..MAX_PIPELINE)?;
+            for held in 0..MAX_PIPELINE.max(self.options.origin_requests) {
+                let waiting_for_slot = self.fill_peers(held)?;
+                supplement(self, held, waiting_for_slot)?;
+            }
             let ready = poll_fn(|cx| {
                 for (index, flight) in self.flights.iter_mut().enumerate() {
                     if let Poll::Ready((elapsed, response)) = flight.response.as_mut().poll(cx) {
@@ -370,69 +386,84 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             .inspect_err(|_| self.flights.clear())
     }
 
-    // Give one more request to each peer that holds as many as the round's number, so
-    // no peer gets a further request before the others got as many. Return true when a
+    // Give one more request to each peer that holds `held`. Called with rising numbers, so
+    // no source gets a further request before the others got as many. Return true when a
     // usable hint is waiting for process-wide capacity.
-    fn fill_peers(&mut self, rounds: Range<usize>) -> Result<bool, SwarmError> {
+    fn fill_peers(&mut self, held: usize) -> Result<bool, SwarmError> {
         let edges_only = self.task.near_confirmed_limit();
         let max = self.options.groups_per_request;
+        let remaining = self.remaining();
         let mut sources: Vec<_> = self
             .peers
             .values()
             .filter(|source| source.supply.usable())
             .collect();
         sources.sort_by_key(|source| source.supply.rank(source.link.direct));
-        for held in rounds {
-            for source in &sources {
-                let link = source.link;
-                let supply = &source.supply;
-                let queue = || held_by(&self.flights, link.remote());
-                if queue().count() != held
-                    || !supply.admits(held, queue().map(Flight::bytes).sum(), max)
-                {
-                    continue;
-                }
-                let span = if held == 0 {
-                    self.gaps
-                        .for_peer(supply, &self.flights, max, edges_only)
-                        .or_else(|| {
-                            self.gaps
-                                .all_claimed(&self.flights, edges_only)
-                                .then(|| supply.overtakes(self.stragglers()))?
-                        })
-                } else {
-                    self.gaps.unclaimed(supply, &self.flights, max, edges_only)
-                };
-                let Some(span) = span else {
-                    continue;
-                };
-                // Never reserve the last gap (or start a hedge timer) for a
-                // transfer that cannot run. The origin can claim it immediately.
-                let Some(slot) = download_slot(held > 0) else {
-                    return Ok(true);
-                };
-                let lease = match claim(self.task, &span) {
-                    Ok(lease) => lease,
-                    Err(XferError::RangeLimit) if !self.flights.is_empty() => return Ok(false),
-                    Err(XferError::RangeOverlap) => continue,
-                    Err(error) => return Err(error.into()),
-                };
-                let start = Instant::now();
-                self.flights.push(Flight {
-                    peer: Some(link.remote()),
-                    request: *lease.request(),
-                    start,
-                    delivered: supply.delivered(),
-                    behind: held > 0,
-                    paused: self.paused,
-                    response: Box::pin(async move {
-                        let reply = fetch_reserved(link.session, lease, Some(slot)).await;
-                        (start.elapsed(), Response::Peer(link, reply))
-                    }),
-                });
+        for source in &sources {
+            let link = source.link;
+            let supply = &source.supply;
+            let queue = || held_by(&self.flights, link.remote());
+            if queue().count() != held {
+                continue;
             }
+            let queued = queue().map(Flight::bytes).sum();
+            let Some(groups) = supply.next_groups(held, queued, max, remaining) else {
+                continue;
+            };
+            let span = if held == 0 {
+                self.gaps
+                    .for_peer(supply, &self.flights, groups, edges_only)
+                    .or_else(|| {
+                        self.gaps
+                            .all_claimed(&self.flights, edges_only)
+                            .then(|| supply.overtakes(self.stragglers()))?
+                    })
+            } else {
+                self.gaps
+                    .unclaimed(supply, &self.flights, groups, edges_only)
+            };
+            let Some(span) = span else {
+                continue;
+            };
+            // Never reserve the last gap (or start a hedge timer) for a
+            // transfer that cannot run. The origin can claim it immediately.
+            let Some(slot) = download_slot(held > 0) else {
+                return Ok(true);
+            };
+            let lease = match claim(self.task, &span) {
+                Ok(lease) => lease,
+                Err(XferError::RangeLimit) if !self.flights.is_empty() => return Ok(false),
+                Err(XferError::RangeOverlap) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let start = Instant::now();
+            self.flights.push(Flight {
+                peer: Some(link.remote()),
+                request: *lease.request(),
+                start,
+                delivered: supply.delivered(),
+                behind: held > 0,
+                paused: self.paused,
+                response: Box::pin(async move {
+                    let reply = fetch_reserved(link.session, lease, Some(slot)).await;
+                    (start.elapsed(), Response::Peer(link, reply))
+                }),
+            });
         }
         Ok(false)
+    }
+
+    fn remaining(&self) -> Remaining {
+        let peers = self.peers.values().map(|source| &source.supply);
+        let rate = peers
+            .filter(|supply| supply.usable())
+            .chain(std::iter::once(&self.origin))
+            .filter_map(Supply::rate)
+            .fold(0, u64::saturating_add);
+        Remaining {
+            bytes: self.gaps.bytes(),
+            rate,
+        }
     }
 
     fn stragglers(&self) -> impl Iterator<Item = Straggler> {
@@ -479,24 +510,30 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         self.contribution.peer_failures = self.contribution.peer_failures.saturating_add(1);
     }
 
-    fn fill_origin<F, Fut>(&mut self, origin: &mut F) -> Result<(), SwarmError>
+    // Give the origin one more request if it holds `held`.
+    fn fill_origin<F, Fut>(&mut self, origin: &mut F, held: usize) -> Result<(), SwarmError>
     where
         F: FnMut(RangeRequest) -> Fut,
         Fut: Future<Output = io::Result<OriginBlock>> + Send + 's,
     {
-        if self.flights.iter().any(|flight| flight.peer.is_none()) {
+        let open = self.flights.iter().filter(|flight| flight.peer.is_none());
+        if held >= self.options.origin_requests || open.count() != held {
             return Ok(());
         }
         let edges_only = self.task.near_confirmed_limit();
-        if let Some(span) = self
-            .gaps
-            .for_origin(&self.flights, self.options, edges_only)
-            .or_else(|| {
-                self.stragglers()
-                    .max_by_key(|straggler| straggler.left)
-                    .map(|straggler| straggler.span)
-            })
-        {
+        let gap = if held == 0 {
+            self.gaps
+                .for_origin(&self.flights, self.options, edges_only)
+        } else {
+            self.gaps
+                .queued_for_origin(&self.flights, self.options, edges_only)
+        };
+        if let Some(span) = gap.or_else(|| {
+            self.gaps
+                .all_claimed(&self.flights, edges_only)
+                .then(|| self.stragglers().max_by_key(|straggler| straggler.left))?
+                .map(|straggler| straggler.span)
+        }) {
             let lease = match claim(self.task, &span) {
                 Ok(lease) => lease,
                 Err(XferError::RangeLimit) if !self.flights.is_empty() => return Ok(()),
@@ -510,8 +547,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                 peer: None,
                 request,
                 start,
-                delivered: 0,
-                behind: false,
+                delivered: self.origin.delivered(),
+                behind: held > 0,
                 paused: self.paused,
                 response: Box::pin(async move {
                     let response = Response::Origin(lease, read.await);
@@ -570,6 +607,12 @@ impl Pending<'_, '_, '_> {
                     owner
                         .task
                         .commit_origin(&lease, block.revision, &block.data, outboard)?;
+                owner.origin.measured(
+                    bytes,
+                    self.flight.delivered,
+                    self.flight.start,
+                    self.elapsed,
+                );
                 (synced, &mut owner.contribution.origin_bytes)
             }
             Response::Peer(link, reply) => {
