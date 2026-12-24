@@ -480,6 +480,7 @@ dependencies = [
  "igd-next",
  "noq",
  "rustls",
+ "socket2",
  "thiserror",
  "tokio",
  "tokio-rustls",

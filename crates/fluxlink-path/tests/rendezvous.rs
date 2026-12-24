@@ -22,6 +22,7 @@ use fluxlink_proto::ticket::{
     TicketId, TicketPayload,
 };
 use fluxlink_sock::DefaultNetworkPolicy;
+use socket2::{Domain, Socket, Type};
 use tokio::sync::Notify;
 use tokio::time::{Instant, timeout};
 
@@ -396,9 +397,12 @@ async fn ticketless_handshake_is_closed_at_the_short_deadline() -> TestResult {
 async fn stalled_handshakes_from_one_source_leave_room_for_others() -> TestResult {
     let identity = Identity::from_seed([5; 32])?;
     let observer = Trust::new(ISSUER);
-    // One dual-stack listener gives the two sources distinct loopback addresses.
-    let wildcard = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0))?;
-    let server = RendezvousServer::bind(wildcard, &identity, observer.guards(), 2, LIMIT)?;
+    // One dual-stack listener gives the two sources distinct loopback addresses. Windows makes
+    // IPv6 sockets IPv6-only by default.
+    let wildcard = Socket::new(Domain::IPV6, Type::DGRAM, None)?;
+    wildcard.set_only_v6(false)?;
+    wildcard.bind(&SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)).into())?;
+    let server = RendezvousServer::bind(wildcard.into(), &identity, observer.guards(), 2, LIMIT)?;
     let port = server.local_addr()?.port();
     let key = identity.peer_id();
     let exercise = async {

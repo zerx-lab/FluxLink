@@ -600,6 +600,7 @@ fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verifica
     let scratch = Scratch::new()?;
     let destination = scratch.file("published");
     let stage = scratch.file("stage");
+    let idle_stage = scratch.file("idle");
     let data = b"approved data";
     let (id, outboard) = compute_outboard(data)?;
     let snapshot = snapshot(id, 5);
@@ -608,7 +609,7 @@ fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verifica
         snapshot,
         RootTrust::AuthenticatedRoot,
         &policy,
-        scratch.file("idle"),
+        &idle_stage,
         &destination,
     )?;
     idle.revoke_mapping([2; 16]);
@@ -625,7 +626,7 @@ fn mapping_revocation_blocks_pending_writes_and_publication_after_final_verifica
             .and_then(AppErrorCode::from_u32),
         Some(AppErrorCode::MappingRevoked)
     );
-    discard_stage(idle, &stage)?;
+    discard_stage(idle, &idle_stage)?;
     let mut writer = DownloadTask::create(
         snapshot,
         RootTrust::AuthenticatedRoot,

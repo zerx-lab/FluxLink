@@ -31,5 +31,8 @@ tokio = { workspace = true }
 tokio-rustls = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 
+[dev-dependencies]
+socket2 = { workspace = true }
+
 [lints]
 workspace = true

@@ -411,12 +411,20 @@ enum Ports {
 /// reached directly, so the port depends on the destination.
 async fn translate(front: UdpSocket, relay: SocketAddr, ports: Ports, seed: u16) -> io::Result<()> {
     let front = Arc::new(tokio::net::UdpSocket::from_std(front)?);
+    // Windows gives consecutive ports to consecutive sockets. This factor puts their ranges far
+    // apart, or two translators would take ports from each other and seem to count irregularly.
+    let start = u32::from(seed).wrapping_mul(18_541);
     let mut taken = 0_u32;
     let mut mappings = HashMap::new();
     let mut tasks = JoinSet::new();
     let mut buf = [0; 2048];
     loop {
-        let (len, client) = front.recv_from(&mut buf).await?;
+        let (len, client) = match front.recv_from(&mut buf).await {
+            Ok(received) => received,
+            // Windows reports here that an earlier reply reached a closed client socket.
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => continue,
+            Err(error) => return Err(error),
+        };
         if let Entry::Vacant(slot) = mappings.entry(client) {
             let back = loop {
                 taken = taken.wrapping_add(1);
@@ -426,7 +434,7 @@ async fn translate(front: UdpSocket, relay: SocketAddr, ports: Ports, seed: u16)
                     Ports::Random => taken.wrapping_mul(13_007),
                 };
                 // Below the ports that the system gives to the peers' own sockets.
-                let port = u32::from(seed).wrapping_add(offset) % 30_000 + 2_000;
+                let port = start.wrapping_add(offset) % 30_000 + 2_000;
                 let port = u16::try_from(port).unwrap_or(u16::MAX);
                 if let Ok(back) = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await {
                     break Arc::new(back);

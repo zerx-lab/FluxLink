@@ -62,6 +62,7 @@ const BOB: u8 = 4;
 const SIGNER: u8 = 5;
 const GOVERNANCE: u8 = 6;
 /// Of the relay, for tunnels over TLS.
+#[cfg(unix)]
 const TUNNELS_PER_SOURCE: usize = 64;
 
 fn now() -> Test<i64> {

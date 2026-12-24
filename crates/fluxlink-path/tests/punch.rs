@@ -756,6 +756,8 @@ async fn stalled_race(addresses: usize) -> TestResult {
     Ok(())
 }
 
+// On Windows, noq-udp refuses a socket that is bound to an IPv4-mapped address.
+#[cfg(not(windows))]
 #[tokio::test]
 async fn ipv4_mapped_bind_still_sends_opening_markers() -> TestResult {
     let policy = Arc::new(Policy::default());
