@@ -8,6 +8,11 @@
 //! 0.2 at most, with two exceptions. For blocks of less than some 200 ports, the chance can be
 //! higher than estimated. If an open NAT has hardly more ports than the peer has sockets, the
 //! delay decides, which is unknown: see [`ANSWER_ROOM`].
+//!
+//! If a NAT may use several addresses, the model takes its new ports as spread evenly over all
+//! of them, and one counter as shared by all. Of these cases, the simulation covers only random
+//! ports on two addresses, searched by a peer with a known port. Otherwise it knows one address
+//! per side.
 
 use std::f64::consts::LN_2;
 
@@ -30,7 +35,7 @@ enum Ports {
     Known,
     /// The next ones, with this many left before the range ends.
     Next(f64),
-    /// Any of this many, besides the observed one.
+    /// Any of this many on all addresses together, besides the observed one of each.
     Random(f64),
 }
 
@@ -42,6 +47,8 @@ pub(super) struct Side {
     per_pair: bool,
     /// Its NAT admits the peer from any port, once this side has sent to the peer's address.
     open: bool,
+    /// How many addresses its NAT may use.
+    addresses: f64,
     sockets: f64,
     targets: f64,
 }
@@ -49,13 +56,14 @@ pub(super) struct Side {
 impl Side {
     /// `None` if the evidence does not tell how the NAT chooses ports, or names none.
     pub(super) fn new(external: &ExternalPorts, layout: &Layout) -> Option<Self> {
+        let addresses = float(external.addresses().len());
         let ports = match (&external.mapping, &external.allocation) {
             (NatFinding::Observed(MappingBehavior::Eim), _)
             | (NatFinding::Observed(_), NatFinding::Observed(PortAllocation::Preserve)) => {
                 Ports::Known
             }
             (NatFinding::Observed(_), NatFinding::Observed(allocation)) => {
-                choice(external, allocation)?
+                choice(external, allocation, addresses)?
             }
             _ => return None,
         };
@@ -67,17 +75,26 @@ impl Side {
                 external.filtering,
                 NatFinding::Observed(FilteringBehavior::Eif | FilteringBehavior::Adf)
             ),
+            addresses,
             sockets: float(layout.sockets.max(1)),
             targets: float(layout.targets),
         })
     }
 
-    /// How many ports of the peer this side tries. The first target is the observed port,
-    /// which none of the peer's new sockets gets.
+    /// How many ports of the peer this side tries: see [`Self::tries`].
     fn guesses(self, peer: Self) -> f64 {
+        self.tries(peer, f64::INFINITY)
+    }
+
+    /// How many ports of the peer the first `limit` targets try. On each address, the first one
+    /// is the observed port, which none of the peer's new sockets gets. For a NAT that counts,
+    /// a port is tried once it has been tried on every address.
+    fn tries(self, peer: Self, limit: f64) -> f64 {
+        let targets = self.targets.min(limit);
         match peer.ports {
             Ports::Known => 1.0,
-            Ports::Next(left) | Ports::Random(left) => (self.targets - 1.0).min(left).max(0.0),
+            Ports::Next(left) => (targets / peer.addresses - 1.0).min(left).max(0.0),
+            Ports::Random(space) => (targets - peer.addresses).min(space).max(0.0),
         }
     }
 
@@ -98,14 +115,11 @@ impl Side {
     /// How many guesses of a side with a port per pair count. Once its NAT has used up its
     /// `Random` ports, or has counted beyond the `window` that the peer tries, more do not.
     fn useful(self, peer: Self, window: f64) -> f64 {
-        if matches!(peer.ports, Ports::Known) {
-            return 1.0;
-        }
         let ports = match self.ports {
             Ports::Random(space) => self.supply(space, peer),
             Ports::Known | Ports::Next(_) => window,
         };
-        self.guesses(peer).min(ports / self.sockets - 1.0).max(0.0)
+        self.tries(peer, ports / self.sockets)
     }
 
     /// How many pairs of a side with a port per pair get one of `space` ports. An open NAT also
@@ -184,13 +198,16 @@ fn mixed(a: Side, b: Side) -> f64 {
 
 /// Every pair has a port of its own on both sides, so two pairs have to hit each other.
 fn per_pair(a: Side, b: Side) -> f64 {
+    // Two NATs that count are tried on their observed addresses only, so a pair can meet only
+    // if both take those.
+    let elsewhere = a.addresses * b.addresses;
     if a.open && b.open {
         // Any hit gets through, but its answer comes from another port. The search ends on
         // such a pair, on which QUIC cannot start. Only NATs that count can meet before that,
         // on their very first ports.
         return match (a.ports, b.ports) {
             (Ports::Next(left_a), Ports::Next(left_b)) => {
-                OPEN_COUNTING * left_a.min(left_b).min(1.0)
+                OPEN_COUNTING * left_a.min(left_b).min(1.0) / elsewhere
             }
             _ => 0.0,
         };
@@ -199,11 +216,11 @@ fn per_pair(a: Side, b: Side) -> f64 {
         side.sockets * side.useful(peer, f64::INFINITY) / space
     };
     let one_random = |random: Side, space: f64, next: Side| {
-        // The first pairs of `next` go to the port that `random` no longer hands out.
+        // The first pairs of `next` go to the ports that `random` no longer hands out.
         let met = random
             .useful(next, f64::INFINITY)
             .min(next.sockets * next.targets);
-        random.sockets * (met - next.sockets).max(0.0) / space
+        random.sockets * (met - next.sockets * random.addresses).max(0.0) / space
     };
     let expected = match (a.ports, b.ports) {
         (Ports::Random(space_a), Ports::Random(space_b)) => {
@@ -221,14 +238,14 @@ fn per_pair(a: Side, b: Side) -> f64 {
             } else {
                 (0.25, 3.2)
             };
-            rate * (steps / first).ln_1p()
+            rate * (steps / first).ln_1p() / elsewhere
         }
         (Ports::Known, _) | (_, Ports::Known) => return per_socket(a, b),
     };
     1.0 - (-expected).exp()
 }
 
-fn choice(external: &ExternalPorts, allocation: &PortAllocation) -> Option<Ports> {
+fn choice(external: &ExternalPorts, allocation: &PortAllocation, addresses: f64) -> Option<Ports> {
     let observed = external.observed.port();
     Some(match allocation {
         PortAllocation::Preserve => Ports::Known,
@@ -243,7 +260,7 @@ fn choice(external: &ExternalPorts, allocation: &PortAllocation) -> Option<Ports
         PortAllocation::BlockRandom { .. } | PortAllocation::FullRandom => {
             match external.count_random_ports(allocation) {
                 0 => return None,
-                space => Ports::Random(float(space)),
+                space => Ports::Random(float(space) * addresses),
             }
         }
     })

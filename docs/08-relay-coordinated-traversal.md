@@ -18,6 +18,7 @@
 - 不改变没有中继会话的 `NativeEndpoint::traverse` 的协调方式，它仍由宿主协调。
 - 不支持成员中继和隧道会话，原因见 5.1。
 - 不使用低跳数预热包（`warmup_ttl`）。
+- 不搜索对端的其他外部地址（`ExternalPorts::other_addresses`），因为 5.1 只证实一个 IP。
 
 **启用条件**，双方各自检查，缺一即视为未启用：
 
@@ -230,7 +231,7 @@ sequenceDiagram
 
 ### 5.2 探测应答
 
-`Search` 只处理来源 IP 属于 `targets` 的探测帧，其余在应答和选路之前丢弃。这一规则用于 `run`、`answer` 和 `linger`，手动打洞同样适用，符合 `Traversal::targets` 只允许端口不同的现有约定。比较前须把 IPv4 映射地址规范化，`linger` 目前直接使用原始来源。
+`Search` 只处理来源 IP 属于 `targets` 的探测帧，其余在应答和选路之前丢弃。这一规则用于 `run`、`answer` 和 `linger`，手动打洞同样适用，符合 `Traversal::targets` 的约定：IP 须经可信会合点授权，只有端口可以不同。比较前须把 IPv4 映射地址规范化，`linger` 目前直接使用原始来源。
 
 每个新来源都可能占用一个 NAT 映射，所以每次打洞至多应答 `max(256, 本方组合数)` 个不同来源，与账本所记的数相同。因此两分钟内新增的映射最多是 `max_pairs` 的两倍。
 

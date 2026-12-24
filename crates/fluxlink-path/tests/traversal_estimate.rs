@@ -2,10 +2,12 @@
 //! nothing of the model: it only forwards, translates and filters the probes of real plans.
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
+use std::hash::Hash;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
+use fluxlink_path::native::MAX_TRAVERSAL_TARGETS;
 use fluxlink_path::{ExternalPorts, Pairing, TraversalPlan};
 use fluxlink_proto::nat::{
     FilteringBehavior, MappingBehavior, NatFinding, NatObservation, NatObservationScope,
@@ -22,6 +24,11 @@ const OBSERVED: u16 = 40_000;
 const BLOCK: RangeInclusive<u16> = 20_000..=20_999;
 const COUNTING: PortAllocation = PortAllocation::Sequential { delta: 1 };
 const TRIALS: u16 = 300;
+/// Simulated NATs for each plan of a trial.
+const DRAWS: u16 = 10;
+/// What a side with random ports binds.
+const SOCKETS: u16 = 256;
+const DYNAMIC: RangeInclusive<u16> = 1024..=u16::MAX;
 
 fn block() -> PortAllocation {
     PortAllocation::BlockRandom {
@@ -43,6 +50,7 @@ fn side(
 ) -> ExternalPorts {
     ExternalPorts {
         observed: SocketAddr::from(([203, 0, 113, 7], OBSERVED)),
+        other_addresses: Vec::new(),
         mapping: NatFinding::Observed(mapping),
         filtering: NatFinding::Observed(filtering),
         allocation: NatFinding::Observed(allocation),
@@ -103,7 +111,7 @@ impl Nat {
             open: filtering != Apdf,
             range: match allocation {
                 PortAllocation::BlockRandom { blocks } => blocks.first().cloned(),
-                FullRandom => Some(1024..=u16::MAX),
+                FullRandom => Some(DYNAMIC),
                 PortAllocation::Sequential { .. } | Preserve => None,
             },
             known: kind == Eim || *allocation == Preserve,
@@ -432,6 +440,239 @@ fn hostile_findings_give_a_chance_too() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// What the NAT of a peer really does that could only be described as [`FullRandom`].
+#[derive(Debug, Clone, Copy)]
+enum Real {
+    /// Counts in steps of this size, from at most 200 ports above the observed one.
+    CountsNearby(u16),
+    /// Counts from a port that has nothing to do with the observed one.
+    CountsAnywhere,
+    /// Chooses from a block of 1024 ports around the observed one, for 64 sockets only.
+    Quota,
+    Random,
+}
+
+impl Real {
+    /// The external ports of the peer's sockets.
+    fn ports(self, random: &mut Random) -> TestResult<Vec<u16>> {
+        match self {
+            Self::CountsNearby(step) => {
+                counted(random.port(&(OBSERVED + 1..=OBSERVED + 200))?, step)
+            }
+            Self::CountsAnywhere => counted(random.port(&DYNAMIC)?, 1),
+            Self::Quota => {
+                let start = random.port(&(OBSERVED - 1023..=OBSERVED))?;
+                picked(random, &(start..=start + 1023), 64)
+            }
+            Self::Random => picked(random, &DYNAMIC, usize::from(SOCKETS)),
+        }
+    }
+}
+
+/// One port for each socket. After the last port, the NAT goes on with the first one.
+fn counted(start: u16, step: u16) -> TestResult<Vec<u16>> {
+    let (first, last) = DYNAMIC.into_inner();
+    let size = u32::from(last - first) + 1;
+    (0..u32::from(SOCKETS))
+        .map(|index| -> TestResult<u16> {
+            let offset = (u32::from(start - first) + index * u32::from(step)) % size;
+            Ok(first + u16::try_from(offset)?)
+        })
+        .collect()
+}
+
+/// `count` different ports. The observed one is in use already.
+fn picked(random: &mut Random, range: &RangeInclusive<u16>, count: usize) -> TestResult<Vec<u16>> {
+    let mut seen = HashSet::from([OBSERVED]);
+    let mut ports = Vec::with_capacity(count);
+    while ports.len() < count {
+        let port = random.port(range)?;
+        if seen.insert(port) {
+            ports.push(port);
+        }
+    }
+    Ok(ports)
+}
+
+/// 1 if a side with one known address finds a peer whose sockets have these addresses. All of
+/// them send to it, so their NAT admits it. Its own NAT admits the addresses to which it has
+/// sent. So exactly a target that is one of them opens a path, in the second pass at the latest.
+fn found<T: Eq + Hash>(targets: &HashSet<T>, sockets: &[T]) -> u32 {
+    u32::from(sockets.iter().any(|socket| targets.contains(socket)))
+}
+
+fn rate(found: u32) -> f64 {
+    f64::from(found) / (f64::from(TRIALS) * f64::from(DRAWS))
+}
+
+#[test]
+fn one_plan_also_finds_nats_that_only_look_random() -> TestResult {
+    const BUDGET: u16 = 1024;
+    let stable = side(Eim, Apdf, Preserve);
+    let described = side(Apdm, Apdf, FullRandom);
+    let back = TraversalPlan::new(&described, &stable, BUDGET)?;
+    assert_eq!(back.sockets, usize::from(SOCKETS));
+    assert_eq!(back.targets, [stable.observed]);
+
+    let mut cases = [
+        (Real::CountsNearby(1), 0.99),
+        (Real::CountsNearby(2), 0.99),
+        (Real::CountsAnywhere, 0.99),
+        (Real::Quota, 0.95),
+        (Real::Random, 0.95),
+    ]
+    .map(|(real, least)| (real, least, 0, 0));
+    let mut nat = Random(1);
+    let mut guess = Random(!1);
+    for _ in 0..TRIALS {
+        let plan = TraversalPlan::new(&stable, &described, BUDGET)?;
+        let planned: HashSet<u16> = plan.targets.iter().map(SocketAddr::port).collect();
+        assert_eq!(planned.len(), usize::from(BUDGET));
+        let independent = (0..BUDGET)
+            .map(|_| guess.port(&DYNAMIC))
+            .collect::<TestResult<HashSet<u16>>>()?;
+        for (real, _, by_plan, by_chance) in &mut cases {
+            for _ in 0..DRAWS {
+                let ports = real.ports(&mut nat)?;
+                *by_plan += found(&planned, &ports);
+                *by_chance += found(&independent, &ports);
+            }
+        }
+    }
+    for (real, least, by_plan, by_chance) in cases {
+        let (by_plan, by_chance) = (rate(by_plan), rate(by_chance));
+        println!("{real:?}: {by_plan:.4} by plan, {by_chance:.4} by independent random ports");
+        assert!(by_plan >= least, "{by_plan} for {real:?}");
+        // Against really random ports, both have the same chance. Five standard deviations of
+        // the difference are less than 0.02.
+        assert!(
+            by_plan > by_chance - 0.03,
+            "{by_plan} after {by_chance} for {real:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_second_public_address_is_searched_as_well() -> TestResult {
+    let stable = side(Eim, Apdf, Preserve);
+    let one = side(Apdm, Apdf, FullRandom);
+    let addresses = [one.observed.ip(), IpAddr::from([198, 51, 100, 9])];
+    let two = ExternalPorts {
+        other_addresses: addresses.iter().skip(1).copied().collect(),
+        ..one.clone()
+    };
+    let mut nat = Random(2);
+    for budget in [512, 2048] {
+        let (mut by_both, mut by_one) = (0, 0);
+        for _ in 0..TRIALS {
+            let plan = TraversalPlan::new(&stable, &two, budget)?;
+            // Any part of the list from its start covers both addresses equally.
+            for targets in plan.targets.chunks(addresses.len()) {
+                assert!(targets.iter().map(SocketAddr::ip).eq(addresses));
+            }
+            let both: HashSet<SocketAddr> = plan.targets.into_iter().collect();
+            assert_eq!(both.len(), usize::from(budget));
+            let plan = TraversalPlan::new(&stable, &one, budget)?;
+            let only: HashSet<SocketAddr> = plan.targets.into_iter().collect();
+            for _ in 0..DRAWS {
+                let sockets: Vec<SocketAddr> = Real::Random
+                    .ports(&mut nat)?
+                    .into_iter()
+                    .zip(addresses.into_iter().cycle())
+                    .map(|(port, ip)| SocketAddr::new(ip, port))
+                    .collect();
+                by_both += found(&both, &sockets);
+                by_one += found(&only, &sockets);
+            }
+        }
+        let (by_both, by_one) = (rate(by_both), rate(by_one));
+        let expected = chance(&stable, &two, budget)?;
+        println!(
+            "two addresses, budget {budget}: {by_both:.4} for both, {by_one:.4} for one, \
+             {expected:.4} estimated"
+        );
+        assert!(
+            (by_both - expected).abs() < 0.05,
+            "{by_both} instead of {expected} with {budget}"
+        );
+        // A single address has no use for more than 1024 ports.
+        if budget == 2048 {
+            assert!(by_both >= 0.95, "{by_both}");
+            assert!(by_one < by_both - 0.05, "{by_one} and {by_both}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn hostile_address_lists_are_cut_and_stay_within_the_budget() -> TestResult {
+    let observed = side(Eim, Apdf, Preserve).observed.ip();
+    let other = IpAddr::from([198, 51, 100, 9]);
+    let first = u32::from(Ipv4Addr::new(11, 0, 0, 1));
+    let mut addresses = vec![
+        observed,
+        IpAddr::from(Ipv4Addr::UNSPECIFIED),
+        IpAddr::from(Ipv6Addr::UNSPECIFIED),
+        IpAddr::from(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+        other,
+        other,
+        observed,
+    ];
+    addresses.extend((first..first + 10_000).map(|ip| IpAddr::from(Ipv4Addr::from(ip))));
+    let used = [
+        observed,
+        other,
+        IpAddr::from([11, 0, 0, 1]),
+        IpAddr::from([11, 0, 0, 2]),
+    ];
+    let seen = |plan: &TraversalPlan| {
+        let mut seen = Vec::new();
+        for target in &plan.targets {
+            if !seen.contains(&target.ip()) {
+                seen.push(target.ip());
+            }
+        }
+        seen
+    };
+    let listed = |mut side: ExternalPorts| {
+        side.other_addresses.clone_from(&addresses);
+        side
+    };
+
+    let stable = side(Eim, Apdf, Preserve);
+    let locals = [
+        stable.clone(),
+        side(Adm, Apdf, FullRandom),
+        side(Apdm, Apdf, block()),
+    ];
+    for allocation in [Preserve, COUNTING, block(), FullRandom] {
+        let remote = listed(side(Apdm, Apdf, allocation));
+        for local in &locals {
+            for budget in [1, 2, 3, 5, 100, 1024, 4096, u16::MAX] {
+                let plan = TraversalPlan::new(local, &remote, budget)?;
+                assert!(pairs(&plan).len() <= usize::from(budget), "{budget}");
+                assert!(plan.targets.len() <= MAX_TRAVERSAL_TARGETS);
+                assert!(used.starts_with(&seen(&plan)), "{:?}", seen(&plan));
+                let distinct: HashSet<&SocketAddr> = plan.targets.iter().collect();
+                assert_eq!(distinct.len(), plan.targets.len());
+            }
+        }
+    }
+
+    let random = listed(side(Apdm, Apdf, FullRandom));
+    let plan = TraversalPlan::new(&stable, &random, u16::MAX)?;
+    assert_eq!(plan.targets.len(), MAX_TRAVERSAL_TARGETS);
+    assert_eq!(seen(&plan), used);
+
+    // In step with a NAT that counts, there is no time for a second address.
+    let counting = listed(side(Apdm, Apdf, COUNTING));
+    let plan = TraversalPlan::new(&counting, &counting, 4096)?;
+    assert_eq!(plan.pairing, Pairing::Aligned);
+    assert_eq!(seen(&plan), [observed]);
     Ok(())
 }
 

@@ -181,6 +181,7 @@ impl Profile {
     pub(crate) fn at(&self, observed: SocketAddr) -> ExternalPorts {
         ExternalPorts {
             observed,
+            other_addresses: Vec::new(),
             mapping: self.mapping,
             filtering: self.filtering,
             allocation: self.allocation.clone(),

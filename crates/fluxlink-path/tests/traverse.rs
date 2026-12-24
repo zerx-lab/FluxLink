@@ -4,10 +4,12 @@
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ed25519_dalek::SigningKey;
-use fluxlink_path::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
+use fluxlink_path::native::{
+    MAX_TRAVERSAL_TARGETS, NativeEndpoint, NativeError, NativeSession, SessionGuards,
+};
 use fluxlink_path::rpk::Identity;
 use fluxlink_path::{
     AuthDecision, ExternalPorts, Pairing, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
@@ -247,6 +249,51 @@ async fn two_moving_sides_meet_and_warm_up_does_no_harm() -> TestResult {
 }
 
 #[tokio::test]
+async fn warmed_up_sockets_meet_a_single_one_that_knows_them() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let (a, b) = (endpoint(A, &policy)?, endpoint(B, &policy)?);
+    let (sockets, ports) = pool(8)?;
+    let mut many = aim(sockets, vec![b.local_addr()?]);
+    many.warmup_ttl = Some(3);
+    let single = aim(Vec::new(), ports);
+    let (left, right) = both(10, 64, (&a, many), (&b, single)).await?;
+    exchange(&left, &right).await
+}
+
+/// Time between the first two packets of a search to an address where nobody answers.
+async fn first_gap(id: u8, warmup_ttl: Option<u32>) -> TestResult<Duration> {
+    let a = endpoint(A, &Arc::new(Policy::default()))?;
+    let (sockets, _) = pool(1)?;
+    let silent = bind()?;
+    silent.set_nonblocking(true)?;
+    let silent = tokio::net::UdpSocket::from_std(silent)?;
+    let mut traversal = aim(sockets, vec![silent.local_addr()?]);
+    traversal.warmup_ttl = warmup_ttl;
+    let searching = a.traverse(peer(B), ticket(id, 8)?, traversal);
+    let listening = async {
+        let mut buf = [0; 64];
+        silent.recv_from(&mut buf).await?;
+        let first = Instant::now();
+        silent.recv_from(&mut buf).await?;
+        Ok::<_, Box<dyn std::error::Error>>(first.elapsed())
+    };
+    tokio::select! {
+        ended = searching => Err(format!("ended without a peer: {ended:?}").into()),
+        gap = timeout(LIMIT, listening) => gap?,
+    }
+}
+
+#[tokio::test]
+async fn normal_probes_leave_the_first_packets_to_the_peer_after_a_warm_up() -> TestResult {
+    // Loopback ignores the hop limit, so the warm-up arrives here.
+    let gap = first_gap(11, Some(3)).await?;
+    assert!(gap >= Duration::from_millis(900), "{gap:?}");
+    let gap = first_gap(12, None).await?;
+    assert!(gap < Duration::from_millis(900), "{gap:?}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn aligned_pairs_use_each_target_once() -> TestResult {
     let policy = Arc::new(Policy::default());
     let (a, b) = (endpoint(A, &policy)?, endpoint(B, &policy)?);
@@ -397,7 +444,7 @@ async fn pairs_are_paid_from_the_signed_budget_and_revocation_ends_the_search() 
             .await,
         Err(NativeError::NoCandidates)
     ));
-    let too_many = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9)); 1025];
+    let too_many = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 9)); MAX_TRAVERSAL_TARGETS + 1];
     assert!(matches!(
         a.traverse(peer(B), ticket(7, 5)?, aim(Vec::new(), too_many))
             .await,
@@ -409,6 +456,7 @@ async fn pairs_are_paid_from_the_signed_budget_and_revocation_ends_the_search() 
 fn ports(mapping: MappingBehavior, allocation: PortAllocation) -> ExternalPorts {
     ExternalPorts {
         observed: SocketAddr::from(([203, 0, 113, 7], 40_000)),
+        other_addresses: Vec::new(),
         mapping: NatFinding::Observed(mapping),
         filtering: NatFinding::Unknown,
         allocation: NatFinding::Observed(allocation),

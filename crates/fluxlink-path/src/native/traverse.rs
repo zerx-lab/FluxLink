@@ -42,7 +42,7 @@ mod estimate;
 /// Most sockets that one traversal may use.
 pub const MAX_TRAVERSAL_SOCKETS: usize = 256;
 /// Most addresses that one traversal may try.
-pub const MAX_TRAVERSAL_TARGETS: usize = 1024;
+pub const MAX_TRAVERSAL_TARGETS: usize = 4096;
 
 const LIMIT: Duration = Duration::from_secs(15);
 /// At most 1600 packets of 20 bytes per second.
@@ -51,9 +51,16 @@ const BATCH: usize = 8;
 /// Between two passes over all pairs, the first of which often finds the other side closed.
 const PASS_GAP: Duration = Duration::from_millis(300);
 const PASSES: u32 = 6;
+/// Most pairs that get a warm-up packet, which takes one second.
+const MAX_WARM_UP: usize = 1600;
+/// From the last warm-up packet to the first pass, for the peer's packets to come first.
+const WARM_UP_HOLD: Duration = Duration::from_secs(1);
 /// Most pairs of one plan. Probing each of them once takes 12.5 seconds, which leaves the rest
-/// of [`LIMIT`] to select a path.
+/// of [`LIMIT`] to select a path and to start QUIC, if there is no warm-up.
 pub(super) const MAX_PAIRS: usize = 20_000;
+/// Most pairs of a search with a warm-up, which takes up to two seconds of [`LIMIT`]. Probing
+/// each of them once takes 10.5 seconds, so as much time is left as after [`MAX_PAIRS`].
+const MAX_WARMED_PAIRS: usize = 16_800;
 /// Wait for a later peer after the last pass, unless the search lasts until [`LIMIT`].
 const LAST_WAIT: Duration = Duration::from_secs(2);
 const SELECT_INTERVAL: Duration = Duration::from_millis(100);
@@ -78,7 +85,16 @@ const SEQUENTIAL_SOCKETS: usize = 8;
 const SEQUENTIAL_WINDOW: usize = 64;
 const BLOCK_SOCKETS: usize = 64;
 const BLOCK_TARGETS: usize = 128;
+/// For each address of a NAT with [`PortAllocation::FullRandom`].
+const RANDOM_TARGETS: usize = 1024;
 const FIRST_DYNAMIC_PORT: u16 = 1024;
+/// Distance from the observed port within which half of the [`RANDOM_TARGETS`] lie.
+const NEAR_SPAN: u16 = 1024;
+/// Most addresses of one side that a plan covers.
+const MAX_EXTERNAL_ADDRESSES: usize = 4;
+/// Most entries of [`ExternalPorts::other_addresses`] that are looked at. The peer supplies
+/// them, in any number.
+const MAX_LISTED_ADDRESSES: usize = 64;
 const ALIGNED_TARGETS: usize = 512;
 /// Uncertainty about the peer's first port in [`Pairing::Aligned`], in steps. The estimated
 /// success is fitted to it.
@@ -91,10 +107,23 @@ pub struct ExternalPorts {
     /// [move](Self::moves), the newest one of any socket, because prediction starts there:
     /// see [`crate::observe_external_address`].
     pub observed: SocketAddr,
+    /// Further public addresses that the trusted rendezvous has seen for this side. Fill this
+    /// if its NAT takes new mappings from a pool of addresses, as those of carriers may do, and
+    /// leave it empty if nothing is known. The peer then tries the ports on each address, which
+    /// costs as many times the packets.
+    ///
+    /// Both peers must plan with the same list in the same order. Every address must be
+    /// authorized by the trusted rendezvous, as [`Traversal::targets`] demands: never take one
+    /// on the peer's word alone. A plan uses at most four addresses, with the observed one, and
+    /// ignores repeated and unspecified ones and those of another family.
+    pub other_addresses: Vec<IpAddr>,
     pub mapping: NatFinding<MappingBehavior>,
     /// Only for [`TraversalPlan::estimated_success`]. Without a conclusion, the NAT counts as
     /// one that admits only the addresses to which this side has sent.
     pub filtering: NatFinding<FilteringBehavior>,
+    /// A host that knows only that the port moves, but not how, should state
+    /// [`PortAllocation::FullRandom`]. Its targets also suit NATs that count or that hand out
+    /// ports in blocks, while without a finding only the observed port is tried.
     pub allocation: NatFinding<PortAllocation>,
 }
 
@@ -107,7 +136,8 @@ fn owned<T: Clone>(finding: NatFinding<&T>) -> NatFinding<T> {
 }
 
 impl ExternalPorts {
-    /// Takes the current findings of `profile` for the scope in which it was collected.
+    /// Takes the current findings of `profile` for the scope in which it was collected. The
+    /// profile names no [other addresses](Self::other_addresses): add them afterwards.
     pub fn from_profile(
         observed: SocketAddr,
         profile: &NatProfile,
@@ -116,6 +146,7 @@ impl ExternalPorts {
     ) -> Self {
         Self {
             observed,
+            other_addresses: Vec::new(),
             mapping: owned(profile.mapping.finding_at(scope, now)),
             filtering: owned(profile.filtering.finding_at(scope, now)),
             allocation: owned(profile.port_alloc.finding_at(scope, now)),
@@ -143,6 +174,26 @@ impl ExternalPorts {
             ) if *allocation != PortAllocation::Preserve => Some(allocation),
             _ => None,
         }
+    }
+
+    /// Where the external ports may be, the observed address first.
+    fn addresses(&self) -> Vec<IpAddr> {
+        let observed = self.observed.ip().to_canonical();
+        let mut addresses = Vec::with_capacity(MAX_EXTERNAL_ADDRESSES);
+        addresses.push(observed);
+        for address in self.other_addresses.iter().take(MAX_LISTED_ADDRESSES) {
+            if addresses.len() >= MAX_EXTERNAL_ADDRESSES {
+                break;
+            }
+            let address = address.to_canonical();
+            if address.is_ipv4() == observed.is_ipv4()
+                && !address.is_unspecified()
+                && !addresses.contains(&address)
+            {
+                addresses.push(address);
+            }
+        }
+        addresses
     }
 
     fn sockets(&self) -> usize {
@@ -211,12 +262,13 @@ impl Layout {
             };
         }
         let mut sockets = local.sockets();
-        let wanted = match remote.moving() {
-            None | Some(PortAllocation::Preserve) => 1,
+        let ports = match remote.moving() {
+            None | Some(PortAllocation::Preserve) => 1_usize,
             Some(PortAllocation::Sequential { .. }) => SEQUENTIAL_WINDOW,
             Some(PortAllocation::BlockRandom { .. }) => BLOCK_TARGETS,
-            Some(PortAllocation::FullRandom) => MAX_TRAVERSAL_TARGETS,
+            Some(PortAllocation::FullRandom) => RANDOM_TARGETS,
         };
+        let wanted = ports.saturating_mul(remote.addresses().len());
         if sockets.max(1).saturating_mul(wanted) > budget {
             // Collisions grow with the product, so split the budget evenly between both.
             let side = budget.isqrt().max(1);
@@ -382,8 +434,22 @@ impl ExternalPorts {
         Ok(targets)
     }
 
-    /// Up to `count` distinct addresses. The observed one comes first.
+    /// Up to `count` distinct targets. The observed one comes first. Every address gets the same
+    /// ports, and each port is tried on all of them before the next one, so that a cut list
+    /// still covers them evenly.
     fn predict(&self, count: usize) -> Result<Vec<SocketAddr>, NativeError> {
+        let addresses = self.addresses();
+        let ports = self.predict_ports(count.div_ceil(addresses.len().max(1)))?;
+        Ok(ports
+            .iter()
+            .flat_map(|port| addresses.iter().map(move |ip| SocketAddr::new(*ip, *port)))
+            .take(count)
+            .collect())
+    }
+
+    /// Up to `count` distinct ports, at most as many as [`Layout::new`] wants per address. The
+    /// observed one comes first.
+    fn predict_ports(&self, count: usize) -> Result<Vec<u16>, NativeError> {
         let mut ports = vec![self.observed.port()];
         match self.moving() {
             None | Some(PortAllocation::Preserve) => {}
@@ -400,18 +466,83 @@ impl ExternalPorts {
                     ports.push(port);
                 }
             }
-            Some(
-                allocation @ (PortAllocation::BlockRandom { .. } | PortAllocation::FullRandom),
-            ) => {
+            Some(allocation @ PortAllocation::BlockRandom { .. }) => {
                 let candidates: Vec<u16> = self.random_ports(allocation).collect();
                 sample(&candidates, count, &mut ports)?;
             }
+            Some(PortAllocation::FullRandom) => return spread(self.observed.port(), count),
         }
-        Ok(ports
-            .into_iter()
-            .map(|port| SocketAddr::new(self.observed.ip(), port))
-            .collect())
+        Ok(ports)
     }
+}
+
+/// `count` distinct ports, from one to [`RANDOM_TARGETS`]: the observed one, then in turn one
+/// near it and one from the whole range.
+///
+/// Against truly random ports, any distinct ports have the same chance. But a NAT that counts,
+/// or that gives each subscriber a block, hands out neighbouring ports. An even spacing cannot
+/// miss those, while random guesses can.
+fn spread(observed: u16, count: usize) -> Result<Vec<u16>, NativeError> {
+    let others = count.saturating_sub(1);
+    let far = others / 2;
+    let near = others.saturating_sub(far);
+    let width = NEAR_SPAN.saturating_mul(2);
+    // Shifted at the ends of the range, not shortened.
+    let low = observed
+        .saturating_sub(NEAR_SPAN)
+        .clamp(FIRST_DYNAMIC_PORT, u16::MAX.saturating_sub(width));
+
+    let mut taken = HashSet::with_capacity(count);
+    taken.insert(observed);
+    let near = comb(low, low.saturating_add(width), near, &mut taken)?;
+    let far = comb(FIRST_DYNAMIC_PORT, u16::MAX, far, &mut taken)?;
+    let mut far = far.into_iter();
+    let mut ports = Vec::with_capacity(count);
+    ports.push(observed);
+    for port in near {
+        ports.push(port);
+        ports.extend(far.next());
+    }
+    Ok(ports)
+}
+
+/// `count` evenly spaced ports from `low` to `high` with a random phase, in random order. Odd
+/// and even ports alternate, so that a NAT that counts by two cannot slip through. No gap is
+/// longer than the spacing, rounded up to an odd number.
+///
+/// Where a port is already `taken`, the next free one is added instead, so the gaps stay as
+/// they are. The range must have more ports than `count` and those `taken` together.
+fn comb(
+    low: u16,
+    high: u16,
+    count: usize,
+    taken: &mut HashSet<u16>,
+) -> Result<Vec<u16>, NativeError> {
+    let width = (low..=high).len();
+    // Leaves room at the end for the step that corrects the parity.
+    let phase = below(width.saturating_sub(count))?;
+    let mut ports = Vec::with_capacity(count);
+    for index in 0..count {
+        let place = index
+            .saturating_mul(width)
+            .saturating_add(phase)
+            .checked_div(count)
+            .unwrap_or(0);
+        let offset = place.saturating_add((place ^ index ^ phase) & 1);
+        let mut port = low.saturating_add(u16::try_from(offset).unwrap_or(0));
+        while !taken.insert(port) {
+            port = if port >= high {
+                low
+            } else {
+                port.saturating_add(1)
+            };
+        }
+        // Shuffles while filling. Both positions exist.
+        ports.push(port);
+        let other = below(ports.len())?;
+        ports.swap(index, other);
+    }
+    Ok(ports)
 }
 
 /// A random number below `end`, or zero. The bias of the remainder does not matter here.
@@ -451,8 +582,29 @@ pub struct Traversal {
     pub pairing: Pairing,
     /// Hop limit of one extra first packet per pair, which opens the local NAT but expires
     /// before it reaches the peer's. Some NATs block a source after an unexpected packet.
+    /// With this, the peer's packets leave first, so that ours are expected at its NAT.
+    ///
+    /// Useful for the side with many sockets when the peer has a single known port. The limit
+    /// must be high enough to pass the NAT of the own carrier and too low to reach the peer's,
+    /// e.g. 3 to 5. `None` sends no such packets.
+    ///
+    /// Delays this side's first normal probes by up to two seconds of the search: up to one
+    /// to send the packets, for the first 1600 pairs at most, and one to wait for the peer.
+    /// Probes that arrive in that second are answered at once. To make up for the delay, only
+    /// the first 16800 pairs are tried and paid for, fewer than a plan may have.
+    ///
     /// Needs `sockets`, because the limit would also apply to QUIC on a shared socket.
+    /// Ignored for [`Pairing::Aligned`]: it would use up the ports that the peer predicts, and
+    /// both sides have to start together.
     pub warmup_ttl: Option<u32>,
+}
+
+impl Traversal {
+    /// The hop limit of the warm-up, or `None` if there will be none.
+    fn warm_up_ttl(&self) -> Option<u32> {
+        let possible = !self.sockets.is_empty() && self.pairing == Pairing::Grid;
+        self.warmup_ttl.filter(|_| possible)
+    }
 }
 
 /// Seals and opens the probes of one search.
@@ -626,20 +778,27 @@ struct Search<'a> {
     pairs: Vec<(usize, SocketAddr)>,
     /// Ends soon after the last pass. Otherwise the peer may start late.
     prompt: bool,
+    /// Of the first pass. Later than now only after a warm-up.
+    start: Instant,
     first_nonce: u32,
     issued: u32,
 }
 
 impl<'a> Search<'a> {
     /// `port` and `local` are those of the shared socket, which probes if `sockets` is empty.
-    /// Sends the warm-up, so the pairs must be paid for.
-    fn new(
+    /// Sends the warm-up, so the pairs must be paid for and the caller's deadline and
+    /// authorization must cover this call. Without a warm-up it does not wait. `warm_up_ttl`
+    /// is that of [`Traversal::warm_up_ttl`].
+    async fn new(
         codec: Codec,
         (port, local): (&'a ProbePort, SocketAddr),
         sockets: Vec<std::net::UdpSocket>,
-        (pairs, pairing): (Vec<(usize, SocketAddr)>, Pairing),
-        warmup_ttl: Option<u32>,
+        (mut pairs, pairing): (Vec<(usize, SocketAddr)>, Pairing),
+        warm_up_ttl: Option<u32>,
     ) -> Result<Self, NativeError> {
+        let first_nonce = u32::from_be_bytes(random()?);
+        let mut issued = 0;
+        let mut start = Instant::now();
         let lanes = if sockets.is_empty() {
             // Listens before the first packet leaves, to hear every answer.
             let (inbox, tap) = port.taps().listen(codec.tag, INBOX);
@@ -653,9 +812,13 @@ impl<'a> Search<'a> {
             for socket in &sockets {
                 socket.set_nonblocking(true)?;
             }
-            if let Some(ttl) = warmup_ttl {
-                let frame = codec.frame(ProbeKind::Request, false, u32::from_be_bytes(random()?));
-                warm_up(&sockets, &pairs, ttl, &frame);
+            if let Some(ttl) = warm_up_ttl {
+                // All packets share one nonce. An answer to any of them proves its path.
+                let frame = codec.frame(ProbeKind::Request, false, first_nonce);
+                issued = 1;
+                warm_up(&sockets, &mut pairs, ttl, &frame).await;
+                let now = Instant::now();
+                start = now.checked_add(WARM_UP_HOLD).unwrap_or(now);
             }
             let pool: Result<_, _> = sockets.into_iter().map(UdpSocket::from_std).collect();
             Lanes::Pool(pool?)
@@ -666,8 +829,9 @@ impl<'a> Search<'a> {
             sources: Sources::new(&pairs),
             pairs,
             prompt: pairing == Pairing::Aligned,
-            first_nonce: u32::from_be_bytes(random()?),
-            issued: 0,
+            start,
+            first_nonce,
+            issued,
         })
     }
 
@@ -717,7 +881,7 @@ impl<'a> Search<'a> {
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut cursor = 0_usize;
         let mut passes = 0;
-        let mut resume = Instant::now();
+        let mut resume = self.start;
         let mut selecting: Option<Selecting> = None;
         loop {
             tokio::select! {
@@ -845,15 +1009,45 @@ async fn linger(socket: &UdpSocket, lane: usize, codec: &Codec, sources: &mut So
     let _quiet = timeout(LINGER, answering).await;
 }
 
-/// Sends one packet per pair that opens this side's NAT only. Failure costs only the benefit.
-fn warm_up(sockets: &[std::net::UdpSocket], pairs: &[(usize, SocketAddr)], ttl: u32, frame: &[u8]) {
-    for (lane, socket) in sockets.iter().enumerate() {
-        let Ok(_guard) = LowTtlGuard::enter(socket, ttl) else {
-            return;
-        };
-        for (_, target) in pairs.iter().filter(|(index, _)| *index == lane) {
-            let _lost = socket.send_to(frame, target);
+/// Sends one packet per pair, for the first [`MAX_WARM_UP`], that opens this side's NAT only.
+/// Failure costs only the benefit. Reorders pairs within a batch, which leaves in one go.
+async fn warm_up(
+    sockets: &[std::net::UdpSocket],
+    pairs: &mut [(usize, SocketAddr)],
+    ttl: u32,
+    frame: &[u8],
+) {
+    let mut ticks = interval(TICK);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let count = pairs.len().min(MAX_WARM_UP);
+    let warmed = pairs.get_mut(..count).unwrap_or_default();
+    for batch in warmed.chunks_mut(BATCH) {
+        ticks.tick().await;
+        // One change of the hop limit per socket.
+        batch.sort_by_key(|(lane, _)| *lane);
+        for group in batch.chunk_by(|(left, _), (right, _)| left == right) {
+            send_low(sockets, group, ttl, frame);
         }
+    }
+}
+
+/// Sends to all targets of one socket. Not async, because the guard must not live across an
+/// await: it locks the whole process and is not `Send`.
+fn send_low(
+    sockets: &[std::net::UdpSocket],
+    group: &[(usize, SocketAddr)],
+    ttl: u32,
+    frame: &[u8],
+) {
+    let socket = group.first().and_then(|(lane, _)| sockets.get(*lane));
+    let Some(socket) = socket else {
+        return;
+    };
+    let Ok(_guard) = LowTtlGuard::enter(socket, ttl) else {
+        return;
+    };
+    for (_, target) in group {
+        let _lost = socket.send_to(frame, target);
     }
 }
 
@@ -864,7 +1058,8 @@ impl NativeEndpoint {
     ///
     /// Debits one signed punch attempt per pair of socket and target, from the same ledger as
     /// [`Self::punch`]. Pairs beyond the budget are left out. A pair is probed up to six
-    /// times. The call ends after 15 seconds at the latest.
+    /// times, after one packet more with [`Traversal::warmup_ttl`]. The call ends after 15
+    /// seconds at the latest, warm-up included.
     ///
     /// This is expensive for NATs on the way, and its success is a matter of chance. Try
     /// [`Self::punch`] first.
@@ -901,28 +1096,33 @@ impl NativeEndpoint {
         traversal: Traversal,
         deadline: Instant,
     ) -> Result<NativeSession, NativeError> {
+        let warm_up_ttl = traversal.warm_up_ttl();
         let Traversal {
             sockets,
             targets,
             pairing,
-            warmup_ttl,
+            ..
         } = traversal;
         let peers = auth.peers();
         let ticket = auth.check(unix_time()?, self.guards.policy.as_ref())?;
         let local = self.local_addr()?;
         let mut pairs = pairs((local, self.ipv6_only), &sockets, &targets, pairing)?;
+        if warm_up_ttl.is_some() {
+            pairs.truncate(MAX_WARMED_PAIRS);
+        }
         pairs.truncate(state.reserve(ticket, peers.remote, pairs.len())?);
         self.guards.require_udp()?;
         let initiator = peers.initiator != peers.remote;
         let codec = Codec::of_ticket(ticket, initiator);
         let shared = (&state.port, local);
         let pairs = (pairs, pairing);
-        let mut search = Search::new(codec, shared, sockets, pairs, warmup_ttl)?;
         let route = ConnectionPath::Direct;
-        let searching = self
-            .guards
-            .while_authorized(route, Some(&auth), search.run());
-        let hit = bounded(deadline, NativeError::PunchTimeout, searching).await?;
+        let searching = self.guards.while_authorized(route, Some(&auth), async {
+            let mut search = Search::new(codec, shared, sockets, pairs, warm_up_ttl).await?;
+            let hit = search.run().await?;
+            Ok((search, hit))
+        });
+        let (mut search, hit) = bounded(deadline, NativeError::PunchTimeout, searching).await?;
         // QUIC continues on a pair that has been paid for.
         state.refund(ticket);
 
@@ -1083,16 +1283,20 @@ impl Live {
         traversal: Traversal,
         beside: Beside<impl FnOnce(usize) -> usize>,
     ) -> Result<Ending, NativeError> {
+        let warm_up_ttl = traversal.warm_up_ttl();
         let Traversal {
             sockets,
             targets,
             pairing,
-            warmup_ttl,
+            ..
         } = traversal;
         let deadline = Instant::now().checked_add(LIMIT);
         let deadline = deadline.ok_or(NativeError::Clock)?;
         let local = relay.gate.local();
         let mut pairs = pairs((local, false), &sockets, &targets, pairing)?;
+        if warm_up_ttl.is_some() {
+            pairs.truncate(MAX_WARMED_PAIRS);
+        }
         pairs.truncate((beside.pay)(pairs.len()));
         if pairs.is_empty() {
             return Err(NativeError::PunchBudget);
@@ -1101,15 +1305,19 @@ impl Live {
         let initiator = codec.role == FROM_INITIATOR;
         let shared = (&*relay.port, local);
         let pairs = (pairs, pairing);
-        let mut search = Search::new(codec, shared, sockets, pairs, warmup_ttl)?;
-        search.prompt = beside.prompt;
-        let searching = bounded(deadline, NativeError::PunchTimeout, search.run());
-        let hit = tokio::select! {
+        let prompt = beside.prompt;
+        let searching = bounded(deadline, NativeError::PunchTimeout, async {
+            let mut search = Search::new(codec, shared, sockets, pairs, warm_up_ttl).await?;
+            search.prompt = prompt;
+            let hit = search.run().await?;
+            Ok((search, hit))
+        });
+        let (mut search, hit) = tokio::select! {
             // The automatic search can still be faster.
             () = self.on_direct_path() => return Ok(Ending::Overtaken),
-            hit = searching => match hit {
+            found = searching => match found {
                 Err(NativeError::PunchTimeout) => return Ok(Ending::Nothing),
-                hit => hit?,
+                found => found?,
             },
         };
 
@@ -1191,6 +1399,7 @@ mod tests {
             for port in [1, 9, 125, 150, 200, 1024, 40_000, u16::MAX] {
                 let external = ExternalPorts {
                     observed: SocketAddr::new("192.0.2.1".parse()?, port),
+                    other_addresses: Vec::new(),
                     mapping: NatFinding::Unknown,
                     filtering: NatFinding::Unknown,
                     allocation: NatFinding::Unknown,
@@ -1200,6 +1409,38 @@ mod tests {
                     external.random_ports(allocation).count(),
                     "{port} {allocation:?}"
                 );
+            }
+        }
+        Ok(())
+    }
+
+    /// Most ports in a row, from `first` in steps of `step`, that are not in `ports`.
+    fn longest_miss(ports: &HashSet<u16>, first: u16, step: usize) -> usize {
+        let (mut longest, mut missed) = (0, 0);
+        for port in (first..=u16::MAX).step_by(step) {
+            missed = if ports.contains(&port) { 0 } else { missed + 1 };
+            longest = longest.max(missed);
+        }
+        longest
+    }
+
+    #[test]
+    fn spread_ports_miss_no_run_of_neighbours() -> Result<(), Box<dyn std::error::Error>> {
+        let ends = [1023, 1024, 1025, 2047, 2048, 63_487, 64_512, 65_534, 65_535];
+        for observed in (1..=u16::MAX).step_by(4999).chain(ends) {
+            for count in [1, 2, 64, 1024] {
+                let ports = spread(observed, count)?;
+                assert_eq!(ports.first(), Some(&observed));
+                assert!(ports.iter().skip(1).all(|port| *port >= 1024));
+                let distinct: HashSet<u16> = ports.iter().copied().collect();
+                assert_eq!((ports.len(), distinct.len()), (count, count), "{observed}");
+                if count < 1024 {
+                    continue;
+                }
+                for (first, step) in [(1024, 1), (1024, 2), (1025, 2)] {
+                    let missed = longest_miss(&distinct, first, step);
+                    assert!(missed < 256, "{missed} from {first} by {step}: {observed}");
+                }
             }
         }
         Ok(())
