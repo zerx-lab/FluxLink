@@ -46,6 +46,7 @@ fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶
    - 若涉及文档示例：`cargo test --doc -p <crate>`
    - 若变动 `Cargo.toml` / `Cargo.lock`：`cargo deny check`
    - 快捷入口：`/verify`（见 `.omp/commands/verify.md`）或派发只读 `build-verifier` 子代理。
+6. **协议变更须成套提交**：改变线上字节、编号、票据声明、上限或会话规则时，同一次变更须更新 `docs/10`、`docs/11`、`conformance/` 与测试。流程见 `docs/10` 第 9 节，复查用 `/protocol-review`。
 
 ---
 
