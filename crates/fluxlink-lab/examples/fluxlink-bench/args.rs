@@ -1,6 +1,7 @@
 //! Command line. Everything that can be refused is refused before the first measurement.
 use std::time::Duration;
 
+use super::link::LinkSpec;
 use super::stats::Stat;
 
 /// The stream limit of a native session.
@@ -18,20 +19,27 @@ SCENARIOS:
   direct       Throughput of a direct session: one stream, then --streams
   relay        The same through a real rendezvous relay
   congestion   Direct throughput, one stream: default and yielding controller in turn
+  wan          What arrives over an emulated path with limited rate, delay and random loss:
+               default, BBR and yielding controller in turn
   takeover     Promotion to a direct path, then loss of that path under a running stream
   connect      Time until both ends have an authorized session, direct and relayed
   all          Every scenario
 
 OPTIONS:
   --repeat <N>       Measured repetitions, each on new connections
-                     (default 10, takeover 20, connect 100)
+                     (default 10, takeover 20, connect 100, wan 3)
   --warmup <N>       Discarded transfers on each connection before a throughput sample, or
                      discarded repetitions of takeover and connect (default 1, connect 10)
   --size <BYTES>     Bytes per stream, held in memory; suffix K, M or G is binary (default 64M)
   --duration <SECS>  Throughput: repeat the transfer on each stream for at least this time
                      Takeover: run the stream this long before the cut (default 0.5)
+                     Wan: measure this long after the first second (default 5)
                      At most 30
   --streams <N>      Parallel streams of the second throughput sample, 1..=32 (default 8)
+  --rate <MB/S>      Wan: rate of the bottleneck, 0.1..=100 (default 10)
+  --rtt <MS>         Wan: round trip without queue, 0..=1000 (default 40)
+  --queue <MS>       Wan: longest wait in the queue, 1..=5000 (default 100)
+  --loss <PERCENT>   Wan: random loss in each direction, 0..=50 (default 0.1)
   --json             Machine-readable output with all samples
   --at-least <T>     Fail unless a result reaches a limit. T is METRIC:STAT=VALUE,
   --at-most <T>      e.g. connect/relay:p95=50. Repeatable. There are no default limits.
@@ -48,6 +56,7 @@ pub(crate) enum Scenario {
     Direct,
     Relay,
     Congestion,
+    Wan,
     Takeover,
     Connect,
 }
@@ -58,10 +67,11 @@ pub(crate) struct Metric {
 }
 
 impl Scenario {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Direct,
         Self::Relay,
         Self::Congestion,
+        Self::Wan,
         Self::Takeover,
         Self::Connect,
     ];
@@ -71,6 +81,7 @@ impl Scenario {
             Self::Direct => "direct",
             Self::Relay => "relay",
             Self::Congestion => "congestion",
+            Self::Wan => "wan",
             Self::Takeover => "takeover",
             Self::Connect => "connect",
         }
@@ -86,6 +97,8 @@ impl Scenario {
             "--size" => self.is_throughput(),
             "--streams" => matches!(self, Self::Direct | Self::Relay),
             "--duration" => self != Self::Connect,
+            "--warmup" => self != Self::Wan,
+            "--rate" | "--rtt" | "--queue" | "--loss" => self == Self::Wan,
             _ => true,
         }
     }
@@ -101,6 +114,10 @@ impl Scenario {
                     .collect(),
             ),
             Self::Congestion => ("MB/s", vec!["standard".into(), "yielding".into()]),
+            Self::Wan => (
+                "MB/s",
+                ["standard", "bbr", "yielding"].map(String::from).to_vec(),
+            ),
             Self::Takeover => (
                 "ms",
                 [
@@ -156,6 +173,7 @@ pub(crate) struct Options {
     pub(crate) size: usize,
     pub(crate) duration: Option<Duration>,
     pub(crate) streams: u32,
+    pub(crate) link: LinkSpec,
     pub(crate) json: bool,
     pub(crate) allow_debug: bool,
     pub(crate) thresholds: Vec<Threshold>,
@@ -165,6 +183,7 @@ impl Options {
     pub(crate) fn repeat(&self, scenario: Scenario) -> u32 {
         self.repeat.unwrap_or(match scenario {
             Scenario::Direct | Scenario::Relay | Scenario::Congestion => 10,
+            Scenario::Wan => 3,
             Scenario::Takeover => 20,
             Scenario::Connect => 100,
         })
@@ -173,6 +192,7 @@ impl Options {
     pub(crate) fn warmup(&self, scenario: Scenario) -> u32 {
         self.warmup.unwrap_or(match scenario {
             Scenario::Connect => 10,
+            Scenario::Wan => 0,
             _ => 1,
         })
     }
@@ -213,6 +233,19 @@ fn number(flag: &str, value: &str, min: u32, max: u32) -> Result<u32, String> {
         .ok()
         .filter(|number| (min..=max).contains(number))
         .ok_or_else(|| format!("{flag} must be within {min}..={max}: {value}"))
+}
+
+/// A decimal number as a count of millionths.
+fn millionths(flag: &str, value: &str, min: f64, max: f64) -> Result<u64, String> {
+    let number = value.parse().ok().filter(|it| (min..=max).contains(it));
+    number
+        .and_then(|number| Duration::try_from_secs_f64(number).ok())
+        .and_then(|number| u64::try_from(number.as_micros()).ok())
+        .ok_or_else(|| format!("{flag} must be within {min}..={max}: {value}"))
+}
+
+fn milliseconds(flag: &str, value: &str, min: f64, max: f64) -> Result<Duration, String> {
+    millionths(flag, value, min, max).map(Duration::from_nanos)
 }
 
 fn size(value: &str) -> Result<usize, String> {
@@ -263,6 +296,7 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Options>, String> {
         size: 64 << 20,
         duration: None,
         streams: 8,
+        link: LinkSpec::default(),
         json: false,
         allow_debug: false,
         thresholds: Vec::new(),
@@ -302,6 +336,10 @@ pub(crate) fn parse(args: &[String]) -> Result<Option<Options>, String> {
             "--streams" => options.streams = number(arg, value()?, 1, MAX_STREAMS)?,
             "--size" => options.size = size(value()?)?,
             "--duration" => options.duration = Some(duration(value()?)?),
+            "--rate" => options.link.rate = millionths(arg, value()?, 0.1, 100.0)?,
+            "--rtt" => options.link.round_trip = milliseconds(arg, value()?, 0.0, 1e3)?,
+            "--queue" => options.link.queue = milliseconds(arg, value()?, 1.0, 5e3)?,
+            "--loss" => options.link.loss = millionths(arg, value()?, 0.0, 50.0)? / 100,
             "--at-least" => options
                 .thresholds
                 .push(threshold(value()?, Bound::AtLeast)?),
@@ -328,6 +366,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{Bound, Options, Scenario, Threshold, parse};
+    use crate::link::LinkSpec;
     use crate::stats::Stat;
 
     type Test = Result<(), Box<dyn std::error::Error>>;
@@ -377,6 +416,7 @@ mod tests {
             size: 3072,
             duration: Some(Duration::from_millis(250)),
             streams: 32,
+            link: LinkSpec::default(),
             json: true,
             allow_debug: true,
             thresholds: vec![
@@ -393,6 +433,33 @@ mod tests {
             ],
         };
         assert_eq!(parsed, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn a_path_is_given_in_everyday_units() -> Test {
+        let parsed = options("wan --rate 2.5 --rtt 80 --queue 300 --loss 1")?;
+        let expected = LinkSpec {
+            rate: 2_500_000,
+            round_trip: Duration::from_millis(80),
+            queue: Duration::from_millis(300),
+            loss: 10_000,
+        };
+        assert_eq!(parsed.link, expected);
+        for (flag, value) in [
+            ("--rate", "0"),
+            ("--rtt", "-1"),
+            ("--queue", "0"),
+            ("--loss", "51"),
+            ("--loss", "NaN"),
+        ] {
+            let result = line(&format!("wan {flag} {value}"));
+            assert!(result.is_err(), "{flag} {value}: {result:?}");
+        }
+        assert_eq!(
+            line("direct --loss 1"),
+            Err("--loss has no effect on the selected scenarios".into())
+        );
         Ok(())
     }
 

@@ -52,7 +52,7 @@ use punch::Inbound;
 pub(crate) use punch::{canonical, reachable};
 
 pub use coordinate::TraversalState;
-pub use session::{NativeSession, NativeStream, SessionCheck, SessionTicket};
+pub use session::{NativeSession, NativeStream, PacketCount, SessionCheck, SessionTicket};
 pub use traverse::{
     ExternalPorts, MAX_TRAVERSAL_SOCKETS, MAX_TRAVERSAL_TARGETS, Pairing, Traversal, TraversalPlan,
 };

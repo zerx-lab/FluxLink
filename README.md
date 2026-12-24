@@ -109,7 +109,7 @@ flowchart TB
 - **路径切换**：UDP 中继会话自动尝试直连，成功后在同一 QUIC 连接内切换。`Persistent` 保留备用中继，直连失效时切回。`NativeSession::network_changed` 处理换网，`NativeSession::renew` 原地续票。
 - **困难 NAT**：`collect_nat_profile` 采集画像，`TraversalPlan` 与 `NativeSession::traverse` 做端口预测和多 socket 打洞。双侧全端口随机时通常留在中继，宿主可按计划给出的预计命中率跳过尝试。为 RV 中继会话设置 `PeerConnConfig::traversal` 后，库自动完成测量、协调和打洞，默认关闭。
 - **UDP 不可用**：`relay_control::join_hosted` 经宿主提供的隧道使用中继。feature `ws-relay` 提供 TLS 与 WebSocket 承载，默认关闭。
-- **让路与限速**：`CongestionControl::Yielding` 按排队延迟让出带宽，并支持热调限速。
+- **拥塞控制**：默认为 CUBIC。`CongestionControl::Bbr` 在随机丢包的链路上保持速率，适合用户正在等待的传输。`CongestionControl::Yielding` 按排队延迟让出带宽，并支持热调限速，适合后台上传。
 
 尚无公网、各运营商和 Windows 硬件的实测数据。设计细节见 [02](docs/02-nat-traversal-and-punch.md) 与 [03](docs/03-transport-and-performance.md)。
 

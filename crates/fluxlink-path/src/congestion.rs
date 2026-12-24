@@ -46,6 +46,12 @@ pub enum CongestionControl {
     /// The default controller of `noq`. It competes for bandwidth like any other connection.
     #[default]
     Standard,
+    /// `BBRv3` of `noq`, for a transfer that somebody waits for. It sends at the delivery rate
+    /// that it measures, while [`Self::Standard`] shrinks its window for every loss and falls to
+    /// a fraction of the rate on a path that loses one packet in a thousand, as Wi-Fi, mobile
+    /// networks and links between carriers do. Behind a deep queue it gets less than a
+    /// loss-based flow. `noq` still calls it experimental.
+    Bbr,
     /// Gives way to other traffic on the same bottleneck, for background uploads.
     Yielding(YieldingConfig),
 }
@@ -54,7 +60,7 @@ impl CongestionControl {
     /// Checks the parameters of the selected controller.
     pub const fn validate(&self) -> Result<(), PathError> {
         match self {
-            Self::Standard => Ok(()),
+            Self::Standard | Self::Bbr => Ok(()),
             Self::Yielding(config) => config.validate(),
         }
     }

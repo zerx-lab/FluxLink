@@ -37,6 +37,7 @@ use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use super::Result;
+use super::link::{Link, LinkSpec};
 
 const RV: &str = "bench";
 const ISSUER: &str = "bench-ticket";
@@ -229,38 +230,71 @@ impl Pair {
     }
 }
 
-/// Binds both ends. The returned future connects them, so that a caller can time only that.
-pub(crate) fn direct(
-    congestion: &CongestionControl,
-) -> Result<impl Future<Output = Result<Pair>> + use<>> {
-    let timelines = [Arc::default(), Arc::default()];
-    let endpoint = |seed: u8, timeline| -> Result<_> {
-        Ok(NativeEndpoint::from_udp(
-            udp()?,
-            Identity::from_seed([seed; 32])?,
-            guards(timeline),
-            PeerConnConfig {
-                congestion: congestion.clone(),
-                ..PeerConnConfig::default()
-            },
-        )?)
-    };
-    let [near, far] = &timelines;
-    let (client, server) = (endpoint(ALICE, near)?, endpoint(BOB, far)?);
-    let address = server.local_addr()?;
-    let ticket = ticket(None, 0)?;
-    Ok(async move {
+/// Both ends of a direct session before they connect.
+struct Ends {
+    client: NativeEndpoint,
+    server: NativeEndpoint,
+    timelines: [Arc<Timeline>; 2],
+}
+
+impl Ends {
+    fn bind(congestion: &CongestionControl) -> Result<Self> {
+        let timelines = [Arc::default(), Arc::default()];
+        let endpoint = |seed: u8, timeline| -> Result<_> {
+            Ok(NativeEndpoint::from_udp(
+                udp()?,
+                Identity::from_seed([seed; 32])?,
+                guards(timeline),
+                PeerConnConfig {
+                    congestion: congestion.clone(),
+                    ..PeerConnConfig::default()
+                },
+            )?)
+        };
+        let [near, far] = &timelines;
+        Ok(Self {
+            client: endpoint(ALICE, near)?,
+            server: endpoint(BOB, far)?,
+            timelines,
+        })
+    }
+
+    /// `address` leads to the server.
+    async fn connect(self, address: SocketAddr, ticket: SignedTicket) -> Result<Pair> {
         let (alice, bob) = Box::pin(async {
-            tokio::try_join!(client.connect(address, peer(BOB), ticket), server.accept())
+            tokio::try_join!(
+                self.client.connect(address, peer(BOB), ticket),
+                self.server.accept()
+            )
         })
         .await?;
         Ok(Pair {
             alice: Arc::new(alice),
             bob: Arc::new(bob),
-            timelines,
-            _endpoints: Some([client, server]),
+            timelines: self.timelines,
+            _endpoints: Some([self.client, self.server]),
         })
-    })
+    }
+}
+
+/// Binds both ends. The returned future connects them, so that a caller can time only that.
+pub(crate) fn direct(
+    congestion: &CongestionControl,
+) -> Result<impl Future<Output = Result<Pair>> + use<>> {
+    let ends = Ends::bind(congestion)?;
+    let address = ends.server.local_addr()?;
+    Ok(ends.connect(address, ticket(None, 0)?))
+}
+
+/// Connects both ends over an emulated path, which lasts as long as the returned link.
+pub(crate) async fn direct_over(
+    congestion: &CongestionControl,
+    spec: LinkSpec,
+) -> Result<(Pair, Link)> {
+    let ends = Ends::bind(congestion)?;
+    let link = Link::start(spec, ends.server.local_addr()?)?;
+    let pair = ends.connect(link.address(), ticket(None, 0)?).await?;
+    Ok((pair, link))
 }
 
 /// A relay for one session. Its policy lease ends after 60 s, so every sample starts a new one.

@@ -14,7 +14,7 @@ use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 use super::Result;
 use super::args::{Metric, Options, Scenario};
-use super::stack::{Pair, Relay, direct};
+use super::stack::{Pair, Relay, direct, direct_over};
 use super::stats::{longest_gap, megabytes_per_second, milliseconds};
 
 /// Ends a stuck sample before the 60 s policy lease of its relay would end it.
@@ -29,6 +29,12 @@ const RECOVERY: Duration = Duration::from_millis(500);
 /// The running stream sends one block per tick, about 1 MB/s. What it queues during a
 /// takeover stays below the flow control windows, so the sender itself never pauses.
 const TICK: Duration = Duration::from_millis(1);
+/// Streams and their size over an emulated path. Together they hold 4 MiB open, like the
+/// queued range requests of a download, so that only the path limits the rate.
+const WAN_STREAMS: u32 = 32;
+const WAN_BLOCK: usize = 128 * 1024;
+const WAN_STARTUP: Duration = Duration::from_secs(1);
+const DEFAULT_WAN: Duration = Duration::from_secs(5);
 static ZEROS: [u8; 1 << 20] = [0; 1 << 20];
 const BLOCK: usize = 1024;
 
@@ -101,6 +107,16 @@ async fn sample(scenario: Scenario, options: &Options) -> Result<Vec<f64>> {
                 values.push(limited(Box::pin(run)).await?);
             }
         }
+        Scenario::Wan => {
+            for congestion in [
+                CongestionControl::Standard,
+                CongestionControl::Bbr,
+                CongestionControl::Yielding(YieldingConfig::default()),
+            ] {
+                let run = wan_throughput(&congestion, options);
+                values.push(limited(Box::pin(run)).await?);
+            }
+        }
         Scenario::Takeover => {
             let run = takeover(options.duration.unwrap_or(DEFAULT_RUN));
             values.extend(limited(Box::pin(run)).await?);
@@ -126,6 +142,32 @@ async fn direct_throughput(
     let rate = throughput(&pair, streams, options).await?;
     pair.require(ConnectionPath::Direct)?;
     Ok(rate)
+}
+
+/// What arrives over an emulated path, counted after the start of the connection. Whole
+/// streams would be too coarse a measure for a controller that crawls.
+async fn wan_throughput(congestion: &CongestionControl, options: &Options) -> Result<f64> {
+    let (pair, link) = direct_over(congestion, options.link).await?;
+    let mut lanes = JoinSet::new();
+    for _ in 0..WAN_STREAMS {
+        let (alice, bob) = (Arc::clone(&pair.alice), Arc::clone(&pair.bob));
+        let start = Instant::now();
+        lanes.spawn(lane(alice, bob, WAN_BLOCK, start, SAMPLE_LIMIT));
+    }
+    let measure = async {
+        sleep(WAN_STARTUP).await;
+        let (start, before) = (Instant::now(), link.delivered());
+        sleep(options.duration.unwrap_or(DEFAULT_WAN)).await;
+        let bytes = link.delivered().saturating_sub(before);
+        megabytes_per_second(bytes, start.elapsed())
+    };
+    tokio::select! {
+        rate = measure => rate.ok_or_else(|| "the transfer was too short to measure".into()),
+        ended = lanes.join_next() => match ended {
+            Some(Ok(Err(error))) => Err(error),
+            other => Err(format!("the transfer ended early: {other:?}").into()),
+        },
+    }
 }
 
 async fn relayed_throughput(streams: u32, options: &Options) -> Result<f64> {

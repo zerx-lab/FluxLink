@@ -413,6 +413,15 @@ impl SessionCheck {
     }
 }
 
+/// Packets that this end has sent in a session, over all of its paths. Their loss tells a slow
+/// path from a slow peer. The peer sees only what arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PacketCount {
+    pub sent: u64,
+    /// Declared lost so far, including a few probes for a larger MTU.
+    pub lost: u64,
+}
+
 /// Authenticated native connection. [`Self::renew`] continues it on a fresh ticket.
 pub struct NativeSession {
     pub(super) live: Arc<Live>,
@@ -521,6 +530,15 @@ impl NativeSession {
         active
             .map(|active| active.route)
             .ok_or_else(|| PathError::StaleConnection.into())
+    }
+
+    /// Also available after the session has ended.
+    pub fn packets(&self) -> PacketCount {
+        let stats = self.live.connection.stats();
+        PacketCount {
+            sent: stats.sent_packets,
+            lost: stats.lost_packets,
+        }
     }
 
     /// What the search for a direct path by [port prediction](crate::PeerConnConfig::traversal) is

@@ -78,8 +78,15 @@ pub fn configure_congestion(
     congestion: &CongestionControl,
 ) -> Result<(), PathError> {
     congestion.validate()?;
-    if let CongestionControl::Yielding(config) = congestion {
-        transport.congestion_controller_factory(Arc::new(config.clone()));
+    match congestion {
+        CongestionControl::Standard => {}
+        CongestionControl::Bbr => {
+            transport
+                .congestion_controller_factory(Arc::new(noq::congestion::Bbr3Config::default()));
+        }
+        CongestionControl::Yielding(config) => {
+            transport.congestion_controller_factory(Arc::new(config.clone()));
+        }
     }
     Ok(())
 }

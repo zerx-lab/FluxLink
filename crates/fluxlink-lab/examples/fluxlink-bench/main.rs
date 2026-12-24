@@ -4,6 +4,7 @@
 //!
 //! Run with `cargo run --release -p fluxlink-lab --example fluxlink-bench -- --help`.
 mod args;
+mod link;
 mod report;
 mod scenarios;
 mod stack;
