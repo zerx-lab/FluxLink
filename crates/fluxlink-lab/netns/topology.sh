@@ -178,6 +178,8 @@ nat() {
    }
  }
 EOF
+    # Like the sets above, longer than a sample takes: the checks read the mappings at its end.
+    ns "$name" sysctl -q -w net.netfilter.nf_conntrack_udp_timeout=60
 }
 
 ipv4_peer() {
