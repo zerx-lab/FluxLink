@@ -670,6 +670,138 @@ async fn second_ticket_waits_for_its_race_while_the_first_one_races() -> TestRes
     Ok(())
 }
 
+/// Presents `ticket` on a dial from [`withholding_dial`]. An acknowledgement arrives on
+/// the returned stream.
+async fn present(connection: &noq::Connection, ticket: &[u8]) -> TestResult<noq::RecvStream> {
+    let (mut send, recv) = connection.open_bi().await?;
+    send.write_all(ticket).await?;
+    send.finish()?;
+    Ok(recv)
+}
+
+/// Presents `ticket` on nine dials, one more than a peer has places for, and returns the
+/// closes of the other eight once one of them has closed.
+async fn fill_early_places(
+    dials: &[noq::Connection],
+    ticket: &[u8],
+) -> TestResult<JoinSet<noq::ConnectionError>> {
+    let mut closed = JoinSet::new();
+    for connection in dials {
+        present(connection, ticket).await?;
+        let connection = noq::Connection::clone(connection);
+        closed.spawn(async move { connection.closed().await });
+    }
+    closed.join_next().await.ok_or("no dial")??;
+    Ok(closed)
+}
+
+#[tokio::test]
+async fn late_dials_of_an_ended_race_make_way_for_the_next_ticket() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let b = endpoint(B, &policy)?;
+    let raw = raw_endpoint()?;
+    let candidates = [candidate(raw.local_addr()?, 1)];
+    let first = ticket(35, 1)?;
+    let ended = first.encode();
+    let second = ticket(36, 1)?;
+    let next = second.encode();
+    Box::pin(timeout(LIMIT, async {
+        // The handshakes complete while the first race runs. Their tickets follow after it.
+        let mut dials = Vec::with_capacity(10);
+        let connecting = async {
+            for _ in 0..10 {
+                dials.push(withholding_dial(&raw, b.local_addr()?)?.await?);
+            }
+            TestResult::Ok(())
+        };
+        tokio::select! {
+            result = b.punch(peer(A), first, &candidates) => {
+                return Err(format!("race ended early: {result:?}").into());
+            }
+            connected = connecting => connected?,
+        }
+        let dial = dials.pop().ok_or("no dial")?;
+        let mut late = fill_early_places(&dials, &ended).await?;
+        let mut acknowledged = present(&dial, &next).await?;
+        // The next ticket's dial takes the place of another late one.
+        tokio::select! {
+            reason = dial.closed() => return Err(reason.into()),
+            evicted = late.join_next() => {
+                evicted.ok_or("no late dial")??;
+            }
+        }
+        tokio::select! {
+            result = b.punch(peer(A), second, &candidates) => {
+                Err(format!("race ended early: {result:?}").into())
+            }
+            ack = acknowledged.read_to_end(32) => {
+                assert_eq!(ack?.len(), 32);
+                TestResult::Ok(())
+            }
+        }
+    }))
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_race_holds_no_dial_from_an_address_it_does_not_list() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let b = NativeEndpoint::from_udp(
+        UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Identity::from_seed([B; 32])?,
+        guards(&policy),
+        PeerConnConfig {
+            // Longer than this test, so that a dial held by mistake stays open.
+            quarantine: QuarantineConfig {
+                auth_timeout_ms: 5_000,
+                ..QuarantineConfig::default()
+            },
+            ..PeerConnConfig::default()
+        },
+    )?;
+    let raw = raw_endpoint()?;
+    let silent = capture().await?;
+    let listed = [candidate(raw.local_addr()?, 1)];
+    let unlisted = [candidate(silent.local_addr()?, 1)];
+    let first = ticket(37, 1)?;
+    let second = ticket(38, 1)?;
+    let encoded = second.encode();
+    let full = tokio::sync::Notify::new();
+    let later = async {
+        full.notified().await;
+        b.punch(peer(A), second, &unlisted).await
+    };
+    let dials = async {
+        let mut dials = Vec::with_capacity(9);
+        for _ in 0..9 {
+            dials.push(withholding_dial(&raw, b.local_addr()?)?.await?);
+        }
+        // Held while only the first race runs, then refused when their own race starts.
+        let mut held = fill_early_places(&dials, &encoded).await?;
+        full.notify_one();
+        while let Some(closed) = held.join_next().await {
+            closed?;
+        }
+        // Refused at once while their race runs.
+        let dial = withholding_dial(&raw, b.local_addr()?)?.await?;
+        present(&dial, &encoded).await?;
+        dial.closed().await;
+        TestResult::Ok(())
+    };
+    Box::pin(timeout(LIMIT, async {
+        tokio::select! {
+            result = b.punch(peer(A), first, &listed) => {
+                Err(format!("race ended early: {result:?}").into())
+            }
+            result = later => Err(format!("race ended early: {result:?}").into()),
+            result = dials => result,
+        }
+    }))
+    .await??;
+    Ok(())
+}
+
 #[tokio::test]
 async fn lost_endpoint_ends_current_and_later_responder_races() -> TestResult {
     let policy = Arc::new(Policy::default());

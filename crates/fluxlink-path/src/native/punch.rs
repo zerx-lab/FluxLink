@@ -77,8 +77,9 @@ struct Queues {
     accepts: VecDeque<Queued>,
     /// Admissions from an address of a race, by a peer that the race does not concern.
     strays: VecDeque<Admission>,
-    /// Admissions by a peer of a race, with a ticket that no race expects yet, and their
-    /// source. Each side learns of a ticket on its own, so the dial can come first.
+    /// Admissions by a peer of a race, with a ticket that no race runs for, and their
+    /// source, oldest first. Each side learns of a ticket on its own, so the dial can
+    /// come first.
     early: VecDeque<(SocketAddr, Admission)>,
     closed: bool,
 }
@@ -213,6 +214,8 @@ impl State {
     ) -> (Registration, mpsc::Receiver<Raced<Admission>>) {
         let id = self.routes.next_race.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(MAX_PARALLEL);
+        // Held dials of this ticket that this race does not take.
+        let mut refused = Vec::new();
         // Without a dispatcher, drop the sender so that the race ends at once.
         if let Ok(mut queues) = self.routes.queues.lock()
             && !queues.closed
@@ -237,18 +240,21 @@ impl State {
                 });
             }
             for (address, admission) in std::mem::take(&mut queues.early) {
-                let entry = selected.iter().find(|entry| entry.addr == address);
-                match entry {
-                    Some(entry)
-                        if admission.remote == remote
-                            && admission.ticket.signature == ticket.signature =>
-                    {
-                        // The channel has room for all that one peer may have waiting.
-                        let _sent = tx.try_send((entry.kind, admission));
-                    }
-                    _ => queues.early.push_back((address, admission)),
+                // A race without an address has no route, so its ticket stays unclaimed.
+                if selected.is_empty() || admission.ticket.signature != ticket.signature {
+                    queues.early.push_back((address, admission));
+                } else if admission.remote == remote
+                    && let Some(entry) = selected.iter().find(|entry| entry.addr == address)
+                {
+                    // The channel has room for all that one peer may have waiting.
+                    let _sent = tx.try_send((entry.kind, admission));
+                } else {
+                    refused.push(admission);
                 }
             }
+        }
+        for admission in refused {
+            super::close_denied(&admission.connection, &NativeError::Quarantine);
         }
         self.routes.registered.notify_one();
         (
@@ -486,7 +492,6 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
     if let Ok(mut queues) = routes.queues.lock() {
         // The race may have ended since. Its peer is still not one for accept().
         let mut raced = owner.1 == admission.remote;
-        let mut expected = false;
         for route in queues.races.get(&address).into_iter().flatten() {
             if route.remote != admission.remote {
                 continue;
@@ -495,7 +500,6 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
             if route.signature != admission.ticket.signature {
                 continue;
             }
-            expected = true;
             admission = match route.sender.try_send((route.candidate, admission)) {
                 Ok(()) => return,
                 Err(TrySendError::Full((_, request)) | TrySendError::Closed((_, request))) => {
@@ -514,14 +518,29 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
                 routes.available.notify_waiters();
                 return;
             }
-        } else if !expected {
-            // Another ticket for the same peer. Its race may be about to start here.
+        } else if !queues
+            .races
+            .values()
+            .flatten()
+            .any(|route| route.signature == admission.ticket.signature)
+        {
+            // Another ticket for the same peer. Its race may be about to start here. A
+            // race that already runs has registered, so it would never take the dial.
             let early = &mut queues.early;
             early.retain(|(_, held)| held.connection.close_reason().is_none());
-            let held = early
-                .iter()
-                .filter(|(_, held)| held.remote == admission.remote);
-            if early.len() < MAX_INPUT && held.count() < MAX_PARALLEL {
+            let remote = admission.remote;
+            let of_peer = |(_, held): &(SocketAddr, Admission)| held.remote == remote;
+            // At its limit, a peer gives up its own oldest place: late dials of an ended
+            // race must not keep out the dial for its next ticket.
+            if early.iter().filter(|entry| of_peer(entry)).count() >= MAX_PARALLEL
+                && let Some((_, oldest)) = early
+                    .iter()
+                    .position(of_peer)
+                    .and_then(|index| early.remove(index))
+            {
+                early.push_back((address, admission));
+                admission = oldest;
+            } else if early.len() < MAX_INPUT {
                 early.push_back((address, admission));
                 return;
             }
