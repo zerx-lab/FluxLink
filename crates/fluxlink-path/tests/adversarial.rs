@@ -333,9 +333,12 @@ async fn responder_refusals_hide_the_state_of_a_ticket() -> Test {
             let elsewhere = ticket(MALLORY, CAROL, 52, 1)?;
             wires.push(("another responder", elsewhere.encode().to_vec()));
             // The authorizer would allow this one.
-            let mut reserved = payload(MALLORY, BOB, 53, 1)?;
-            reserved.app_scope = AppScope::new(5)?;
-            wires.push(("reserved scope", sign(reserved, ISSUER).encode().to_vec()));
+            let mut unassigned = payload(MALLORY, BOB, 53, 1)?;
+            unassigned.app_scope = AppScope::new(6)?;
+            wires.push((
+                "unassigned scope",
+                sign(unassigned, ISSUER).encode().to_vec(),
+            ));
             for (name, wire) in wires {
                 assert_eq!(
                     present(MALLORY, target, BOB, &wire).await?,

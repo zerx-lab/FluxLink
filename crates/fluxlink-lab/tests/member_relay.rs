@@ -4,7 +4,7 @@
 use std::io::{self, IoSliceMut};
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroUsize;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -19,6 +19,7 @@ use fluxlink_path::{
     PolicyGuard, SessionAuthorizer, SessionEvents, SessionPolicy,
 };
 use fluxlink_proto::AppErrorCode;
+use fluxlink_proto::assist::{AssistClaims, AssistKind, FetchRequest, ResourceHash};
 use fluxlink_proto::control::{
     ContentId, ObservabilityEvent, ObservabilityEventKind, PolicyAction, PolicyEnvelope,
     PolicyRevision, PolicyTarget, RevocationEntry, SessionCloseReason, SessionPath,
@@ -36,7 +37,7 @@ use fluxlink_rv::{
 };
 use fluxlink_sock::{DefaultNetworkPolicy, bind_udp_socket};
 use noq::udp::{RecvMeta, Transmit};
-use noq::{AsyncUdpSocket, UdpSender};
+use noq::{AsyncUdpSocket, ConnectionError, UdpSender};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -562,18 +563,28 @@ impl Switching {
         punch_budget: u16,
         cut: [bool; 2],
     ) -> Test<Self> {
+        let change = |payload: &mut TicketPayload| payload.punch_budget = punch_budget;
+        Self::start_changed(service, session_policy, cut, change).await
+    }
+
+    async fn start_changed(
+        service: &Service,
+        session_policy: SessionPolicy,
+        cut: [bool; 2],
+        change: impl FnOnce(&mut TicketPayload),
+    ) -> Test<Self> {
         let active = service
             .admin
             .activate(&activation(service.target())?)
             .await?;
         let flags = both().union(TicketFlags::ALLOW_REFRESH);
         let mut payload = ticket(active.instance, service.target(), flags)?.payload;
-        payload.punch_budget = punch_budget;
+        change(&mut payload);
         let ticket = SignedTicket::sign(ISSUER.into(), payload, &signer(SIGNER));
         let routes = Arc::new(Routes::default());
         let cut = cut.map(|cut| Arc::new(AtomicBool::new(cut)));
         let [alice_cut, bob_cut] = &cut;
-        let join = |local: u8, remote: u8, cut: &Arc<AtomicBool>, events: Option<SessionEvents>| {
+        let join = |local: u8, remote: u8, cut: &Arc<AtomicBool>, sink: Arc<Routes>| {
             let (cut, relay) = (Arc::clone(cut), service.addr);
             let (route, ticket) = (service.route(active.instance), ticket.encode());
             async move {
@@ -591,7 +602,7 @@ impl Switching {
                     policy: Arc::new(Host),
                     authorizer: Arc::new(Host),
                     min_policy_epoch: 1,
-                    events: events.map(Arc::new),
+                    events: Some(Arc::new(SessionEvents::new(sink))),
                 };
                 let config = PeerConnConfig {
                     session_policy,
@@ -612,8 +623,8 @@ impl Switching {
         let sink = Arc::clone(&routes);
         let (alice, bob) = Box::pin(async {
             tokio::join!(
-                join(ALICE, BOB, alice_cut, Some(SessionEvents::new(sink))),
-                join(BOB, ALICE, bob_cut, None)
+                join(ALICE, BOB, alice_cut, sink),
+                join(BOB, ALICE, bob_cut, Arc::default())
             )
         })
         .await;
@@ -712,6 +723,83 @@ async fn a_short_lived_session_releases_the_relay_and_outlives_it() -> Test {
     service.stop().await?;
     pair.transfer(256 * 1024).await?;
     pair.wait_for(ConnectionPath::Direct, DEADLINE).await
+}
+
+/// Even a host that keeps a standby for its other sessions gets none for this one.
+#[tokio::test]
+async fn an_assisted_fetch_never_sends_payload_through_the_relay() -> Test {
+    let service = Service::start().await?;
+    let resource = ResourceHash::new([5; 32])?;
+    let assist = |payload: &mut TicketPayload| {
+        payload.app_scope = AppScope::ASSIST;
+        payload.punch_budget = 4;
+        payload.relay_quota_bytes = 64 * 1024;
+        let kind = AssistKind::OwnDevices;
+        payload.app_claims = AssistClaims { kind, resource }.encode().to_vec();
+    };
+    let policy = SessionPolicy::Persistent;
+    let pair = Switching::start_changed(&service, policy, [true; 2], assist).await?;
+    let (requester, helper) = (pair.alice.assist()?, pair.bob.assist()?);
+    let request = FetchRequest {
+        total_bytes: 42,
+        blocks: 0..1,
+        version: b"version".to_vec().into(),
+        resource: b"resource".to_vec().into(),
+    };
+    {
+        // Only the relay works, so the request has to wait.
+        let mut asking = pin!(requester.open(&request));
+        assert!(timeout(DEADLINE / 4, &mut asking).await.is_err());
+        for cut in &pair.cut {
+            cut.store(false, Ordering::Relaxed);
+        }
+        let mut asking = timeout(3 * DEADLINE, asking).await??;
+        // The relay has no part in the session from the first byte of the request.
+        service.wait_idle().await?;
+        let relayed = service.stats.forwarded_packets();
+        let mut serving = timeout(DEADLINE, helper.accept()).await??;
+        let message = timeout(DEADLINE, serving.read_to_end(1024)).await??;
+        assert_eq!(message, request.encode()?);
+        let data = vec![0x3c; 1024 * 1024];
+        let reply = async {
+            serving.write_all(&data).await?;
+            serving.finish()
+        };
+        let read = asking.read_to_end(data.len());
+        let ((), received) = timeout(DEADLINE, async { tokio::try_join!(reply, read) }).await??;
+        assert!(received == data, "{} bytes", received.len());
+        assert_eq!(service.stats.forwarded_packets(), relayed);
+    }
+
+    // The direct path is lost in the middle of a reply.
+    let relayed = service.stats.forwarded_packets();
+    let _asking = timeout(DEADLINE, requester.open(&request)).await??;
+    let mut serving = timeout(DEADLINE, helper.accept()).await??;
+    for cut in &pair.cut {
+        cut.store(true, Ordering::Relaxed);
+    }
+    serving.write_all(&vec![0x3c; 64 * 1024]).await?;
+    // No standby takes over, so both ends give up the session soon after.
+    for session in [&pair.alice, &pair.bob] {
+        let end = timeout(2 * DEADLINE, async {
+            loop {
+                if let Some(end) = session.end_reason() {
+                    return end;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await?;
+        assert_eq!(end.reason, SessionCloseReason::TransportLost);
+        assert_eq!(end.error, Some(ConnectionError::TimedOut));
+    }
+    assert_eq!(service.stats.forwarded_packets(), relayed);
+    assert_eq!(service.admin.status().await?.active_sessions, 0);
+    assert_eq!(
+        pair.routes.0.lock().map_err(|_| "event lock")?.as_slice(),
+        [SessionPath::UdpRelay, SessionPath::Direct]
+    );
+    Ok(())
 }
 
 /// Forwards between one client and `relay`, like a NAT. Each `remap` gives the client

@@ -71,7 +71,7 @@
 
 - **零 `unsafe` 与许可兼容**：`fluxlink-*` 全仓启用 `#![forbid(unsafe_code)]`，所有 socket 选项（含 RAII 串行低 TTL、跨平台绑卡）与 IPv6 状态检查通过 `socket2` `"all"` / `noq-udp` / `netdev` 安全封装完成；FluxLink 采用 **Apache-2.0**（可被 AGPL-3.0 的 FluxDown 合法依赖，同时绝不反向引入任何 GPL/LGPL/AGPL 代码）。
 - **空闲静默（NAS 硬盘休眠）**：无活动下载、无入站拉取请求时，做种索引驻留内存，仅维持 `25s` 纯网络 UDP 保活，**零周期性读写 `data_dir` 或 `save_dir`**。
-- **统一出口**：所有对 FluxCloud 的公网 HTTPS 控制面流量走 agent 统一出口；P2SP daemon 通过宿主出口接入代理中继；`fluxlink-path` 若启用可选 `portmap` feature，其 UPnP SSDP `LOCATION`/SOAP 请求强制执行字面量私网 IP + 子网匹配 + SSDP 源 IP 校验（防 CallStranger 公网 SSRF）；直连数据面由宿主 `NetworkPolicy` 门控（任务走代理/VPN 时自动跳过）。
+- **统一出口**：所有对 FluxCloud 的公网 HTTPS 控制面流量走 agent 统一出口；P2SP daemon 通过宿主出口接入代理中继；`fluxlink-path` 若启用可选 `portmap` feature，其 UPnP SSDP `LOCATION`/SOAP 请求强制执行字面量私网 IP + 子网匹配 + SSDP 源 IP 校验（防 CallStranger 公网 SSRF）；直连数据面由宿主 `NetworkPolicy` 门控：任务走代理/VPN 时跳过社区加速；替自己的设备代取时，把访问来源的连接绑定到物理网卡，不能绑定时才拒绝，见 [11 第 3.12 节](11-host-integration.md)。
 - **错误与日志**：Rust 侧禁止 `todo!`/`unimplemented!`/静默忽错，anyhow 一律 `{e:#}`，遵循 `fluxdown_logfile` 脱敏规范（不记录对端 IP 之外的敏感路径或完整私密 URL）。
 
 ---

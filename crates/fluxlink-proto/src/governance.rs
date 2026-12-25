@@ -9,12 +9,13 @@ use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 
 use crate::admission::Trust;
+use crate::assist::AssistClaims;
 use crate::control::{PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget, RevocationEntry};
 use crate::registry::AppScope;
 use crate::revocation::{MAX_POLICY_LEASE_SECS, MAX_REVOKED_TARGETS, PolicyError, PolicyState};
 use crate::ticket::{
-    AuditTraceId, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId,
-    TicketPayload, p2sp_claims,
+    AuditTraceId, ContentBinding, MAX_ASSIST_RELAY_BYTES, MAX_LINK_CLAIMS_BYTES, PROTOCOL_VERSION,
+    PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId, TicketPayload, p2sp_claims,
 };
 use crate::{AppErrorCode, ProtoError};
 
@@ -182,6 +183,171 @@ impl Grant {
         if self.initiator.enrollment != self.responder.enrollment {
             return Err(GovernanceError::ConflictingEvidence);
         }
+        Terms {
+            app_id: self.initiator.app_id,
+            initiator: self.initiator.peer,
+            responder: self.responder.peer,
+            ticket_id: self.ticket_id,
+            audit_trace_id: self.audit_trace_id,
+            lifetime_secs: self.lifetime_secs,
+            punch_budget: self.punch_budget,
+            renewable: self.renewable,
+            route: self.route,
+            app_scope: AppScope::P2SP,
+            binding: Some(binding),
+            app_claims: p2sp_claims(self.initiator.app_id, self.responder.app_id),
+        }
+        .payload(now, epoch, rules)
+    }
+}
+
+/// Lets one device of a user fetch from an origin with the help of another. It names no
+/// mapping and no verified content, so no enrollment is involved. The host must have
+/// authenticated both peers as devices of the same user that consent to this use.
+#[derive(Debug)]
+pub struct AssistGrant {
+    /// The app of both devices.
+    pub initiator_app: u32,
+    /// The device that requests blocks.
+    pub initiator_peer: PeerId,
+    /// The device that fetches them from the origin.
+    pub responder_peer: PeerId,
+    pub ticket_id: TicketId,
+    /// As [`Grant::audit_trace_id`].
+    pub audit_trace_id: AuditTraceId,
+    pub lifetime_secs: u16,
+    pub punch_budget: u16,
+    /// As [`Grant::renewable`]. A replacement must carry the same claims.
+    pub renewable: bool,
+    /// A relay serves only the handshake and coordinated punching, so its quota is at most
+    /// [`MAX_ASSIST_RELAY_BYTES`].
+    pub route: Route,
+    pub claims: AssistClaims,
+}
+
+impl AssistGrant {
+    fn payload(
+        self,
+        now: i64,
+        epoch: u64,
+        rules: &Rules,
+    ) -> Result<TicketPayload, GovernanceError> {
+        let over_quota = matches!(
+            self.route,
+            Route::Relay { quota_bytes, .. } if quota_bytes > MAX_ASSIST_RELAY_BYTES
+        );
+        if over_quota {
+            return Err(GovernanceError::Ineligible);
+        }
+        Terms {
+            app_id: self.initiator_app,
+            initiator: self.initiator_peer,
+            responder: self.responder_peer,
+            ticket_id: self.ticket_id,
+            audit_trace_id: self.audit_trace_id,
+            lifetime_secs: self.lifetime_secs,
+            punch_budget: self.punch_budget,
+            renewable: self.renewable,
+            route: self.route,
+            app_scope: AppScope::ASSIST,
+            binding: None,
+            app_claims: self.claims.encode().to_vec(),
+        }
+        .named()?
+        .payload(now, epoch, rules)
+    }
+}
+
+/// Lets two devices of one user exchange whatever their host wants, over raw streams and
+/// datagrams. The host must have authenticated both peers as devices of the same user that
+/// consent to this use. Never grant this to strangers, because nobody can audit an
+/// unrestricted channel.
+#[derive(Debug)]
+pub struct LinkGrant {
+    /// The app of both devices.
+    pub app: u32,
+    pub initiator_peer: PeerId,
+    pub responder_peer: PeerId,
+    pub ticket_id: TicketId,
+    /// A new one for each match. To renew a ticket, pass the trace ID of the ticket it
+    /// replaces, because endpoints refuse a renewal with another one.
+    pub audit_trace_id: AuditTraceId,
+    pub lifetime_secs: u16,
+    pub punch_budget: u16,
+    /// As [`Grant::renewable`]. A replacement must carry the same claims.
+    pub renewable: bool,
+    /// A relay also carries the data of the session, up to its quota.
+    pub route: Route,
+    /// Only the host reads them. At most [`MAX_LINK_CLAIMS_BYTES`].
+    pub claims: Vec<u8>,
+}
+
+impl LinkGrant {
+    fn payload(
+        self,
+        now: i64,
+        epoch: u64,
+        rules: &Rules,
+    ) -> Result<TicketPayload, GovernanceError> {
+        if self.claims.len() > MAX_LINK_CLAIMS_BYTES {
+            return Err(GovernanceError::Ineligible);
+        }
+        Terms {
+            app_id: self.app,
+            initiator: self.initiator_peer,
+            responder: self.responder_peer,
+            ticket_id: self.ticket_id,
+            audit_trace_id: self.audit_trace_id,
+            lifetime_secs: self.lifetime_secs,
+            punch_budget: self.punch_budget,
+            renewable: self.renewable,
+            route: self.route,
+            app_scope: AppScope::DEVICE_LINK,
+            binding: None,
+            app_claims: self.claims,
+        }
+        .named()?
+        .payload(now, epoch, rules)
+    }
+}
+
+/// What every ticket states, whatever it authorizes. A [`Grant`] checks its parties and IDs
+/// itself, and the other grants use [`Self::named`].
+struct Terms {
+    app_id: u32,
+    initiator: PeerId,
+    responder: PeerId,
+    ticket_id: TicketId,
+    audit_trace_id: AuditTraceId,
+    lifetime_secs: u16,
+    punch_budget: u16,
+    renewable: bool,
+    route: Route,
+    app_scope: AppScope,
+    binding: Option<ContentBinding>,
+    app_claims: Vec<u8>,
+}
+
+impl Terms {
+    /// Refuses a zero app, peer or ID. A grant between own devices names them directly.
+    fn named(self) -> Result<Self, GovernanceError> {
+        if self.app_id == 0
+            || self.initiator.0 == [0; 32]
+            || self.responder.0 == [0; 32]
+            || self.ticket_id.0 == [0; 16]
+            || self.audit_trace_id.0 == [0; 16]
+        {
+            return Err(GovernanceError::Ineligible);
+        }
+        Ok(self)
+    }
+
+    fn payload(
+        self,
+        now: i64,
+        epoch: u64,
+        rules: &Rules,
+    ) -> Result<TicketPayload, GovernanceError> {
         let (relay_target, relay_instance, relay_quota_bytes, flags) = match self.route {
             Route::Direct => (RelayTarget::Direct, [0; 16], 0, TicketFlags::empty()),
             Route::Relay {
@@ -207,8 +373,8 @@ impl Grant {
                         static_endpoints,
                     } if !tunnel
                         && !static_endpoints.is_empty()
-                        && *relay_pk != self.initiator.peer
-                        && *relay_pk != self.responder.peer =>
+                        && *relay_pk != self.initiator
+                        && *relay_pk != self.responder =>
                     {
                         TicketFlags::ALLOW_RELAY_DATA.union(TicketFlags::ALLOW_PEER_RELAY)
                     }
@@ -226,22 +392,22 @@ impl Grant {
             version: PROTOCOL_VERSION,
             ticket_id: self.ticket_id,
             audit_trace_id: self.audit_trace_id,
-            app_id: self.initiator.app_id,
+            app_id: self.app_id,
             policy_epoch: epoch,
             flags,
-            initiator_pk: self.initiator.peer,
-            responder_pk: self.responder.peer,
+            initiator_pk: self.initiator,
+            responder_pk: self.responder,
             relay_target,
             relay_instance,
-            binding: Some(binding),
+            binding: self.binding,
             relay_quota_bytes,
             punch_budget: self.punch_budget,
             issued_at: now,
             expires_at: now
                 .checked_add(i64::from(self.lifetime_secs))
                 .ok_or(GovernanceError::Ineligible)?,
-            app_scope: AppScope::P2SP,
-            app_claims: p2sp_claims(self.initiator.app_id, self.responder.app_id),
+            app_scope: self.app_scope,
+            app_claims: self.app_claims,
         };
         payload.validate_window()?;
         Ok(payload)
@@ -251,7 +417,8 @@ impl Grant {
 #[derive(Debug)]
 struct LiveGrant {
     ticket: SignedTicket,
-    enrollment: Enrollment,
+    /// `None` for an [`AssistGrant`] or a [`LinkGrant`], to which no category rule applies.
+    enrollment: Option<Enrollment>,
     responder_app_id: u32,
     retired: bool,
 }
@@ -262,7 +429,11 @@ impl LiveGrant {
     /// two separated apps is denied by its ticket ID. [`covered`] tells where a broader target
     /// is enough.
     fn denial(&self, rules: &Rules) -> Option<PolicyTarget> {
-        if let Some((target, _)) = rules.denial(&self.enrollment) {
+        if let Some((target, _)) = self
+            .enrollment
+            .as_ref()
+            .and_then(|enrollment| rules.denial(enrollment))
+        {
             return Some(target);
         }
         let ticket = &self.ticket.payload;
@@ -634,6 +805,69 @@ impl Directory {
         let enrollment = grant.initiator.enrollment;
         let responder_app_id = grant.responder.app_id;
         let payload = grant.payload(now, self.policy.last_sequence(), &self.rules)?;
+        self.record(
+            payload,
+            Some(enrollment),
+            responder_app_id,
+            key_id,
+            key,
+            now,
+        )
+    }
+
+    /// Issue a ticket for assisted fetching between two devices of one user. The duties of
+    /// the host for tickets, IDs and trace IDs are those of [`Self::issue`].
+    ///
+    /// The policy must allow the app, both peers, the ticket, the signing key and, on a relay
+    /// route, relaying. Rules about classes, sources, content and mappings do not apply,
+    /// because the ticket names none. To withdraw a resource, list the
+    /// [`PolicyTarget::Ticket`] of each live ticket for it in [`Rules::revoked`], and issue
+    /// no more.
+    pub fn issue_assist(
+        &mut self,
+        grant: AssistGrant,
+        key_id: String,
+        key: &SigningKey,
+        now: i64,
+    ) -> Result<&SignedTicket, GovernanceError> {
+        if self.dirty {
+            return Err(GovernanceError::SnapshotRequired);
+        }
+        let app_id = grant.initiator_app;
+        let payload = grant.payload(now, self.policy.last_sequence(), &self.rules)?;
+        self.record(payload, None, app_id, key_id, key, now)
+    }
+
+    /// Issue a ticket for a general-purpose session between two devices of one user. The
+    /// duties of the host for tickets and IDs are those of [`Self::issue`].
+    ///
+    /// The policy must allow the app, both peers, the ticket, the signing key and, on a relay
+    /// route, relaying. Rules about classes, sources, content and mappings do not apply.
+    pub fn issue_link(
+        &mut self,
+        grant: LinkGrant,
+        key_id: String,
+        key: &SigningKey,
+        now: i64,
+    ) -> Result<&SignedTicket, GovernanceError> {
+        if self.dirty {
+            return Err(GovernanceError::SnapshotRequired);
+        }
+        let app_id = grant.app;
+        let payload = grant.payload(now, self.policy.last_sequence(), &self.rules)?;
+        self.record(payload, None, app_id, key_id, key, now)
+    }
+
+    /// Check the payload against the policy, then sign it and keep it for revocation.
+    fn record(
+        &mut self,
+        payload: TicketPayload,
+        enrollment: Option<Enrollment>,
+        responder_app_id: u32,
+        key_id: String,
+        key: &SigningKey,
+        now: i64,
+    ) -> Result<&SignedTicket, GovernanceError> {
         if key_id.is_empty() {
             return Err(GovernanceError::Ineligible);
         }

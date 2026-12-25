@@ -1,0 +1,96 @@
+# Complete replies of a helper that serves nothing.
+
+case = not-divisible
+expect = accept
+code = 1
+meaning = NotDivisible
+retry_after_secs = 0
+bytes = 0100000000
+
+case = changed
+expect = accept
+code = 2
+meaning = Changed
+retry_after_secs = 0
+bytes = 0200000000
+
+case = origin-denied
+expect = accept
+code = 3
+meaning = OriginDenied
+retry_after_secs = 0
+bytes = 0300000000
+
+case = origin-busy
+expect = accept
+code = 4
+meaning = OriginBusy
+retry_after_secs = 120
+bytes = 0400000078
+
+case = origin-unreachable
+expect = accept
+code = 5
+meaning = OriginUnreachable
+retry_after_secs = 30
+bytes = 050000001e
+
+case = busy
+expect = accept
+code = 6
+meaning = Busy
+retry_after_secs = 5
+bytes = 0600000005
+
+case = policy
+expect = accept
+code = 7
+meaning = Policy
+retry_after_secs = 0
+bytes = 0700000000
+
+case = quota
+expect = accept
+code = 8
+meaning = Quota
+retry_after_secs = 4294967295
+bytes = 08ffffffff
+
+case = unknown-code-9
+expect = accept
+code = 9
+meaning = unknown
+retry_after_secs = 60
+bytes = 090000003c
+
+case = unknown-code-255
+expect = accept
+code = 255
+meaning = unknown
+retry_after_secs = 60
+bytes = ff0000003c
+
+case = empty-reply
+expect = reject
+refused_at = response
+bytes =
+
+case = delay-missing
+expect = reject
+refused_at = response
+bytes = 04
+
+case = truncated
+expect = reject
+refused_at = response
+bytes = 04000000
+
+case = trailing-byte
+expect = reject
+refused_at = response
+bytes = 040000007800
+
+case = status-zero
+expect = reject
+refused_at = response
+bytes = 0000000078

@@ -126,6 +126,60 @@ pub enum ProtoError {
         /// Length found in the content binding.
         total_bytes: u64,
     },
+    /// Assist claims were requested from a ticket of another scope, or from one that is bound to
+    /// content.
+    #[error("ticket is not for assisted fetching: other scope, or bound to content")]
+    NotAssistTicket,
+    /// The resource hash of assist claims is all zero.
+    #[error("resource hash must not be zero")]
+    ZeroResourceHash,
+    /// The file is empty or longer than [`MAX_FILE_BYTES`](crate::blocks::MAX_FILE_BYTES).
+    #[error("file length must be 1 byte to 1 TiB, got {total_bytes} bytes")]
+    InvalidFileLength {
+        /// Length of the file.
+        total_bytes: u64,
+    },
+    /// A block range is empty or leaves the file.
+    #[error("invalid block range: {count} blocks from block {first} in a file of {blocks} blocks")]
+    InvalidBlockRange {
+        /// First block of the range.
+        first: u32,
+        /// Number of blocks in the range.
+        count: u32,
+        /// Number of blocks in the file.
+        blocks: u32,
+    },
+    /// A block was hashed with too few or too many bytes.
+    #[error("invalid block length: expected {expected} bytes, got {actual}")]
+    InvalidBlockLength {
+        /// Length of the block in its layout.
+        expected: u64,
+        /// Number of bytes that were hashed.
+        actual: u64,
+    },
+    /// The root needs exactly one chain value for each block.
+    #[error("file has {expected} blocks, but got {actual} chain values")]
+    ChainValueCount {
+        /// Number of blocks in the file.
+        expected: u32,
+        /// Number of chain values.
+        actual: usize,
+    },
+    /// A variable field of a fetch request is too short or too long.
+    #[error("{field} must be {min} to {max} bytes long, got {actual}")]
+    InvalidFieldLength {
+        /// Name of the field.
+        field: &'static str,
+        /// Shortest allowed length.
+        min: usize,
+        /// Longest allowed length.
+        max: usize,
+        /// Declared or actual length.
+        actual: usize,
+    },
+    /// The status byte of a reply announces blocks, not a refusal.
+    #[error("status 0 announces blocks and is not a refusal")]
+    NotARefusal,
     /// A receipt does not fit its ticket or the other receipt, or it denies any transfer but
     /// counts bytes.
     #[error("receipt contradicts its ticket, the other receipt or itself")]

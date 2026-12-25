@@ -3,6 +3,7 @@ use std::net::SocketAddr;
 use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+use crate::assist::AssistClaims;
 use crate::codec::{
     bounded_count, ensure_exhausted, put_len_prefixed, take, take_array, take_domain, take_i64,
     take_len_prefixed, take_str, take_u8, take_u16, take_u32, take_u64,
@@ -15,6 +16,12 @@ use crate::ProtoError;
 pub const PROTOCOL_VERSION: u8 = 2;
 /// Longest encoded ticket, including its signature.
 pub const MAX_TICKET_BYTES: usize = 16 * 1024;
+/// Largest relay quota of an [`AppScope::ASSIST`] ticket. It covers the handshake and
+/// coordinated punching. The blocks themselves never pass through a relay.
+pub const MAX_ASSIST_RELAY_BYTES: u64 = 64 * 1024;
+/// Longest claims that the issuer puts into an [`AppScope::DEVICE_LINK`] ticket. They are
+/// opaque to the library.
+pub const MAX_LINK_CLAIMS_BYTES: usize = 256;
 const TICKET_SIGN_DOMAIN: &[u8] = b"fluxlink-ticket-v2";
 /// Starts the P2SP claims that name the responder's app, a big-endian `u32`.
 const RESPONDER_APP_CLAIM: u8 = 0x01;
@@ -160,7 +167,8 @@ pub struct TicketPayload {
     /// What the ticket authorizes.
     pub app_scope: AppScope,
     /// For [`AppScope::P2SP`] either empty or the responder's application ID, see
-    /// [`Self::responder_app_id`]. For every other scope they are opaque and validated by the
+    /// [`Self::responder_app_id`]. For [`AppScope::ASSIST`] the kind of help and the resource,
+    /// see [`Self::assist_claims`]. For every other scope they are opaque and validated by the
     /// host's `SessionAuthorizer`.
     pub app_claims: Vec<u8>,
 }
@@ -245,6 +253,18 @@ impl TicketPayload {
             }
             _ => Err(ProtoError::InvalidClaims),
         }
+    }
+
+    /// What a ticket for assisted fetching allows.
+    ///
+    /// Fails if the ticket has another scope, is bound to content, or carries malformed
+    /// claims. An endpoint must then refuse the ticket, because [`Self::validate_window`]
+    /// checks none of this.
+    pub fn assist_claims(&self) -> Result<AssistClaims, ProtoError> {
+        if self.app_scope != AppScope::ASSIST || self.binding.is_some() {
+            return Err(ProtoError::NotAssistTicket);
+        }
+        AssistClaims::decode(&self.app_claims)
     }
 
     /// Returns `true` if `now_unix_secs` falls within `[issued_at, expires_at)`.
@@ -748,6 +768,51 @@ mod tests {
             );
             // Other scopes define their own claims.
             assert_eq!(responder(AppScope::DEVICE_LINK, invalid)?, 1000, "{why}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assist_claims_need_their_scope_no_content_and_a_valid_encoding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let claims = [&[1, 1], [7_u8; 32].as_slice()].concat();
+        let ticket = |claims: &[u8]| TicketPayload {
+            app_id: 1000,
+            app_scope: AppScope::ASSIST,
+            binding: None,
+            app_claims: claims.to_vec(),
+            ..direct_payload()
+        };
+        let valid = ticket(&claims);
+        valid.validate_window()?;
+        assert_eq!(valid.assist_claims()?.encode().as_slice(), claims);
+        assert_eq!(valid.responder_app_id()?, 1000);
+
+        for scope in [AppScope::P2SP, AppScope::DEVICE_LINK] {
+            let other = TicketPayload {
+                app_scope: scope,
+                ..ticket(&claims)
+            };
+            assert_eq!(other.assist_claims(), Err(ProtoError::NotAssistTicket));
+        }
+        let bound = TicketPayload {
+            binding: direct_payload().binding,
+            ..ticket(&claims)
+        };
+        assert_eq!(bound.assist_claims(), Err(ProtoError::NotAssistTicket));
+
+        for (invalid, why) in [
+            (Vec::new(), "empty"),
+            ([&[2, 1], [7_u8; 32].as_slice()].concat(), "unknown version"),
+            ([&[1, 2], [7_u8; 32].as_slice()].concat(), "community"),
+            ([&[1, 1], [0_u8; 32].as_slice()].concat(), "zero resource"),
+            ([&[1, 1], [7_u8; 31].as_slice()].concat(), "short"),
+            ([&[1, 1], [7_u8; 33].as_slice()].concat(), "long"),
+        ] {
+            let ticket = ticket(&invalid);
+            // Relays accept the ticket whatever its claims say.
+            ticket.validate_window()?;
+            assert!(ticket.assist_claims().is_err(), "{why}");
         }
         Ok(())
     }

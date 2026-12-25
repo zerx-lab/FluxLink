@@ -16,6 +16,8 @@ use fluxlink_proto::ticket::{
 
 #[path = "governance/adversarial.rs"]
 mod adversarial;
+#[path = "governance/assist.rs"]
+mod assist;
 
 const NOW: i64 = 1_000;
 const EXPIRY: i64 = 1_030;
@@ -1691,6 +1693,41 @@ fn tracker_prefers_useful_reachable_peers_on_distinct_exits_and_allows_co_downlo
         host.directory.select(&request, &offers, NOW)?,
         [member(enrollment, 4).peer, member(enrollment, 5).peer]
     );
+    Ok(())
+}
+
+#[test]
+fn a_large_match_is_bounded_and_takes_every_exit_before_repeating_one()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut host = Community::new()?;
+    let enrollment = host.original;
+    host.publish(1, Rules::default())?;
+    // Two peers on each of 40 exits.
+    let offers: Vec<_> = (2..82)
+        .map(|id| Offer {
+            network: Connectivity {
+                egress: Some(u64::from(id / 2)),
+                ..Connectivity::default()
+            },
+            ..offer(enrollment, id)
+        })
+        .collect();
+    let mut request = selection(enrollment);
+    request.limit = usize::MAX;
+    let mut selected = host.directory.select(&request, &offers, NOW)?;
+    assert_eq!(selected.len(), 64);
+    let exits: std::collections::BTreeSet<_> = selected
+        .iter()
+        .take(40)
+        .filter_map(|peer| {
+            let offer = offers.iter().find(|offer| offer.participant.peer == *peer);
+            offer?.network.egress
+        })
+        .collect();
+    assert_eq!(exits.len(), 40);
+    selected.sort();
+    selected.dedup();
+    assert_eq!(selected.len(), 64);
     Ok(())
 }
 

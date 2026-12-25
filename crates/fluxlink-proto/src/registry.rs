@@ -19,8 +19,7 @@ pub const HOST_SPEC_VERSION: u32 = 1;
 /// | Number | Use |
 /// |---|---|
 /// | 0 and 0xFFFF | invalid |
-/// | 1 to 4 | assigned, see the constants |
-/// | 5 | reserved for assisted fetching |
+/// | 1 to 5 | assigned, see the constants |
 /// | 6 to 0xFEFF | unassigned |
 /// | 0xFF00 to 0xFFFE | experimental, never valid in a public community |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +34,9 @@ impl AppScope {
     pub const MESH: Self = Self(3);
     /// Distribution inside a private group.
     pub const PRIVATE_DIST: Self = Self(4);
+    /// A helper downloads blocks of a file from its origin and passes them on to the requester.
+    /// The claims are [`AssistClaims`](crate::assist::AssistClaims).
+    pub const ASSIST: Self = Self(5);
 
     /// Rejects 0 and 0xFFFF.
     pub const fn new(raw: u16) -> Result<Self, ProtoError> {
@@ -56,12 +58,14 @@ impl AppScope {
             Self::DEVICE_LINK => Some("DEVICE_LINK"),
             Self::MESH => Some("MESH"),
             Self::PRIVATE_DIST => Some("PRIVATE_DIST"),
+            Self::ASSIST => Some("ASSIST"),
             _ => None,
         }
     }
 }
 
-/// First byte of every stream on a P2SP session. It tells the receiver how to read the rest.
+/// First byte of every stream on a P2SP or ASSIST session. It tells the receiver how to read the
+/// rest. Each kind belongs to one scope. A receiver treats it as unknown in any other session.
 ///
 /// 0x00 and 0xFF are invalid. 0xE0 to 0xFE are never assigned, so that conformance tests can
 /// probe how a receiver treats an unknown kind. All other numbers are unassigned.
@@ -69,7 +73,12 @@ impl AppScope {
 #[repr(u8)]
 pub enum StreamKind {
     /// Request for one range of the content that the ticket names, answered with its proof.
+    /// Only on P2SP sessions.
     Range = 0x01,
+    /// [`FetchRequest`](crate::assist::FetchRequest) for blocks of the resource that the ticket
+    /// names, answered with their bytes or a [`Refusal`](crate::assist::Refusal). Only on ASSIST
+    /// sessions.
+    Fetch = 0x02,
 }
 
 impl StreamKind {
@@ -84,6 +93,7 @@ impl StreamKind {
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             0x01 => Some(Self::Range),
+            0x02 => Some(Self::Fetch),
             _ => None,
         }
     }
@@ -108,12 +118,13 @@ mod tests {
             (2, AppScope::DEVICE_LINK, "DEVICE_LINK"),
             (3, AppScope::MESH, "MESH"),
             (4, AppScope::PRIVATE_DIST, "PRIVATE_DIST"),
+            (5, AppScope::ASSIST, "ASSIST"),
         ] {
             assert_eq!(AppScope::new(raw)?, constant);
             assert_eq!((constant.get(), constant.name()), (raw, Some(name)));
         }
-        // Reserved, unassigned and experimental numbers are valid, but have no name.
-        for raw in [5, 6, 0xFEFF, 0xFF00, 0xFFFE] {
+        // Unassigned and experimental numbers are valid, but have no name.
+        for raw in [6, 0xFEFF, 0xFF00, 0xFFFE] {
             let scope = AppScope::new(raw)?;
             assert_eq!((scope.get(), scope.name()), (raw, None), "{raw:#06X}");
         }
@@ -125,6 +136,8 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let range = StreamKind::from_u8(0x01).ok_or("0x01 is unassigned")?;
         assert_eq!(range, StreamKind::Range);
+        let fetch = StreamKind::from_u8(0x02).ok_or("0x02 is unassigned")?;
+        assert_eq!(fetch, StreamKind::Fetch);
         for raw in 0..=u8::MAX {
             if let Some(kind) = StreamKind::from_u8(raw) {
                 assert_eq!(kind.as_u8(), raw);

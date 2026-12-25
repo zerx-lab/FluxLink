@@ -2,21 +2,25 @@ use std::fmt;
 use std::future::{pending, poll_fn};
 use std::ops::Deref;
 use std::pin::pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::task::Poll;
+use std::task::{Poll, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEventKind, SessionCloseReason, SessionPath};
 use fluxlink_proto::registry::{AppScope, StreamKind};
-use fluxlink_proto::ticket::{MAX_TICKET_BYTES, SignedTicket, TicketId};
-use noq::{Connection, ConnectionError, Endpoint, RecvStream, SendStream, VarInt};
+use fluxlink_proto::ticket::{AuditTraceId, MAX_TICKET_BYTES, SignedTicket, TicketId};
+use noq::{
+    Connection, ConnectionError, Endpoint, PathId, PathStats, ReadError, RecvStream, SendStream,
+    Stopped, VarInt, WriteError,
+};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
+use super::assist::Assist;
 use super::coordinate::{self, Signal, TraversalState};
 use super::renewal::{RENEW, RENEWED, RenewalMessage};
 use super::{
@@ -25,7 +29,10 @@ use super::{
 };
 use crate::authorization::deny;
 use crate::events::EventKeys;
-use crate::{ConnectionPath, PathError, PeerConn, PeerPair, SessionAuthorization, relay_control};
+use crate::{
+    ConnectionPath, PathError, PeerConn, PeerPair, SessionAuthorization, SessionEvents,
+    relay_control,
+};
 
 const WRITE_BATCH: usize = 64 * 1024;
 const RENEW_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,10 +46,14 @@ pub(super) struct Live {
     // Never call the host while borrowing this: its callback may use the session again.
     pub(super) peer: watch::Sender<PeerConn>,
     pub(super) guards: Arc<SessionGuards>,
-    retired: AtomicBool,
-    /// This end closed the session because the peer broke the protocol. Set before `retired`.
-    violated: AtomicBool,
-    ended: OnceLock<SessionCloseReason>,
+    /// Written once. A [`SessionCheck`] can outlive the session and still name the cause.
+    ended: Arc<OnceLock<End>>,
+    /// Notified after `ended` is set, for operations that noq does not wake.
+    over: Notify,
+    /// The path that carries the data of this session. A relayed session can change it.
+    pub(super) carrier: watch::Sender<PathId>,
+    /// Stream bytes that this end has read, for the receive window.
+    pub(super) consumed: AtomicU64,
     /// The latest `expires_at` of all tickets that the session has had or was offered. A claim
     /// on its content lasts until then. Locked before the record of the claims, so that a
     /// claim and a renewal at the same time cannot miss each other.
@@ -62,6 +73,44 @@ pub(super) struct Live {
     pub(super) traversal: watch::Sender<TraversalState>,
 }
 
+/// How a session ended. The first cause wins, so every caller gets the same answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionEnd {
+    pub reason: SessionCloseReason,
+    /// The error of a connection that the peer or the relay closed, or that was lost. `None`
+    /// if this end released or denied it.
+    pub error: Option<ConnectionError>,
+}
+
+#[derive(Debug)]
+struct End {
+    seen: SessionEnd,
+    /// What every operation returns from now on.
+    error: NativeError,
+}
+
+impl End {
+    fn denied(error: NativeError, lost: Option<ConnectionError>) -> Self {
+        Self {
+            seen: SessionEnd {
+                reason: SessionCloseReason::Denied(denial_code(&error)),
+                error: lost,
+            },
+            error,
+        }
+    }
+
+    fn error(&self) -> NativeError {
+        match &self.error {
+            NativeError::Connection(error) => NativeError::Connection(error.clone()),
+            NativeError::Path(error) => NativeError::Path(error.clone()),
+            NativeError::Clock => NativeError::Clock,
+            // Nothing else ends a session but a peer that breaks the protocol.
+            _ => NativeError::Quarantine,
+        }
+    }
+}
+
 /// Counts the network changes of both sides since the session began.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Moves {
@@ -73,34 +122,67 @@ impl Live {
     /// Closes the connection, unless it already is, and reports the session's end. Only
     /// the first caller decides, so the reported reason is the one the peer receives.
     /// A withdrawn UDP permission is the exception: it also stops the close frame.
-    fn end(&self, denied: Option<&NativeError>) {
+    fn end(&self, mut denied: Option<NativeError>) -> &End {
+        if let Some(end) = self.ended.get() {
+            return end;
+        }
         // The host's callback must not run inside the initializer, which it could re-enter.
-        let forbidden = self.require_egress().map_err(NativeError::from).err();
+        let withdrawn = denied
+            .take_if(|error| matches!(error, NativeError::Path(PathError::NativeUdpForbidden)))
+            .or_else(|| self.require_egress().map_err(NativeError::from).err());
         let mut first = false;
-        let reason = *self.ended.get_or_init(|| {
+        let end = self.ended.get_or_init(|| {
             first = true;
-            match (self.closed(), denied.or(forbidden.as_ref())) {
+            match (self.closed(), withdrawn) {
                 // The guarded socket fails as soon as it carries traffic, so the endpoint
                 // may be lost before a denial arrives, or before the host drops the session.
                 // The withdrawal is still the cause.
-                (
-                    Some((_, SessionCloseReason::TransportLost)),
-                    Some(error @ NativeError::Path(PathError::NativeUdpForbidden)),
-                ) => SessionCloseReason::Denied(denial_code(error)),
-                (Some((_, reason)), _) => reason,
-                (None, Some(error)) => {
-                    close_denied(&self.connection, error);
-                    SessionCloseReason::Denied(denial_code(error))
+                (Some((lost, SessionCloseReason::TransportLost)), Some(withdrawn)) => {
+                    End::denied(withdrawn, Some(lost))
                 }
-                (None, None) => {
-                    self.connection.close(VarInt::from_u32(0), b"");
-                    SessionCloseReason::Released
-                }
+                (Some((error, reason)), _) => End {
+                    seen: SessionEnd {
+                        reason,
+                        error: Some(error.clone()),
+                    },
+                    error: error.into(),
+                },
+                (None, withdrawn) => match (denied, withdrawn) {
+                    // The monitor found the path dead before noq did.
+                    (Some(NativeError::Connection(lost)), None) => {
+                        let code = AppErrorCode::Unavailable.as_u32();
+                        self.connection.close(VarInt::from_u32(code), b"path lost");
+                        End {
+                            seen: SessionEnd {
+                                reason: SessionCloseReason::TransportLost,
+                                error: Some(lost.clone()),
+                            },
+                            error: lost.into(),
+                        }
+                    }
+                    (Some(NativeError::Connection(_)) | None, Some(error)) | (Some(error), _) => {
+                        close_denied(&self.connection, &error);
+                        End::denied(error, None)
+                    }
+                    (None, None) => {
+                        self.connection.close(VarInt::from_u32(0), b"");
+                        End {
+                            seen: SessionEnd {
+                                reason: SessionCloseReason::Released,
+                                error: None,
+                            },
+                            error: ConnectionError::LocallyClosed.into(),
+                        }
+                    }
+                },
             }
         });
         if first {
+            self.over.notify_waiters();
+            let reason = end.seen.reason;
             self.report(|path| ObservabilityEventKind::SessionClosed { path, reason });
         }
+        end
     }
 
     /// The error and reason of a closed connection.
@@ -124,6 +206,13 @@ impl Live {
         Some((error, SessionCloseReason::TransportLost))
     }
 
+    /// Statistics of the path that carries the data now: the direct one after a switch, and
+    /// the relayed one again after a switch back. Usually gone once the session has ended.
+    pub(super) fn path_stats(&self) -> Option<PathStats> {
+        let carrier = *self.carrier.borrow();
+        self.connection.path_stats(carrier)
+    }
+
     pub(super) fn report(&self, kind: impl FnOnce(SessionPath) -> ObservabilityEventKind) {
         let (keys, path) = {
             let peer = self.peer.borrow();
@@ -142,47 +231,25 @@ impl Live {
         self.guards.require_egress(route)
     }
 
+    /// The ticket, or the one cause of the session's end. A failed check ends the session.
     fn ticket(&self) -> Result<Arc<SessionAuthorization>, NativeError> {
-        let checked = self.current_ticket();
-        if let Err(error) = &checked {
-            self.retire(error);
+        if let Some(end) = self.ended.get() {
+            return Err(end.error());
         }
-        checked
+        // The check may lose to another cause. Only the stored one counts.
+        self.check().map_err(|error| self.end(Some(error)).error())
     }
 
-    fn retire(&self, error: &NativeError) {
-        if !self.retired.swap(true, Ordering::AcqRel) {
-            self.end(Some(error));
-        }
-    }
-
-    fn current_ticket(&self) -> Result<Arc<SessionAuthorization>, NativeError> {
+    fn check(&self) -> Result<Arc<SessionAuthorization>, NativeError> {
         self.require_egress()?;
         // Admission and each renewal check the route capabilities of their ticket. Here only
         // network policy, time and governance vary.
         let lease = self.lease();
         lease.check(unix_time()?, self.guards.policy.as_ref())?;
-        if self.retired.load(Ordering::Acquire) {
-            // Operations that notice later that the connection ended get its reason as well.
-            if let Some(
-                SessionCloseReason::PeerClosed(_)
-                | SessionCloseReason::RelayClosed(_)
-                | SessionCloseReason::TransportLost,
-            ) = self.ended.get()
-                && let Some((error, _)) = self.closed()
-            {
-                return Err(error.into());
-            }
-            // The peer must not pass for one that this end left.
-            if self.violated.load(Ordering::Acquire) {
-                return Err(NativeError::Quarantine);
-            }
-            return Err(PathError::StaleConnection.into());
+        match self.connection.close_reason() {
+            Some(error) => Err(error.into()),
+            None => Ok(lease),
         }
-        if let Some((error, _)) = self.closed() {
-            return Err(error.into());
-        }
-        Ok(lease)
     }
 
     /// Checks `ticket` as the successor of `current`, without installing it. A claim on the
@@ -257,7 +324,7 @@ impl Live {
     /// can retry the same one after a cancellation or a timeout.
     async fn renew(&self, ticket: SignedTicket) -> Result<(), NativeError> {
         let _turn = self.renewing.lock().await;
-        let current = self.current_ticket()?;
+        let current = self.ticket()?;
         if *current.ticket() == ticket {
             return Ok(());
         }
@@ -281,7 +348,7 @@ impl Live {
     }
 
     fn accept_renewal(&self, ticket: SignedTicket) -> Result<(), NativeError> {
-        let current = self.current_ticket()?;
+        let current = self.ticket()?;
         if *current.ticket() == ticket {
             return Ok(());
         }
@@ -383,10 +450,10 @@ impl Live {
                 result = self.serve_control() => result,
                 result = coordinate::run(&self, signals) => result,
                 () = switching => Ok(()),
+                lost = upgrade::silence(&self) => return Err(lost),
             };
-            // Only the peer makes these fail.
-            self.violated.store(served.is_err(), Ordering::Release);
-            served
+            // Only the peer makes these fail. It must not pass for one that this end left.
+            served.map_err(|_| NativeError::Quarantine)
         });
         let result = loop {
             // A renewal moves the deadline, so the watch has to start again.
@@ -403,10 +470,7 @@ impl Live {
                 }
             }
         };
-        match result {
-            Ok(()) => self.end(None),
-            Err(error) => self.retire(&error),
-        }
+        self.end(result.err());
     }
 }
 
@@ -443,13 +507,21 @@ impl Deref for SessionTicket {
 /// A queued operation's link to the exact connection that authorized it.
 /// Neither keeping this value nor reconnecting with the same ticket extends that connection.
 #[derive(Debug)]
-pub struct SessionCheck(Weak<Live>);
+pub struct SessionCheck {
+    live: Weak<Live>,
+    ended: Arc<OnceLock<End>>,
+}
 
 impl SessionCheck {
-    /// Recheck the original connection's lifetime, policy, and ticket expiry.
+    /// Recheck the original connection's lifetime, policy, and ticket expiry. After the end
+    /// this returns the session's own error, even if the session has been dropped.
     pub fn check(&self) -> Result<(), NativeError> {
-        let live = self.0.upgrade().ok_or(PathError::StaleConnection)?;
-        live.ticket().map(|_| ())
+        if let Some(live) = self.live.upgrade() {
+            return live.ticket().map(|_| ());
+        }
+        // Dropping a session ends it first.
+        let end = self.ended.get().map(End::error);
+        Err(end.unwrap_or_else(|| PathError::StaleConnection.into()))
     }
 }
 
@@ -458,10 +530,27 @@ impl SessionCheck {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PacketCount {
     pub sent: u64,
+    /// Bytes of these packets, for all streams together and with headers and retransmissions.
+    /// So this is an upper bound of the payload that has left, also for a single stream. It is
+    /// never less than what the peer has received, and not an exact count of either.
+    pub sent_bytes: u64,
     /// Declared lost so far, including a few probes for a larger MTU.
     pub lost: u64,
     /// UDP datagrams from the peer. One that is still there answers at least the keep-alive.
     pub received: u64,
+}
+
+/// The path that carries a session at this moment. The counters belong to that path, so they
+/// start again when a relayed session moves to a direct path or back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LinkStats {
+    pub rtt: Duration,
+    /// Congestion window in bytes.
+    pub cwnd: u64,
+    /// Bytes of all QUIC packets sent, including retransmissions.
+    pub sent_bytes: u64,
+    /// Declared lost so far, including a few probes for a larger MTU.
+    pub lost_packets: u64,
 }
 
 /// Authenticated native connection. [`Self::renew`] continues it on a fresh ticket.
@@ -482,7 +571,6 @@ impl fmt::Debug for NativeSession {
 
 impl Drop for NativeSession {
     fn drop(&mut self) {
-        self.live.retired.store(true, Ordering::Release);
         self.monitor.abort();
         // Close before dropping a reserved stream: its implicit FIN is not a message.
         self.live.end(None);
@@ -506,9 +594,10 @@ impl NativeSession {
             relay,
             peer: watch::Sender::new(peer),
             guards,
-            retired: AtomicBool::new(false),
-            violated: AtomicBool::new(false),
-            ended: OnceLock::new(),
+            ended: Arc::default(),
+            over: Notify::new(),
+            carrier: watch::Sender::new(PathId::ZERO),
+            consumed: AtomicU64::new(0),
             last_expiry: Mutex::new(admitted.expires_at()),
             renewing: tokio::sync::Mutex::new(()),
             unanswered: Mutex::new(None),
@@ -570,6 +659,19 @@ impl NativeSession {
         self.live.network_changed.notify_one();
     }
 
+    /// Ends the session, as dropping it does, while other tasks still use it. The peer sees an
+    /// ordinary release. Every blocked call returns at once, with the same error as all later
+    /// ones. Data that the peer has not read yet may be lost. Without effect after the end.
+    pub fn close(&self) {
+        self.live.end(None);
+    }
+
+    /// Why the session ended, or `None` while it goes on. Every caller gets the same answer,
+    /// and it never changes. It is there as soon as any operation has failed for this reason.
+    pub fn end_reason(&self) -> Option<SessionEnd> {
+        self.live.ended.get().map(|end| end.seen.clone())
+    }
+
     /// Authenticated identities for attributing work, including after disconnection.
     /// These do not confer authorization; check the ticket before scheduling a transfer.
     pub fn peers(&self) -> PeerPair {
@@ -590,9 +692,20 @@ impl NativeSession {
         let stats = self.live.connection.stats();
         PacketCount {
             sent: stats.sent_packets,
+            sent_bytes: stats.sent_bytes,
             lost: stats.lost_packets,
             received: stats.udp_rx.datagrams,
         }
+    }
+
+    /// Measurements of the path that carries the session now, or `None` if it is gone.
+    pub fn link_stats(&self) -> Option<LinkStats> {
+        self.live.path_stats().map(|stats| LinkStats {
+            rtt: stats.rtt,
+            cwnd: stats.cwnd,
+            sent_bytes: stats.sent_bytes,
+            lost_packets: stats.lost_packets,
+        })
     }
 
     /// What the search for a direct path by [port prediction](crate::PeerConnConfig::traversal) is
@@ -606,11 +719,15 @@ impl NativeSession {
 
     /// Bind queued work to this session without keeping the connection alive.
     pub fn authorization_check(&self) -> SessionCheck {
-        SessionCheck(Arc::downgrade(&self.live))
+        SessionCheck {
+            live: Arc::downgrade(&self.live),
+            ended: Arc::clone(&self.live.ended),
+        }
     }
 
     /// Check before *each poll*, not just when constructing the I/O future. In particular,
-    /// a blocked write must not send another batch when it wakes after revocation.
+    /// a blocked write must not send another batch when it wakes after revocation. The end of
+    /// the session also wakes an operation that waits for something else than noq.
     pub(super) async fn guarded<T, E>(
         &self,
         operation: impl Future<Output = Result<T, E>>,
@@ -618,14 +735,69 @@ impl NativeSession {
     where
         NativeError: From<E>,
     {
+        // Before the first check, so that no end is missed.
+        let mut over = pin!(self.live.over.notified());
         let mut operation = pin!(operation);
         poll_fn(|cx| {
             self.ticket()?;
-            let result = std::task::ready!(operation.as_mut().poll(cx));
+            let Poll::Ready(result) = operation.as_mut().poll(cx) else {
+                ready!(over.as_mut().poll(cx));
+                self.ticket()?;
+                return Poll::Pending;
+            };
             self.ticket()?;
             Poll::Ready(result.map_err(NativeError::from))
         })
         .await
+    }
+
+    /// As [`Self::guarded`], for one write on the stream of `stopped`. The peer's
+    /// `STOP_SENDING` ends it at once. noq would not report that before the write can go on,
+    /// so not while other streams use up the window of the connection.
+    async fn write(
+        &self,
+        stopped: Stopped,
+        write: impl Future<Output = Result<(), WriteError>>,
+    ) -> Result<(), NativeError> {
+        let mut stopped = pin!(stopped);
+        let mut write = pin!(write);
+        self.guarded(poll_fn(|cx| {
+            if let Poll::Ready(result) = write.as_mut().poll(cx) {
+                return Poll::Ready(result);
+            }
+            Poll::Ready(Err(match ready!(stopped.as_mut().poll(cx)) {
+                Ok(Some(code)) => WriteError::Stopped(code),
+                Ok(None) => WriteError::ClosedStream,
+                Err(lost) => lost.into(),
+            }))
+        }))
+        .await
+    }
+
+    /// The error of an operation that does not wait. If the session ended meanwhile, that is
+    /// the cause.
+    fn cause(&self, error: impl Into<NativeError>) -> NativeError {
+        self.ticket().err().unwrap_or_else(|| error.into())
+    }
+
+    /// Waits until the session is on a direct path. Fails if it ends before that. Ready at
+    /// once on a direct path, and safe to cancel.
+    pub(super) async fn direct(&self) -> Result<(), NativeError> {
+        self.guarded(async {
+            self.live.on_direct_path().await;
+            Ok::<_, NativeError>(())
+        })
+        .await
+    }
+
+    /// Claims the match in the host's events, for its only transfer.
+    fn claim(&self, trace: AuditTraceId) -> Result<&SessionEvents, NativeError> {
+        let events = self.live.guards.events.as_deref();
+        let events = events.ok_or(NativeError::EventSinkRequired)?;
+        let end = self.live.last_expiry.lock();
+        let end = end.map_err(|_| PathError::StaleConnection)?;
+        events.claim(trace, *end)?;
+        Ok(events)
     }
 
     /// The only way to move data on a P2SP session. It works once per match, which is a ticket
@@ -639,32 +811,39 @@ impl NativeSession {
             .binding
             .filter(|_| payload.app_scope == AppScope::P2SP)
             .ok_or_else(|| deny("ticket does not authorize content"))?;
-        let events = self.live.guards.events.as_deref();
-        let events = events.ok_or(NativeError::EventSinkRequired)?;
-        {
-            let end = self.live.last_expiry.lock();
-            let end = end.map_err(|_| PathError::StaleConnection)?;
-            events.claim(payload.audit_trace_id, *end)?;
-        }
+        let events = self.claim(payload.audit_trace_id)?;
         Ok(Content::new(self, events, binding))
     }
 
-    /// A P2SP ticket never authorizes host data. No renewal can change the scope.
+    /// The only way to move data on an ASSIST session. As [`Self::content`], it works once per
+    /// match.
+    pub fn assist(&self) -> Result<Assist<'_>, NativeError> {
+        let ticket = self.ticket()?;
+        let payload = &ticket.payload;
+        let claims = payload
+            .assist_claims()
+            .map_err(|_| deny("ticket does not authorize assisted fetching"))?;
+        let events = self.claim(payload.audit_trace_id)?;
+        Ok(Assist::new(self, events, claims))
+    }
+
+    /// A P2SP or ASSIST ticket never authorizes host data. No renewal can change the scope.
     fn require_general(&self) -> Result<(), NativeError> {
-        if self.ticket()?.payload.app_scope == AppScope::P2SP {
+        let scope = self.ticket()?.payload.app_scope;
+        if matches!(scope, AppScope::P2SP | AppScope::ASSIST) {
             return Err(NativeError::ContentOnly);
         }
         Ok(())
     }
 
     /// Open a stream. As in QUIC, the peer sees it only after a write, FIN or reset.
-    /// A P2SP session refuses it, see [`Self::content`].
+    /// A P2SP or ASSIST session refuses it, see [`Self::content`] and [`Self::assist`].
     pub async fn open_bi(&self) -> Result<NativeStream<'_>, NativeError> {
         self.require_general()?;
         self.open().await
     }
 
-    /// A P2SP session refuses this, see [`Self::content`].
+    /// A P2SP or ASSIST session refuses this, see [`Self::content`] and [`Self::assist`].
     pub async fn accept_bi(&self) -> Result<NativeStream<'_>, NativeError> {
         self.require_general()?;
         self.accept().await
@@ -709,13 +888,13 @@ impl NativeSession {
         self.datagram_limit()
     }
 
-    /// A P2SP session refuses this, see [`Self::content`].
+    /// A P2SP or ASSIST session refuses this, see [`Self::content`] and [`Self::assist`].
     pub fn send_datagram(&self, data: Bytes) -> Result<(), NativeError> {
         self.require_general()?;
         self.queue_datagram(data)
     }
 
-    /// A P2SP session refuses this, see [`Self::content`].
+    /// A P2SP or ASSIST session refuses this, see [`Self::content`] and [`Self::assist`].
     pub async fn read_datagram(&self) -> Result<Bytes, NativeError> {
         self.require_general()?;
         self.next_datagram().await
@@ -725,7 +904,7 @@ impl NativeSession {
     pub(super) fn queue_datagram(&self, data: Bytes) -> Result<(), NativeError> {
         let max = self
             .datagram_limit()
-            .ok_or(PathError::DatagramsUnavailable)?;
+            .ok_or_else(|| self.cause(PathError::DatagramsUnavailable))?;
         if data.len() > max {
             return Err(PathError::DatagramTooLarge {
                 size: data.len(),
@@ -733,11 +912,27 @@ impl NativeSession {
             }
             .into());
         }
-        Ok(self.live.connection.send_datagram(data)?)
+        let queued = self.live.connection.send_datagram(data);
+        queued.map_err(|error| self.cause(error))
     }
 
     pub(super) async fn next_datagram(&self) -> Result<Bytes, NativeError> {
         self.guarded(self.live.connection.read_datagram()).await
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sending {
+    Open,
+    Finished,
+    Reset,
+}
+
+/// The only scope in whose sessions a stream may have this kind.
+const fn scope_of(kind: StreamKind) -> AppScope {
+    match kind {
+        StreamKind::Range => AppScope::P2SP,
+        StreamKind::Fetch => AppScope::ASSIST,
     }
 }
 
@@ -746,7 +941,9 @@ pub struct NativeStream<'a> {
     session: &'a NativeSession,
     send: SendStream,
     recv: RecvStream,
-    finished: bool,
+    sending: Sending,
+    /// Receiving ended before FIN. noq reports a FIN to all later reads.
+    cut: bool,
     sent: u64,
     received: u64,
 }
@@ -755,7 +952,7 @@ impl fmt::Debug for NativeStream<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeStream")
             .field("id", &self.recv.id())
-            .field("finished", &self.finished)
+            .field("sending", &self.sending)
             .finish_non_exhaustive()
     }
 }
@@ -766,18 +963,28 @@ impl<'a> NativeStream<'a> {
             session,
             send,
             recv,
-            finished: false,
+            sending: Sending::Open,
+            cut: false,
             sent: 0,
             received: 0,
         }
     }
 
+    fn count_received(&mut self, bytes: usize) {
+        self.received = add(self.received, bytes);
+        let consumed = &self.session.live.consumed;
+        consumed.fetch_add(add(0, bytes), Ordering::Relaxed);
+    }
+
     /// Cancellation may leave a prefix written. Reset or discard that stream rather than
-    /// retrying a non-idempotent message on it.
+    /// retrying a non-idempotent message on it. If the peer stops the stream, this fails at
+    /// once with [`NativeError::RemoteReset`], even while flow control blocks it.
     pub async fn write_all(&mut self, data: &[u8]) -> Result<(), NativeError> {
         self.session.ticket()?;
         for batch in data.chunks(WRITE_BATCH) {
-            self.session.guarded(self.send.write_all(batch)).await?;
+            let stopped = self.send.stopped();
+            let write = self.send.write_all(batch);
+            self.session.write(stopped, write).await?;
             self.sent = add(self.sent, batch.len());
         }
         Ok(())
@@ -786,44 +993,80 @@ impl<'a> NativeStream<'a> {
     /// Pass an owned buffer to QUIC in bounded slices without copying its payload.
     /// As with `write_all`, discard the stream if cancelled during a partial write.
     pub async fn write_bytes(&mut self, mut data: Bytes) -> Result<(), NativeError> {
-        while data.len() > WRITE_BATCH {
-            let batch = data.split_to(WRITE_BATCH);
-            self.session.guarded(self.send.write_chunk(batch)).await?;
-            self.sent = add(self.sent, WRITE_BATCH);
+        loop {
+            let batch = data.split_to(data.len().min(WRITE_BATCH));
+            let bytes = batch.len();
+            let stopped = self.send.stopped();
+            let write = self.send.write_chunk(batch);
+            self.session.write(stopped, write).await?;
+            self.sent = add(self.sent, bytes);
+            if data.is_empty() {
+                return Ok(());
+            }
         }
-        let rest = data.len();
-        self.session.guarded(self.send.write_chunk(data)).await?;
-        self.sent = add(self.sent, rest);
-        Ok(())
     }
 
-    /// Half-close only the sending direction.
+    /// Half-close only the sending direction. [`Self::stopped`] tells when the peer has
+    /// received everything.
     pub fn finish(&mut self) -> Result<(), NativeError> {
         self.session.ticket()?;
-        self.send.finish()?;
-        self.finished = true;
+        let finished = self.send.finish();
+        finished.map_err(|error| self.session.cause(error))?;
+        self.sending = Sending::Finished;
         Ok(())
     }
 
-    /// Read the type byte of a stream from [`Content::accept_bi`]. `None` is a kind that this
-    /// library does not implement, or none at all: both directions have been reset with
+    /// Waits until the peer stops this stream, and returns its code. After [`Self::finish`],
+    /// `None` means that the peer's transport has received all data, which does not tell
+    /// whether the application has read it. Before, this waits for a stop only.
+    ///
+    /// A code that this library does not know is [`NativeError::Write`]. So is a stream that
+    /// this end has reset, because nobody knows then what the peer has.
+    ///
+    /// Safe to cancel.
+    pub async fn stopped(&mut self) -> Result<Option<AppErrorCode>, NativeError> {
+        self.session.ticket()?;
+        if self.sending == Sending::Reset {
+            return Err(NativeError::Write(WriteError::ClosedStream));
+        }
+        let stopped = self.send.stopped();
+        let stopped = async { stopped.await.map_err(WriteError::from) };
+        let Some(code) = self.session.guarded(stopped).await? else {
+            return Ok(None);
+        };
+        match application_code(code) {
+            Some(code) => Ok(Some(code)),
+            None => Err(NativeError::Write(WriteError::Stopped(code))),
+        }
+    }
+
+    /// Read the type byte of a stream from [`Content::accept_bi`] or [`Assist::accept`]. `None`
+    /// is a kind that this library does not implement or that does not belong to the scope of
+    /// the session, or none at all: both directions have been reset with
     /// [`AppErrorCode::Unsupported`], and the session goes on.
     ///
     /// The peer can withhold the byte. Bound this like any other read.
     pub async fn read_kind(&mut self) -> Result<Option<StreamKind>, NativeError> {
+        self.require_uncut()?;
         let mut byte = [0];
-        let read = self.session.guarded(self.recv.read(&mut byte)).await?;
+        let read = self.session.guarded(self.recv.read(&mut byte)).await;
+        self.cut = read.is_err();
+        let read = read?;
         let [byte] = byte;
         if read.is_some() {
-            self.received = add(self.received, 1);
-            if let Some(kind) = StreamKind::from_u8(byte) {
+            self.count_received(1);
+            let scope = self.session.admission_ticket().payload.app_scope;
+            if let Some(kind) = StreamKind::from_u8(byte)
+                && scope_of(kind) == scope
+            {
                 return Ok(Some(kind));
             }
         }
         // The peer may have given up either direction already.
         let code = VarInt::from_u32(AppErrorCode::Unsupported.as_u32());
         let _closed = (self.recv.stop(code), self.send.reset(code));
-        self.finished = true;
+        self.sending = Sending::Reset;
+        self.cut = true;
         Ok(None)
     }
 
@@ -832,16 +1075,55 @@ impl<'a> NativeStream<'a> {
         self.received
     }
 
+    /// After a reset or a stop, noq would report the end of the data.
+    fn require_uncut(&self) -> Result<(), NativeError> {
+        if self.cut {
+            return Err(self
+                .session
+                .cause(NativeError::Read(ReadError::ClosedStream)));
+        }
+        Ok(())
+    }
+
+    /// Read the next bytes in order without copying them, at most `max`, which must not be 0.
+    /// `None` is the peer's FIN. The boundaries of the chunks mean nothing.
+    ///
+    /// Safe to cancel: no byte is lost. After a reset by the peer or [`Self::stop`], every
+    /// read fails, so a stream that was cut short never looks finished.
+    pub async fn read_chunk(&mut self, max: usize) -> Result<Option<Bytes>, NativeError> {
+        self.require_uncut()?;
+        let read = self.session.guarded(self.recv.read_chunk(max)).await;
+        self.cut = read.is_err();
+        let chunk = read?;
+        if let Some(chunk) = &chunk {
+            self.count_received(chunk.len());
+        }
+        Ok(chunk)
+    }
+
+    /// Stop receiving. Unread data is discarded, and the peer's writes fail with `code`. An
+    /// error means that there was nothing left to stop. Sending is not affected.
+    pub fn stop(&mut self, code: AppErrorCode) -> Result<(), NativeError> {
+        self.session.ticket()?;
+        let stopped = self.recv.stop(VarInt::from_u32(code.as_u32()));
+        stopped.map_err(|error| self.session.cause(error))?;
+        self.cut = true;
+        Ok(())
+    }
+
     /// Read one FIN-delimited response, checking the bound before growing the result.
     /// Cancelling the read consumes any prefix already received; discard that stream.
     pub async fn read_to_end(&mut self, limit: usize) -> Result<Vec<u8>, NativeError> {
+        self.require_uncut()?;
         let mut result = Vec::new();
         let mut chunks = [const { Bytes::new() }; 32];
-        while let Some(count) = self
-            .session
-            .guarded(self.recv.read_many_chunks(&mut chunks))
-            .await?
-        {
+        loop {
+            let read = self.recv.read_many_chunks(&mut chunks);
+            let read = self.session.guarded(read).await;
+            self.cut = read.is_err();
+            let Some(count) = read? else {
+                return Ok(result);
+            };
             for chunk in chunks.iter().take(count) {
                 if chunk.len() > limit.saturating_sub(result.len()) {
                     // The final batch may already have consumed FIN. A closed receive
@@ -849,21 +1131,22 @@ impl<'a> NativeStream<'a> {
                     let _closed = self
                         .recv
                         .stop(VarInt::from_u32(AppErrorCode::PolicyDenied.as_u32()));
+                    self.cut = true;
                     return Err(NativeError::TooLong);
                 }
                 result.try_reserve(chunk.len())?;
                 result.extend_from_slice(chunk);
-                self.received = add(self.received, chunk.len());
+                self.count_received(chunk.len());
             }
         }
-        Ok(result)
     }
 
     /// Abort transmission with a typed application error instead of sending FIN.
     pub fn reset(&mut self, code: AppErrorCode) -> Result<(), NativeError> {
         self.session.ticket()?;
-        self.send.reset(VarInt::from_u32(code.as_u32()))?;
-        self.finished = true;
+        let reset = self.send.reset(VarInt::from_u32(code.as_u32()));
+        reset.map_err(|error| self.session.cause(error))?;
+        self.sending = Sending::Reset;
         Ok(())
     }
 }
@@ -871,7 +1154,7 @@ impl<'a> NativeStream<'a> {
 impl Drop for NativeStream<'_> {
     fn drop(&mut self) {
         // noq would otherwise implicitly FIN a cancelled or partially written reply.
-        if !self.finished {
+        if self.sending == Sending::Open {
             // Cancellation is not a policy decision unless the session lost its grant.
             let code = if self.session.ticket().is_ok() {
                 AppErrorCode::Unavailable
@@ -896,22 +1179,39 @@ fn add(total: u64, bytes: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::future::poll_fn;
     use std::net::{Ipv4Addr, UdpSocket};
+    use std::pin::{Pin, pin};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Poll;
+    use std::time::Duration;
 
     use bytes::Bytes;
+    use ed25519_dalek::SigningKey;
     use fluxlink_proto::AppErrorCode;
-    use fluxlink_proto::control::SessionCloseReason;
-    use fluxlink_proto::ticket::PeerId;
+    use fluxlink_proto::assist::{AssistClaims, AssistKind, ResourceHash};
+    use fluxlink_proto::control::{
+        ContentId, ObservabilityEvent, ObservabilityEventKind, SessionCloseReason, TransferReceipt,
+    };
+    use fluxlink_proto::registry::AppScope;
+    use fluxlink_proto::ticket::{PeerId, SignedTicket};
     use fluxlink_sock::{InterfaceAddr, InterfaceInfo, NetworkPolicy};
+    use noq::{ConnectionError, Runtime, VarInt, WriteError};
+    use tokio::time::timeout;
 
+    use super::{NativeSession, NativeStream, RENEW, SessionEnd};
     use crate::native::tests::{allow_all, ticket};
     use crate::native::{NativeEndpoint, NativeError, SessionGuards};
     use crate::rpk::Identity;
-    use crate::{PathError, PeerConnConfig};
+    use crate::{
+        ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PolicyDecision, PolicyGuard,
+        SessionEvents,
+    };
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    const LIMIT: Duration = Duration::from_secs(10);
 
     fn endpoint(seed: u8, guards: SessionGuards) -> TestResult<(NativeEndpoint, PeerId)> {
         let identity = Identity::from_seed([seed; 32])?;
@@ -923,6 +1223,595 @@ mod tests {
             PeerConnConfig::default(),
         )?;
         Ok((endpoint, peer))
+    }
+
+    /// Both ends of a session, with the endpoints that carry it.
+    async fn connected(
+        near: SessionGuards,
+        far: SessionGuards,
+    ) -> TestResult<([NativeEndpoint; 2], NativeSession, NativeSession)> {
+        let (client, near) = endpoint(1, near)?;
+        let (server, far) = endpoint(2, far)?;
+        let signed = ticket(near, far)?;
+        let address = server.local_addr()?;
+        let (near, far) = tokio::try_join!(client.connect(address, far, signed), server.accept())?;
+        Ok(([client, server], near, far))
+    }
+
+    /// Allows every ticket until it is set.
+    #[derive(Default)]
+    struct Revoked(AtomicBool);
+
+    impl PolicyGuard for Revoked {
+        fn check_ticket(&self, _: &SignedTicket) -> PolicyDecision {
+            if self.0.load(Ordering::Acquire) {
+                PolicyDecision::Deny {
+                    code: AppErrorCode::ContentRevoked,
+                    reason: "revoked".into(),
+                }
+            } else {
+                PolicyDecision::Allow
+            }
+        }
+
+        fn check_content(&self, _: &ContentId) -> PolicyDecision {
+            PolicyDecision::Allow
+        }
+    }
+
+    fn revocable(policy: &Arc<Revoked>) -> SessionGuards {
+        let policy = Arc::clone(policy);
+        SessionGuards {
+            policy,
+            ..allow_all()
+        }
+    }
+
+    /// Counts how often the host hears of the end of a session.
+    #[derive(Default)]
+    struct Ends(AtomicUsize);
+
+    impl ObservabilitySink for Ends {
+        fn emit(&self, event: &ObservabilityEvent) {
+            if matches!(event.kind, ObservabilityEventKind::SessionClosed { .. }) {
+                self.0.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        fn emit_receipt(&self, _: &TransferReceipt) {}
+    }
+
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    /// Lets `end` end the session while calls of every kind are blocked, and returns the one
+    /// error that these and all later calls have to give.
+    async fn answer(
+        session: &NativeSession,
+        end: impl Future<Output = TestResult>,
+    ) -> TestResult<NativeError> {
+        let queued = session.authorization_check();
+        let mut reading = session.open_bi().await?;
+        reading.write_all(b"request").await?;
+        let mut waiting = session.open_bi().await?;
+        waiting.write_all(b"request").await?;
+        let calls = async {
+            tokio::join!(
+                biased;
+                reading.read_chunk(1),
+                waiting.stopped(),
+                session.accept_bi(),
+                session.read_datagram(),
+                end,
+            )
+        };
+        let (read, stopped, accepted, datagram, ended) = timeout(LIMIT, calls).await?;
+        ended?;
+        let answers = [
+            read.err(),
+            stopped.err(),
+            accepted.err(),
+            datagram.err(),
+            session.route().err(),
+            session.open_bi().await.err(),
+            session.send_datagram(Bytes::from_static(b"late")).err(),
+            reading.read_chunk(1).await.err(),
+            reading.write_all(b"late").await.err(),
+            reading.finish().err(),
+            waiting.stop(AppErrorCode::Unavailable).err(),
+            waiting.reset(AppErrorCode::Unavailable).err(),
+            waiting.stopped().await.err(),
+            queued.check().err(),
+        ];
+        let told = session.ticket().err().ok_or("the session goes on")?;
+        let expected = format!("{told:?}");
+        for answer in answers {
+            let answer = answer.ok_or("a call succeeded after the end")?;
+            assert_eq!(format!("{answer:?}"), expected);
+        }
+        Ok(told)
+    }
+
+    const fn end(reason: SessionCloseReason, error: Option<ConnectionError>) -> SessionEnd {
+        SessionEnd { reason, error }
+    }
+
+    #[tokio::test]
+    async fn a_local_close_gives_every_caller_the_same_answer() -> TestResult {
+        let (_ends, near, far) = connected(allow_all(), allow_all()).await?;
+        assert_eq!(near.end_reason(), None);
+        let told = Box::pin(answer(&near, async {
+            near.close();
+            Ok(())
+        }))
+        .await?;
+        assert!(
+            matches!(
+                told,
+                NativeError::Connection(ConnectionError::LocallyClosed)
+            ),
+            "{told:?}"
+        );
+        near.close();
+        assert_eq!(
+            near.end_reason(),
+            Some(end(SessionCloseReason::Released, None))
+        );
+
+        timeout(LIMIT, far.live.connection.closed()).await?;
+        assert!(far.ticket().is_err());
+        // Too late to be the cause.
+        far.close();
+        let seen = far.end_reason().ok_or("the peer did not notice")?;
+        assert_eq!(seen.reason, SessionCloseReason::PeerClosed(None));
+        assert!(matches!(
+            seen.error,
+            Some(ConnectionError::ApplicationClosed(_))
+        ));
+
+        let late = near.authorization_check();
+        drop(near);
+        assert!(matches!(
+            late.check(),
+            Err(NativeError::Connection(ConnectionError::LocallyClosed))
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_revoked_ticket_gives_every_caller_the_same_answer_at_both_ends() -> TestResult {
+        const CODE: AppErrorCode = AppErrorCode::ContentRevoked;
+        for at_near in [true, false] {
+            let policy = Arc::new(Revoked::default());
+            let (_ends, near, far) = connected(allow_all(), revocable(&policy)).await?;
+            let revoke = async {
+                policy.0.store(true, Ordering::Release);
+                Ok(())
+            };
+            let session = if at_near { &near } else { &far };
+            let told = Box::pin(answer(session, revoke)).await?;
+            // Permission that comes back does not bring back the session.
+            policy.0.store(false, Ordering::Release);
+            let again = session.ticket().err().ok_or("the session came back")?;
+            assert_eq!(format!("{again:?}"), format!("{told:?}"));
+            let seen = session.end_reason().ok_or("no reason")?;
+            if at_near {
+                assert_eq!(seen.reason, SessionCloseReason::PeerClosed(Some(CODE)));
+                let NativeError::Connection(error) = told else {
+                    return Err(told.into());
+                };
+                assert_eq!(seen.error, Some(error));
+            } else {
+                assert_eq!(seen, end(SessionCloseReason::Denied(CODE), None));
+                assert!(
+                    matches!(
+                        &told,
+                        NativeError::Path(PathError::AuthorizationDenied { code: CODE, .. })
+                    ),
+                    "{told:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_udp_permission_gives_every_caller_the_same_answer() -> TestResult {
+        let withdrawn = Arc::new(UdpWithdrawn::default());
+        let network = Arc::clone(&withdrawn);
+        let guards = SessionGuards {
+            network,
+            ..allow_all()
+        };
+        let (_ends, near, _far) = connected(guards, allow_all()).await?;
+        let withdraw = async {
+            withdrawn.0.store(true, Ordering::Release);
+            Ok(())
+        };
+        let told = Box::pin(answer(&near, withdraw)).await?;
+        assert!(
+            matches!(told, NativeError::Path(PathError::NativeUdpForbidden)),
+            "{told:?}"
+        );
+        withdrawn.0.store(false, Ordering::Release);
+        assert!(matches!(
+            near.ticket(),
+            Err(NativeError::Path(PathError::NativeUdpForbidden))
+        ));
+        assert_eq!(
+            near.end_reason().map(|end| end.reason),
+            Some(SessionCloseReason::Denied(AppErrorCode::PolicyDenied))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_transport_gives_every_caller_the_same_answer() -> TestResult {
+        let (_ends, near, _far) = connected(allow_all(), allow_all()).await?;
+        let lose = async {
+            near.live.endpoint.close(VarInt::from_u32(0), b"");
+            Ok(())
+        };
+        let told = Box::pin(answer(&near, lose)).await?;
+        let NativeError::Connection(error) = told else {
+            return Err(told.into());
+        };
+        assert_eq!(
+            near.end_reason(),
+            Some(end(SessionCloseReason::TransportLost, Some(error)))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_silent_path_gives_every_caller_the_same_answer() -> TestResult {
+        let (_ends, near, _far) = connected(allow_all(), allow_all()).await?;
+        let silence = async {
+            near.live.end(Some(ConnectionError::TimedOut.into()));
+            Ok(())
+        };
+        let told = Box::pin(answer(&near, silence)).await?;
+        assert!(
+            matches!(told, NativeError::Connection(ConnectionError::TimedOut)),
+            "{told:?}"
+        );
+        assert_eq!(
+            near.end_reason(),
+            Some(end(
+                SessionCloseReason::TransportLost,
+                Some(ConnectionError::TimedOut)
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_protocol_violation_gives_every_caller_the_same_answer() -> TestResult {
+        let (_ends, near, far) = connected(allow_all(), allow_all()).await?;
+        let violate = async {
+            let unreadable = Bytes::from_static(&[0]);
+            far.live.send_control(RENEW, unreadable).await?;
+            Ok(())
+        };
+        let told = Box::pin(answer(&near, violate)).await?;
+        assert!(matches!(told, NativeError::Quarantine), "{told:?}");
+        assert_eq!(
+            near.end_reason(),
+            Some(end(
+                SessionCloseReason::Denied(AppErrorCode::PolicyDenied),
+                None
+            ))
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn causes_at_the_same_time_leave_one_answer_and_one_event() -> TestResult {
+        let policy = Arc::new(Revoked::default());
+        let ends = Arc::new(Ends::default());
+        let sink = Arc::clone(&ends);
+        let guards = SessionGuards {
+            events: Some(Arc::new(SessionEvents::new(sink))),
+            ..revocable(&policy)
+        };
+        let (_ends, near, _far) = connected(guards, allow_all()).await?;
+        let told: Vec<String> = std::thread::scope(|scope| {
+            let callers: Vec<_> = (0..8)
+                .map(|caller| {
+                    let (near, policy) = (&near, &policy);
+                    scope.spawn(move || {
+                        if caller % 2 == 0 {
+                            near.close();
+                        } else {
+                            policy.0.store(true, Ordering::Release);
+                        }
+                        format!("{:?}", near.ticket().err())
+                    })
+                })
+                .collect();
+            callers
+                .into_iter()
+                .map(|caller| caller.join().unwrap_or_default())
+                .collect()
+        });
+        assert!(near.end_reason().is_some());
+        let expected = format!("{:?}", near.ticket().err());
+        for answer in told {
+            assert_eq!(answer, expected);
+        }
+        drop(near);
+        assert_eq!(ends.0.load(Ordering::Acquire), 1);
+        Ok(())
+    }
+
+    /// Writes until flow control blocks the stream. The peer must not read.
+    async fn fill(stream: &mut NativeStream<'_>) -> TestResult {
+        let batch = vec![0; 256 * 1024];
+        let quiet = Duration::from_millis(200);
+        while let Ok(written) = timeout(quiet, stream.write_all(&batch)).await {
+            written?;
+        }
+        Ok(())
+    }
+
+    /// Writes until this fails, which is the only way for it to end.
+    async fn write_on(stream: &mut NativeStream<'_>) -> NativeError {
+        let batch = vec![0; 256 * 1024];
+        loop {
+            if let Err(error) = stream.write_all(&batch).await {
+                return error;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn close_wakes_a_blocked_read_write_and_accept() -> TestResult {
+        let (_ends, near, _far) = connected(allow_all(), allow_all()).await?;
+        let mut reading = near.open_bi().await?;
+        let mut writing = near.open_bi().await?;
+        fill(&mut writing).await?;
+        let calls = async {
+            tokio::join!(
+                biased;
+                reading.read_chunk(1),
+                write_on(&mut writing),
+                near.accept_bi(),
+                async { near.close() },
+            )
+        };
+        let (read, written, accepted, ()) = timeout(LIMIT, calls).await?;
+        for error in [read.err(), Some(written), accepted.err()] {
+            assert!(
+                matches!(
+                    error,
+                    Some(NativeError::Connection(ConnectionError::LocallyClosed))
+                ),
+                "{error:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_stop_reaches_a_writer_that_another_stream_blocks() -> TestResult {
+        let (_ends, near, far) = connected(allow_all(), allow_all()).await?;
+        // Nobody reads this one, so it keeps the window of the whole connection.
+        let mut hog = near.open_bi().await?;
+        let mut writing = near.open_bi().await?;
+        writing.write_all(b"request").await?;
+        fill(&mut hog).await?;
+        let _unread = timeout(LIMIT, far.accept_bi()).await??;
+        let mut incoming = timeout(LIMIT, far.accept_bi()).await??;
+        let stop = async {
+            let request = incoming.read_chunk(64).await?;
+            incoming.stop(AppErrorCode::Unavailable)?;
+            // This end gave up, which must not look like the end of the data.
+            let late = incoming.read_chunk(64).await;
+            Ok::<_, NativeError>((request, late))
+        };
+        let calls = async { tokio::join!(biased; write_on(&mut writing), stop) };
+        let (written, stopped) = timeout(LIMIT, calls).await?;
+        assert!(
+            matches!(written, NativeError::RemoteReset(AppErrorCode::Unavailable)),
+            "{written:?}"
+        );
+        let (request, late) = stopped?;
+        assert_eq!(request.as_deref(), Some(b"request".as_slice()));
+        assert!(late.is_err());
+        let code = timeout(LIMIT, writing.stopped()).await??;
+        assert_eq!(code, Some(AppErrorCode::Unavailable));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stopped_is_none_only_after_the_peer_has_all_data() -> TestResult {
+        let (_ends, near, far) = connected(allow_all(), allow_all()).await?;
+        let mut outgoing = near.open_bi().await?;
+        outgoing.write_all(b"everything").await?;
+        assert!(poll_once(pin!(outgoing.stopped())).await.is_pending());
+        outgoing.finish()?;
+        // No packet has left since the write, because nothing else could run.
+        assert!(poll_once(pin!(outgoing.stopped())).await.is_pending());
+        assert_eq!(timeout(LIMIT, outgoing.stopped()).await??, None);
+        let mut incoming = timeout(LIMIT, far.accept_bi()).await??;
+        assert_eq!(incoming.read_to_end(64).await?, b"everything");
+        let stats = near.link_stats().ok_or("no path")?;
+        assert!(stats.cwnd > 0 && stats.sent_bytes >= 10, "{stats:?}");
+
+        // After a reset, an acknowledgement says nothing about the data.
+        let mut abandoned = near.open_bi().await?;
+        abandoned.write_all(b"partial").await?;
+        abandoned.reset(AppErrorCode::LocalDataChanged)?;
+        assert!(matches!(
+            timeout(LIMIT, abandoned.stopped()).await?,
+            Err(NativeError::Write(WriteError::ClosedStream))
+        ));
+        let mut incoming = timeout(LIMIT, far.accept_bi()).await??;
+        let error = loop {
+            match timeout(LIMIT, incoming.read_chunk(64)).await? {
+                Ok(chunk) => assert!(chunk.is_some(), "a reset looks like FIN"),
+                Err(error) => break error,
+            }
+        };
+        assert!(
+            matches!(
+                error,
+                NativeError::RemoteReset(AppErrorCode::LocalDataChanged)
+            ),
+            "{error:?}"
+        );
+        assert!(incoming.read_chunk(64).await.is_err());
+
+        // A code that nobody knows is a stop as well.
+        let mut refused = near.open_bi().await?;
+        refused.write_all(b"request").await?;
+        let mut incoming = timeout(LIMIT, far.accept_bi()).await??;
+        let unknown = VarInt::from_u32(u32::MAX);
+        incoming.recv.stop(unknown)?;
+        let stopped = timeout(LIMIT, refused.stopped()).await?;
+        assert!(
+            matches!(
+                stopped,
+                Err(NativeError::Write(WriteError::Stopped(code))) if code == unknown
+            ),
+            "{stopped:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_read_chunk_loses_no_byte() -> TestResult {
+        let (_ends, near, far) = connected(allow_all(), allow_all()).await?;
+        let data = (0..100_000_u32)
+            .map(|at| u8::try_from(at % 251))
+            .collect::<Result<Vec<u8>, _>>()?;
+        let mut outgoing = near.open_bi().await?;
+        let sending = async {
+            for piece in data.chunks(700) {
+                outgoing.write_all(piece).await?;
+                tokio::task::yield_now().await;
+            }
+            outgoing.finish()
+        };
+        let receiving = async {
+            let mut incoming = far.accept_bi().await?;
+            let mut received = Vec::new();
+            let mut cancelled = 0_usize;
+            loop {
+                // Every read that has to wait is dropped.
+                match poll_once(pin!(incoming.read_chunk(500))).await {
+                    Poll::Pending => {
+                        cancelled = cancelled.saturating_add(1);
+                        tokio::task::yield_now().await;
+                    }
+                    Poll::Ready(chunk) => {
+                        let Some(chunk) = chunk? else { break };
+                        assert!(!chunk.is_empty() && chunk.len() <= 500);
+                        received.extend_from_slice(&chunk);
+                    }
+                }
+            }
+            assert_eq!(incoming.received(), u64::try_from(received.len())?);
+            // The end stays the end.
+            assert_eq!(incoming.read_chunk(500).await?, None);
+            TestResult::Ok((received, cancelled))
+        };
+        let (sent, received) = timeout(LIMIT, async { tokio::join!(sending, receiving) }).await?;
+        sent?;
+        let (received, cancelled) = received?;
+        assert!(cancelled > 0);
+        assert!(received == data, "the data differs");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_waits_for_the_route_or_the_end() -> TestResult {
+        let relayed = |seed: u8, pin: Option<PeerId>| -> TestResult<NativeEndpoint> {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+            Ok(NativeEndpoint::new(
+                noq::TokioRuntime.wrap_udp_socket(socket)?,
+                Identity::from_seed([seed; 32])?,
+                allow_all(),
+                PeerConnConfig::default(),
+                ConnectionPath::UdpRelay,
+                pin,
+            )?)
+        };
+        let near = Identity::from_seed([1; 32])?.peer_id();
+        let far = Identity::from_seed([2; 32])?.peer_id();
+        let (client, server) = (relayed(1, None)?, relayed(2, Some(near))?);
+        let signed = ticket(near, far)?;
+        let address = server.local_addr()?;
+        let (near, far) = tokio::try_join!(client.connect(address, far, signed), server.accept())?;
+
+        let switch = async {
+            let live = &near.live;
+            live.peer
+                .send_modify(|peer| peer.follow(ConnectionPath::Direct, None));
+            live.path_changed.notify_waiters();
+        };
+        let calls = async { tokio::join!(biased; near.direct(), switch) };
+        let (switched, ()) = timeout(LIMIT, calls).await?;
+        switched?;
+        assert!(matches!(
+            poll_once(pin!(near.direct())).await,
+            Poll::Ready(Ok(()))
+        ));
+
+        let calls = async { tokio::join!(biased; far.direct(), async { far.close() }) };
+        let (ended, ()) = timeout(LIMIT, calls).await?;
+        assert!(
+            matches!(
+                ended,
+                Err(NativeError::Connection(ConnectionError::LocallyClosed))
+            ),
+            "{ended:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_an_assist_ticket_gives_assist_and_nothing_else() -> TestResult {
+        let guards = || SessionGuards {
+            events: Some(Arc::new(SessionEvents::new(Arc::new(Ends::default())))),
+            ..allow_all()
+        };
+        let (_ends, general, _far) = connected(guards(), guards()).await?;
+        assert!(matches!(
+            general.assist(),
+            Err(NativeError::Path(PathError::AuthorizationDenied { .. }))
+        ));
+
+        let (client, near) = endpoint(1, guards())?;
+        let (server, far) = endpoint(2, guards())?;
+        let claims = AssistClaims {
+            kind: AssistKind::OwnDevices,
+            resource: ResourceHash::new([5; 32])?,
+        };
+        let mut payload = ticket(near, far)?.payload;
+        payload.app_scope = AppScope::ASSIST;
+        payload.app_claims = claims.encode().to_vec();
+        payload.binding = None;
+        let key = SigningKey::from_bytes(&[9; 32]);
+        let signed = SignedTicket::sign("issuer".into(), payload, &key);
+        let address = server.local_addr()?;
+        let (near, _far) = tokio::try_join!(client.connect(address, far, signed), server.accept())?;
+        for refusal in [
+            near.open_bi().await.err(),
+            near.accept_bi().await.err(),
+            near.send_datagram(Bytes::from_static(b"data")).err(),
+            near.read_datagram().await.err(),
+        ] {
+            assert!(
+                matches!(refusal, Some(NativeError::ContentOnly)),
+                "{refusal:?}"
+            );
+        }
+        assert!(near.content().is_err());
+        assert_eq!(near.assist()?.claims(), claims);
+        assert!(matches!(near.assist(), Err(NativeError::ContentClaimed)));
+        Ok(())
     }
 
     #[derive(Default)]
@@ -966,8 +1855,8 @@ mod tests {
         live.connection.closed().await;
         drop(session);
         assert_eq!(
-            live.ended.get(),
-            Some(&SessionCloseReason::Denied(AppErrorCode::PolicyDenied))
+            live.ended.get().map(|end| end.seen.reason),
+            Some(SessionCloseReason::Denied(AppErrorCode::PolicyDenied))
         );
         Ok(())
     }
@@ -985,9 +1874,9 @@ mod tests {
         drop(peer);
         session.live.connection.closed().await;
         let denied = NativeError::from(PathError::NativeUdpForbidden);
-        session.live.end(Some(&denied));
+        session.live.end(Some(denied));
         assert!(matches!(
-            session.live.ended.get(),
+            session.end_reason().map(|end| end.reason),
             Some(SessionCloseReason::PeerClosed(_))
         ));
         Ok(())

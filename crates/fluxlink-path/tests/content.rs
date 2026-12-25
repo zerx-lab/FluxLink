@@ -272,7 +272,7 @@ async fn an_unassigned_scope_is_refused_whatever_the_authorizer_says() -> TestRe
     let nodes = nodes([true; 2])?;
     let [client, server] = &nodes;
     let address = server.endpoint.local_addr()?;
-    for raw in [5, 6, 0xFEFF] {
+    for raw in [6, 7, 0xFEFF] {
         let signed = ticket(1, AppScope::new(raw)?)?;
         let dialing = client.endpoint.connect(address, peer(SERVER), signed);
         let refusal = timeout(LIMIT, dialing).await?.err();

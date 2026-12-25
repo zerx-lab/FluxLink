@@ -5,7 +5,8 @@
 use std::fmt;
 use std::future::poll_fn;
 use std::pin::{Pin, pin};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -14,10 +15,10 @@ use fluxlink_path::native::{
     Content, Fault, NativeError, NativeStream, SessionCheck, SessionTicket,
 };
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::ContentId;
+use fluxlink_proto::control::{ContentId, SessionCloseReason};
 use fluxlink_proto::registry::StreamKind;
 use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket};
-use tokio::sync::{Semaphore, SemaphorePermit, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinHandle, spawn_blocking};
 use tokio::time::timeout;
 
@@ -28,23 +29,224 @@ use crate::{
 };
 
 const RANGE_TIMEOUT: Duration = Duration::from_secs(30);
-// A peer occupies an upload slot while it withholds its request or does not take the reply.
+// A peer holds a share of the upload budget while it withholds its request or does not take
+// the reply.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// As much of a reply as the peer has to take within [`WRITE_TIMEOUT`].
 const WRITE_BATCH: usize = 64 * 1024;
 
+/// Protects memory, and does not set the throughput: one peer or one download may hold half of
+/// it, five times the 25 MB that a path of 1 Gbit/s and 200 ms keeps in flight.
+const DEFAULT_BUDGET: u64 = 256 * 1024 * 1024;
+/// The largest reply: [`MAX_RANGE_GROUPS`](crate::MAX_RANGE_GROUPS) and their proof. A smaller
+/// budget could never admit a full request.
+const MAX_REPLY_BYTES: u64 = 4 * 1024 * 1024 + (256 + 128) * 64;
+/// What an accepted stream counts for until its request is known.
+const STREAM_BYTES: u64 = 64 * 1024;
+
 // Bound buffers across sessions, including slow sends, detached blocking reads and
-// downloaded responses waiting for the host's write barrier. Never queue for a slot.
-const UPLOAD_SLOTS: usize = 16;
-// One entry per upload in progress. Few enough that a scan beats any index.
-static UPLOADS: Mutex<Vec<(PeerId, ContentId)>> = Mutex::new(Vec::new());
-static DOWNLOADS: Semaphore = Semaphore::const_new(32);
-// A request queued behind another of its peer never takes one of the last free slots.
-// They stay for first requests, so queues shrink while any source waits to start. Six
-// peers still get a full queue of four each, and sixteen share eight queued requests.
-// The same share of the upload slots stays for peers that are not being served yet.
-const FIRST_REQUEST_SLOTS: usize = 8;
+// downloaded responses waiting for the host's write barrier. Never queue for a share.
+static UPLOADS: Budget<PeerId, ContentId> = Budget::new(DEFAULT_BUDGET);
+static DOWNLOADS: Budget<Downloader, PeerId> = Budget::new(DEFAULT_BUDGET);
+
+/// Bytes that all replies being uploaded by this process may hold in memory, 256 MiB unless set.
+/// At least one reply of the largest size always fits.
+///
+/// This holds for the whole process, not for one session or task. Set it once at the start. A
+/// lower value refuses new work until enough of the old has ended. A test that sets it needs a
+/// process of its own, which `cargo nextest` gives to every test.
+pub fn set_upload_budget(bytes: u64) {
+    UPLOADS.set_limit(bytes);
+}
+
+/// Bytes that all requested replies of this process may hold in memory, from the request to the
+/// commit, 256 MiB unless set. Otherwise like [`set_upload_budget`]. Blocks that an origin
+/// adapter returns do not count.
+pub fn set_download_budget(bytes: u64) {
+    DOWNLOADS.set_limit(bytes);
+}
+
+/// Whoever requests ranges on its own account: a scheduler, or an exchange without one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Downloader(u64);
+
+impl Downloader {
+    pub(crate) fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// Bytes shared by owners that each have work under several keys. An upload belongs to a peer,
+/// under its content. A download belongs to a [`Downloader`], under its peer.
+///
+/// What an owner may hold depends on what it leaves free, so no number of requests is fixed:
+///
+/// - A request queued behind another of the same owner and key leaves at least as much free as
+///   its owner then holds. One owner gets half of the budget, two get a third each, and so on.
+/// - The first request under a key leaves a third of that, so it starts despite the queues of
+///   its owner.
+/// - The first request of an owner only has to fit.
+///
+/// Whatever an owner queues, others can start, and it gives way to them as its work ends.
+#[derive(Debug)]
+pub(crate) struct Budget<O, K>(Mutex<Shares<O, K>>);
+
+#[derive(Debug)]
+struct Shares<O, K> {
+    limit: u64,
+    used: u64,
+    // One entry per owner and key with work in progress. Few enough to scan.
+    held: Vec<Share<O, K>>,
+}
+
+#[derive(Debug)]
+struct Share<O, K> {
+    owner: O,
+    key: K,
+    requests: usize,
+    bytes: u64,
+}
+
+impl<O: Copy + PartialEq, K: Copy + PartialEq> Budget<O, K> {
+    pub(crate) const fn new(limit: u64) -> Self {
+        Self(Mutex::new(Shares {
+            limit,
+            used: 0,
+            held: Vec::new(),
+        }))
+    }
+
+    fn shares(&self) -> MutexGuard<'_, Shares<O, K>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn set_limit(&self, bytes: u64) {
+        self.shares().limit = bytes.max(MAX_REPLY_BYTES);
+    }
+
+    pub(crate) fn reserve(&self, owner: O, key: K, bytes: u64) -> Option<Reservation<'_, O, K>> {
+        let mut shares = self.shares();
+        if !shares.admits(owner, key, bytes) {
+            return None;
+        }
+        shares.add(owner, key, bytes);
+        Some(Reservation {
+            budget: self,
+            owner,
+            key,
+            bytes,
+        })
+    }
+}
+
+impl<O: Copy + PartialEq, K: Copy + PartialEq> Shares<O, K> {
+    fn admits(&self, owner: O, key: K, bytes: u64) -> bool {
+        let Some(free) = self.limit.checked_sub(self.used.saturating_add(bytes)) else {
+            return false;
+        };
+        let mut held = 0_u64;
+        let mut queued = false;
+        for share in self.held.iter().filter(|share| share.owner == owner) {
+            held = held.saturating_add(share.bytes);
+            queued |= share.key == key;
+        }
+        let held_then = held.saturating_add(bytes);
+        if queued {
+            held_then <= free
+        } else {
+            held == 0 || held_then <= free.saturating_mul(3)
+        }
+    }
+
+    fn add(&mut self, owner: O, key: K, bytes: u64) {
+        self.used = self.used.saturating_add(bytes);
+        let known = self
+            .held
+            .iter_mut()
+            .find(|share| share.owner == owner && share.key == key);
+        if let Some(share) = known {
+            share.requests = share.requests.saturating_add(1);
+            share.bytes = share.bytes.saturating_add(bytes);
+        } else {
+            self.held.push(Share {
+                owner,
+                key,
+                requests: 1,
+                bytes,
+            });
+        }
+    }
+
+    fn remove(&mut self, owner: O, key: K, bytes: u64) {
+        self.used = self.used.saturating_sub(bytes);
+        let found = self
+            .held
+            .iter_mut()
+            .enumerate()
+            .find(|(_, share)| share.owner == owner && share.key == key);
+        if let Some((index, share)) = found {
+            share.requests = share.requests.saturating_sub(1);
+            share.bytes = share.bytes.saturating_sub(bytes);
+            if share.requests == 0 {
+                self.held.swap_remove(index);
+            }
+        }
+    }
+}
+
+/// Part of a [`Budget`], given back on drop.
+#[derive(Debug)]
+pub(crate) struct Reservation<'b, O: Copy + PartialEq, K: Copy + PartialEq> {
+    budget: &'b Budget<O, K>,
+    owner: O,
+    key: K,
+    bytes: u64,
+}
+
+impl<O: Copy + PartialEq, K: Copy + PartialEq> Reservation<'_, O, K> {
+    /// Change the size under the same rules as a new request. Without room, nothing changes.
+    fn resize(&mut self, bytes: u64) -> bool {
+        let mut shares = self.budget.shares();
+        shares.remove(self.owner, self.key, self.bytes);
+        let fits = bytes <= self.bytes || shares.admits(self.owner, self.key, bytes);
+        if fits {
+            self.bytes = bytes;
+        }
+        shares.add(self.owner, self.key, self.bytes);
+        fits
+    }
+}
+
+impl<O: Copy + PartialEq, K: Copy + PartialEq> Drop for Reservation<'_, O, K> {
+    fn drop(&mut self) {
+        self.budget
+            .shares()
+            .remove(self.owner, self.key, self.bytes);
+    }
+}
+
+type UploadShare = Reservation<'static, PeerId, ContentId>;
+
+/// Room for one reply, from its request to its commit.
+pub(crate) struct DownloadShare {
+    _held: Reservation<'static, Downloader, PeerId>,
+}
+
+impl DownloadShare {
+    /// `None` while the budget has no room for this reply.
+    pub(crate) fn reserve(
+        owner: Downloader,
+        peer: PeerId,
+        request: &RangeRequest,
+    ) -> Result<Option<Self>, XferError> {
+        let bytes = request.max_response_bytes()? as u64;
+        Ok(DOWNLOADS
+            .reserve(owner, peer, bytes)
+            .map(|held| Self { _held: held }))
+    }
+}
 
 /// A peer's reset is an untrusted report, never a local policy or integrity decision.
 #[derive(Debug, thiserror::Error)]
@@ -127,8 +329,22 @@ impl StreamError {
     }
 }
 
-/// Put the peer's part in a failed request on the receipt.
+/// Put the peer's part in a failed request on the receipt. It has none in a connection that
+/// this end closed.
 fn blame(content: &Content<'_>, error: &StreamError) {
+    if matches!(
+        error,
+        StreamError::Native(
+            NativeError::Connection(_) | NativeError::Read(_) | NativeError::Write(_)
+        )
+    ) && content.session().end_reason().is_some_and(|end| {
+        matches!(
+            end.reason,
+            SessionCloseReason::Released | SessionCloseReason::Denied(_)
+        )
+    }) {
+        return;
+    }
     if let Some(fault) = error.fault() {
         content.blame(fault);
     }
@@ -209,14 +425,14 @@ impl Upload<'_> {
         authorization: SessionCheck,
         ticket: &SignedTicket,
         request: RangeRequest,
-        slot: UploadSlot,
-    ) -> Result<(Bytes, UploadSlot), StreamError> {
+        share: UploadShare,
+    ) -> Result<(Bytes, UploadShare), StreamError> {
         match self {
             Self::Complete(seed) => {
                 let seed = Arc::clone(seed);
                 let mut read = PendingRead(spawn_blocking(move || {
                     authorization.check()?;
-                    Ok((seed.encode(&request)?, slot))
+                    Ok((seed.encode(&request)?, share))
                 }));
                 (&mut read.0).await?
             }
@@ -233,7 +449,7 @@ impl Upload<'_> {
                         .blocking_recv()
                         .map_err(|_| XferError::Unavailable)?;
                     authorization.check()?;
-                    Ok((reader.encode(&request)?, slot))
+                    Ok((reader.encode(&request)?, share))
                 }));
                 if let Ok(grant) = ready.await {
                     seed.check_upload(Some(ticket))?;
@@ -312,41 +528,12 @@ where
 }
 
 // Dropping a Tokio JoinHandle alone detaches queued work. Abort before it starts;
-// an already running read retains its slot until it exits, even after cancellation.
+// an already running read retains its share until it exits, even after cancellation.
 struct PendingRead<T>(JoinHandle<T>);
 
 impl<T> Drop for PendingRead<T> {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-/// An upload in progress of this content to this peer, across all its sessions.
-struct UploadSlot((PeerId, ContentId));
-
-/// A peer can hold a slot for the whole deadline by withholding its request, so it may not
-/// take the last free ones. Each content is a download task of its own, and refusing its
-/// first request would count as a failure there. It may use half of those slots.
-fn upload_slot(peer: PeerId, content: ContentId) -> Option<UploadSlot> {
-    let mut active = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
-    let free = UPLOAD_SLOTS.saturating_sub(active.len());
-    let key = (peer, content);
-    if free == 0
-        || (free <= FIRST_REQUEST_SLOTS && active.contains(&key))
-        || (free <= FIRST_REQUEST_SLOTS / 2 && active.iter().any(|&(holder, _)| holder == peer))
-    {
-        return None;
-    }
-    active.push(key);
-    Some(UploadSlot(key))
-}
-
-impl Drop for UploadSlot {
-    fn drop(&mut self) {
-        let mut active = UPLOADS.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(index) = active.iter().position(|key| *key == self.0) {
-            active.swap_remove(index);
-        }
     }
 }
 
@@ -359,7 +546,11 @@ async fn respond(
     let session = content.session();
     let content_id = content.binding().content_id;
     // Count accepted streams even while a peer withholds the type byte or the request's FIN.
-    let slot = upload_slot(session.peers().remote, content_id).ok_or(StreamError::Busy)?;
+    // Each content is a download task of its own, and refusing its first request would count
+    // as a failure there.
+    let mut share = UPLOADS
+        .reserve(session.peers().remote, content_id, STREAM_BYTES)
+        .ok_or(StreamError::Busy)?;
     let request = timeout(REQUEST_TIMEOUT, read_request(stream))
         .await
         .map_err(|_| StreamError::Timeout)??;
@@ -367,9 +558,12 @@ async fn respond(
         return Err(XferError::BindingMismatch.into());
     }
     let range = request.byte_range()?;
+    if !share.resize(request.max_response_bytes()? as u64) {
+        return Err(StreamError::Busy);
+    }
 
-    let (mut encoded, _slot) = seed
-        .encode(session.authorization_check(), ticket, request, slot)
+    let (mut encoded, _share) = seed
+        .encode(session.authorization_check(), ticket, request, share)
         .await?;
     let mut uncounted = range.end.saturating_sub(range.start);
     while !encoded.is_empty() {
@@ -392,9 +586,8 @@ async fn respond(
 
 /// The type byte and the request up to its FIN.
 async fn read_request(stream: &mut NativeStream<'_>) -> Result<RangeRequest, StreamError> {
-    match stream.read_kind().await? {
-        Some(StreamKind::Range) => {}
-        None => return Err(StreamError::UnsupportedKind),
+    if stream.read_kind().await? != Some(StreamKind::Range) {
+        return Err(StreamError::UnsupportedKind);
     }
     let request = stream.read_to_end(RANGE_REQUEST_WIRE_LEN).await?;
     Ok(RangeRequest::decode(&request)?)
@@ -409,7 +602,7 @@ pub struct PeerResponse<'x> {
     encoded: Vec<u8>,
     /// Counts the reply once it is committed.
     content: &'x Content<'x>,
-    _slot: SemaphorePermit<'static>,
+    _share: DownloadShare,
 }
 
 impl fmt::Debug for PeerResponse<'_> {
@@ -455,12 +648,22 @@ async fn with_deadline<T>(
     result.unwrap_or(Err(StreamError::Timeout))
 }
 
-/// `queued` tells whether the peer already holds another request of the same task.
-pub(crate) fn download_slot(queued: bool) -> Option<SemaphorePermit<'static>> {
-    if queued && DOWNLOADS.available_permits() <= FIRST_REQUEST_SLOTS {
-        return None;
+/// Reads up to FIN. The buffer never outgrows `limit`, which is what the reply has reserved.
+/// One that grows as needed may take twice as much.
+async fn read_reply(stream: &mut NativeStream<'_>, limit: usize) -> Result<Vec<u8>, NativeError> {
+    let mut reply = Vec::new();
+    while let Some(chunk) = stream.read_chunk(limit).await? {
+        if chunk.len() > limit.saturating_sub(reply.len()) {
+            // The violation is the error, whether or not the stream can still be stopped.
+            let _closed = stream.stop(AppErrorCode::PolicyDenied);
+            return Err(NativeError::TooLong);
+        }
+        if reply.is_empty() {
+            reply.try_reserve_exact(limit)?;
+        }
+        reply.extend_from_slice(&chunk);
     }
-    DOWNLOADS.try_acquire().ok()
+    Ok(reply)
 }
 
 /// Fetch one range under the lease's exact mapping. Opening the stream, writing and reading
@@ -468,7 +671,7 @@ pub(crate) fn download_slot(queued: bool) -> Option<SemaphorePermit<'static>> {
 pub(crate) async fn fetch<'x>(
     content: &'x Content<'x>,
     mut lease: RangeLease,
-    reserved: Option<SemaphorePermit<'static>>,
+    share: DownloadShare,
 ) -> Result<PeerResponse<'x>, StreamError> {
     if lease.is_cancelled() {
         return Err(XferError::StaleRange.into());
@@ -476,9 +679,6 @@ pub(crate) async fn fetch<'x>(
     // The peer may have left before the first request.
     authorize(content, lease.binding()).inspect_err(|error| blame(content, error))?;
     let limit = lease.request().max_response_bytes()?;
-    let slot = reserved
-        .or_else(|| download_slot(false))
-        .ok_or(StreamError::Busy)?;
     let request = lease.request().encode();
     let mut stream = None;
     let heard = || content.session().packets().received;
@@ -487,7 +687,7 @@ pub(crate) async fn fetch<'x>(
         let exchange = pin!(async {
             let stream = stream.insert(content.open_bi(StreamKind::Range, &request).await?);
             stream.finish()?;
-            Ok(stream.read_to_end(limit).await?)
+            Ok(read_reply(stream, limit).await?)
         });
         tokio::select! {
             biased;
@@ -508,47 +708,147 @@ pub(crate) async fn fetch<'x>(
         authorization: content.session().authorization_check(),
         encoded,
         content,
-        _slot: slot,
+        _share: share,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::future::pending;
 
     use tokio::time::{Instant, sleep};
 
     use super::*;
 
-    /// The only test in this binary that takes upload slots, which are process-wide.
+    const MIB: u64 = 1024 * 1024;
+
+    fn queue(
+        budget: &Budget<u8, u8>,
+        owner: u8,
+        key: u8,
+        bytes: u64,
+    ) -> Vec<Reservation<'_, u8, u8>> {
+        std::iter::from_fn(|| budget.reserve(owner, key, bytes)).collect()
+    }
+
+    fn held(shares: &[Reservation<'_, u8, u8>]) -> u64 {
+        shares.iter().map(|share| share.bytes).sum()
+    }
+
     #[test]
-    fn upload_slots_serve_each_task_first_and_keep_room_for_other_peers() {
-        let content = |id| ContentId {
-            blake3_root_hash: [id; 32],
-            total_bytes: 1,
-        };
-        let take = |peer, id| upload_slot(PeerId([peer; 32]), content(id));
-        let take_all = |peer, id| std::iter::from_fn(|| take(peer, id)).collect::<Vec<_>>();
-
-        // Two tasks of one peer with full queues. A third one still starts.
-        let queues: Vec<_> = [1, 2]
-            .into_iter()
-            .flat_map(|id| (0..4).map(move |_| (1, id)))
-            .filter_map(|(peer, id)| take(peer, id))
+    fn queues_leave_room_for_other_keys_and_other_owners() {
+        let budget = Budget::new(64 * MIB);
+        let full = queue(&budget, 1, 1, MIB);
+        assert_eq!(held(&full), 32 * MIB, "a queue may hold half");
+        // However many tasks one owner has, it leaves a quarter to the others.
+        let more: Vec<_> = (2..100)
+            .filter_map(|key| budget.reserve(1, key, MIB))
             .collect();
-        assert_eq!(queues.len(), 8);
-        assert!(take(1, 1).is_none(), "a queue may not grow any further");
-        let more: Vec<_> = (3..20).filter_map(|id| take(1, id)).collect();
-        assert_eq!(
-            more.len(),
-            4,
-            "one peer leaves four slots, however many tasks"
-        );
+        assert_eq!(held(&more), 16 * MIB);
+        assert!(budget.reserve(1, 1, MIB).is_none());
+        // Every other owner starts until nothing is left, and the limit holds.
+        let others: Vec<_> = (2..100)
+            .filter_map(|owner| budget.reserve(owner, 1, MIB))
+            .collect();
+        assert_eq!(held(&others), 16 * MIB);
+        assert_eq!(budget.shares().used, 64 * MIB);
+        drop((full, more, others));
+        assert_eq!(budget.shares().used, 0);
+        assert!(budget.shares().held.is_empty());
+        assert_eq!(held(&queue(&budget, 1, 1, MIB)), 32 * MIB);
+    }
 
-        let others: Vec<_> = (2..20).filter_map(|peer| take(peer, 1)).collect();
-        assert_eq!(others.len(), 4);
-        drop((queues, more, others));
-        assert_eq!(take_all(1, 1).len(), 8, "every slot came back");
+    #[test]
+    fn a_full_queue_gives_way_until_both_owners_hold_the_same() {
+        let budget = Budget::new(60 * MIB);
+        let mut first = queue(&budget, 1, 1, MIB);
+        let mut second = Vec::new();
+        assert_eq!(held(&first), 30 * MIB);
+        // The first owner asks before the second each time one of its requests ends.
+        for _ in 0..100 {
+            drop(first.pop());
+            first.extend(budget.reserve(1, 1, MIB));
+            second.extend(budget.reserve(2, 1, MIB));
+        }
+        assert_eq!((held(&first), held(&second)), (20 * MIB, 20 * MIB));
+        // A third one starts at once.
+        assert!(budget.reserve(3, 1, MIB).is_some());
+    }
+
+    #[test]
+    fn one_download_can_fill_a_long_fat_path() {
+        // 1 Gbit/s at a round trip of 200 ms, in the largest requests and in small ones.
+        for bytes in [MAX_REPLY_BYTES, MIB] {
+            let budget = Budget::new(DEFAULT_BUDGET);
+            let queued = held(&queue(&budget, 1, 1, bytes));
+            assert!(queued >= 25_000_000, "{queued}");
+        }
+    }
+
+    /// Mixed sizes, resizes and releases in a fixed but irregular order.
+    #[test]
+    fn reservations_never_exceed_the_budget() {
+        let budget = Budget::new(40 * MIB);
+        let mut open: VecDeque<Reservation<'_, u8, u8>> = VecDeque::new();
+        let mut state = 7_u64;
+        let mut most = 0;
+        for _ in 0..10_000 {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let [owner, key, action, size, ..] = state.rotate_left(17).to_be_bytes();
+            let bytes = (u64::from(size) + 1) * 16 * 1024;
+            match action % 4 {
+                0 => drop(open.pop_front()),
+                1 => {
+                    if let Some(share) = open.front_mut() {
+                        share.resize(bytes);
+                    }
+                }
+                _ => open.extend(budget.reserve(owner % 8, key % 4, bytes)),
+            }
+            let reserved: u64 = open.iter().map(|share| share.bytes).sum();
+            assert_eq!(budget.shares().used, reserved);
+            assert!(reserved <= 40 * MIB);
+            most = most.max(reserved);
+        }
+        assert!(most > 30 * MIB, "the budget was never tight: {most}");
+    }
+
+    #[test]
+    fn a_known_request_counts_with_its_real_size() {
+        let budget = Budget::new(8 * MIB);
+        let rest = budget.reserve(1, 1, 6 * MIB);
+        let mut share = budget.reserve(2, 1, STREAM_BYTES);
+        let resize = |share: &mut Option<Reservation<'_, u8, u8>>, bytes| {
+            share.as_mut().is_some_and(|share| share.resize(bytes))
+        };
+        assert!(!resize(&mut share, 3 * MIB));
+        assert_eq!(budget.shares().used, 6 * MIB + STREAM_BYTES);
+        assert!(resize(&mut share, 2 * MIB));
+        assert_eq!(budget.shares().used, 8 * MIB);
+        // Below what is in use, nothing new starts, but a request may still shrink.
+        budget.set_limit(0);
+        assert!(budget.reserve(3, 1, 1).is_none());
+        assert!(resize(&mut share, MIB));
+        drop((rest, share));
+        assert!(budget.reserve(3, 1, MAX_REPLY_BYTES).is_some());
+    }
+
+    #[test]
+    fn the_smallest_budget_fits_the_largest_reply() -> Result<(), XferError> {
+        let request = RangeRequest {
+            content_id: ContentId {
+                blake3_root_hash: [1; 32],
+                total_bytes: 1 << 40,
+            },
+            start_group: 0,
+            group_count: crate::MAX_RANGE_GROUPS,
+            omit_proof: false,
+        };
+        assert_eq!(request.max_response_bytes()? as u64, MAX_REPLY_BYTES);
+        Ok(())
     }
 
     #[test]

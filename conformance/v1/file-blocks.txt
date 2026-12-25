@@ -1,0 +1,103 @@
+# Blocks of a file and their BLAKE3 chain values. Byte i of the file is i mod 251.
+
+case = one-byte
+expect = accept
+total_bytes = 1
+block_len = 1048576
+block_count = 1
+last_block_len = 1
+chain_0 = 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213
+root_hash = 2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213
+
+case = one-full-block
+expect = accept
+total_bytes = 1048576
+block_len = 1048576
+block_count = 1
+last_block_len = 1048576
+chain_0 = 74cb441fd087764ca9c3694da742ebe30cbeb3060a17009ca81825c7a8d10343
+root_hash = 74cb441fd087764ca9c3694da742ebe30cbeb3060a17009ca81825c7a8d10343
+
+case = one-byte-over-a-block
+expect = accept
+total_bytes = 1048577
+block_len = 1048576
+block_count = 2
+last_block_len = 1
+chain_0 = 8a576541118ebf5fad8d683c09b63402288a71616ecc72514abf780822136023
+chain_1 = c9c46c08771af7fa62d0dd0771306ffa15e31193e59c318d4b348f81f32b8b4b
+root_hash = 2f053cd7472cf0cd2f9adaf45c1180255b91b9a865404a63671a0ee5f792ed33
+
+case = three-full-blocks
+expect = accept
+total_bytes = 3145728
+block_len = 1048576
+block_count = 3
+last_block_len = 1048576
+chain_0 = 8a576541118ebf5fad8d683c09b63402288a71616ecc72514abf780822136023
+chain_1 = e01e387e729abf35ba39644daebfa3a124ab9fee5a6445295e0309cc4fda53a7
+chain_2 = bdcf82608b11c686cb5a2618dc95a16978b73622e9a943dd26af5bdbf7f4b41b
+root_hash = c9e03344ea01f416e5fd2c4aa87b32f2b13e731d034be31898de3ce251926b1c
+
+case = six-blocks-with-short-tail
+expect = accept
+total_bytes = 5242887
+block_len = 1048576
+block_count = 6
+last_block_len = 7
+chain_0 = 8a576541118ebf5fad8d683c09b63402288a71616ecc72514abf780822136023
+chain_1 = e01e387e729abf35ba39644daebfa3a124ab9fee5a6445295e0309cc4fda53a7
+chain_2 = bdcf82608b11c686cb5a2618dc95a16978b73622e9a943dd26af5bdbf7f4b41b
+chain_3 = 194c9f97165ef54dc647db541c03c25fcff9636d67a8b3785ed71c2310a3abb7
+chain_4 = c7b5b292807bf5801b337ea932c9d8e31602571779905f66525b26bbea933b1f
+chain_5 = adb86499162c9a46f18352440063a33b39eda75850218efbf40f93c09dc233b0
+root_hash = 4ad8fff7183fb6486dc1a2d368d5bd3daa4f8fca845648ec36b78934559989cd
+
+case = longest-file-with-1-mib-blocks
+expect = accept
+total_bytes = 68719476736
+block_len = 1048576
+block_count = 65536
+last_block_len = 1048576
+
+case = shortest-file-with-2-mib-blocks
+expect = accept
+total_bytes = 68719476737
+block_len = 2097152
+block_count = 32769
+last_block_len = 1
+
+case = longest-file-with-2-mib-blocks
+expect = accept
+total_bytes = 137438953472
+block_len = 2097152
+block_count = 65536
+last_block_len = 2097152
+
+case = shortest-file-with-4-mib-blocks
+expect = accept
+total_bytes = 137438953473
+block_len = 4194304
+block_count = 32769
+last_block_len = 1
+
+case = shortest-file-with-8-mib-blocks
+expect = accept
+total_bytes = 274877906945
+block_len = 8388608
+block_count = 32769
+last_block_len = 1
+
+case = shortest-file-with-16-mib-blocks
+expect = accept
+total_bytes = 549755813889
+block_len = 16777216
+block_count = 32769
+last_block_len = 1
+
+case = longest-file
+expect = accept
+total_bytes = 1099511627776
+block_len = 16777216
+block_count = 65536
+last_block_len = 16777216

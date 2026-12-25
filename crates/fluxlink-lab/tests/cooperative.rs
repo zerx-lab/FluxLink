@@ -13,7 +13,7 @@ use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::admission::{ReceiptEvidence, SignedReceipt};
 use fluxlink_proto::registry::StreamKind;
 use fluxlink_xfer::availability::Availability;
-use fluxlink_xfer::stream::StreamError;
+use fluxlink_xfer::stream::{StreamError, set_download_budget};
 use fluxlink_xfer::swarm::{Exchange, Options, Progress, Swarm, SwarmError};
 use fluxlink_xfer::{CHUNK_GROUP_SIZE_BYTES, XferError, compute_outboard};
 use network::{A, B, Network};
@@ -509,37 +509,52 @@ async fn external_leases_report_range_limit_until_released() -> TestResult {
 
 #[tokio::test]
 async fn saturated_downloads_leave_the_last_gap_for_origin() -> TestResult {
-    let net = Network::new().await?;
+    /// One request can cover the whole file, and its reply fills the smallest budget.
+    const GROUPS: u32 = 256;
+    /// Where the last four groups start.
+    const GAP: u32 = GROUPS - 4;
+    set_download_budget(0);
+    let net = Network::with_file(B, GROUPS.into()).await?;
     let link = Exchange::new(&net.a.session)?;
     let mut task = net.files.task("blocked", &net.a.watch, net.binding)?;
     let (_, index) = compute_outboard(&net.files.read("origin")?)?;
-    let first = task.begin_range(0, 4)?;
+    let first = task.begin_range(0, GAP)?;
     let block = net.files.origin(*first.request(), Duration::ZERO).await?;
     task.commit_origin(&first, block.revision, &block.data, &index)?;
-    // Poll real range reads up to their first I/O wait and hold their permits.
-    let mut pending = Vec::new();
-    for _ in 0..32 {
-        let mut read = Box::pin(link.fetch(task.begin_range(4, 1)?));
-        assert!(
-            read.as_mut()
-                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
-                .is_pending()
-        );
-        pending.push(read);
-    }
+    // Poll a real range read of another task up to its first I/O wait and hold its memory.
+    let mut full = net.files.task("full", &net.a.watch, net.binding)?;
+    let mut pending = Box::pin(link.fetch(full.begin_range(0, GROUPS)?));
+    assert!(
+        pending
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
     assert!(matches!(
-        link.fetch(task.begin_range(4, 1)?).await,
+        link.fetch(task.begin_range(GAP.into(), 1)?).await,
         Err(StreamError::Busy)
     ));
     let mut swarm = Swarm::new(&mut task, options(0))?;
-    swarm.offer(&link, all())?;
+    swarm.offer(
+        &link,
+        Availability {
+            sequence: 0,
+            ranges: std::iter::once(0..u64::from(GROUPS)).collect(),
+        },
+    )?;
     let mut origin = |request| net.files.origin(request, Duration::ZERO);
     let progress = timeout(LIMIT, swarm.next(&mut origin))
         .await??
         .ok_or("missing origin fallback")?
         .commit(&index)?;
-    assert!(matches!(progress, Progress::Committed(c) if c.start_group == 4 && c.group_count == 4));
-    assert_eq!(swarm.contribution().peer_failures, 0);
+    assert!(matches!(
+        progress,
+        Progress::Committed(c) if c.start_group == u64::from(GAP) && c.group_count == GROUPS - GAP
+    ));
+    let done = swarm.contribution();
+    assert_eq!((done.direct_bytes, done.peer_failures), (0, 0));
+    assert!(done.origin_bytes > 0);
+    assert!(timeout(LIMIT, swarm.next(&mut origin)).await??.is_none());
     drop(pending);
     Ok(())
 }

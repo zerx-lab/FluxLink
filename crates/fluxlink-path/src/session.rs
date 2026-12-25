@@ -5,6 +5,7 @@ use fluxlink_proto::ticket::{SignedTicket, TicketFlags};
 use fluxlink_proto::wire::MAX_RELAY_INNER_PAYLOAD;
 use fluxlink_sock::{NetworkPolicy, TransportMode};
 
+use crate::native::WindowBudget;
 use crate::{
     CongestionControl, NatTraversal, PathError, PolicyGuard, SessionAuthorization,
     SessionAuthorizer,
@@ -568,6 +569,9 @@ pub struct PeerConnConfig {
     /// then learn the type of this host's NAT and how it assigns ports. `None` turns this off.
     /// Direct endpoints, member relays and tunnels do not use it.
     pub traversal: Option<NatTraversal>,
+    /// Memory for flow control windows above what every session has. The default is shared by the
+    /// whole process.
+    pub windows: WindowBudget,
 }
 
 impl Default for PeerConnConfig {
@@ -577,6 +581,7 @@ impl Default for PeerConnConfig {
             quarantine: QuarantineConfig::default(),
             congestion: CongestionControl::Standard,
             traversal: None,
+            windows: WindowBudget::default(),
         }
     }
 }
@@ -592,6 +597,16 @@ impl PeerConnConfig {
 #[cfg(test)]
 mod tests {
     use super::{PeerConnConfig, QuarantineConfig};
+    use crate::native::WindowBudget;
+
+    #[test]
+    fn endpoints_share_the_window_budget_of_the_process_by_default() {
+        let budget = PeerConnConfig::default().windows;
+        assert_eq!(budget, PeerConnConfig::default().windows);
+        assert_eq!(budget.limit(), 512 * 1024 * 1024);
+        // One of the host's own is separate, even with the same size.
+        assert_ne!(budget, WindowBudget::new(budget.limit()));
+    }
 
     #[test]
     fn quarantine_invariants_reject_unsafe_settings() -> Result<(), Box<dyn std::error::Error>> {

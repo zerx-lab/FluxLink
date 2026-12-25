@@ -1,5 +1,5 @@
 //! Lifecycle events for the host's [`ObservabilitySink`], and the record of the matches whose
-//! content has been claimed.
+//! content or assisted fetch has been claimed.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -20,8 +20,8 @@ const REMEMBERED_REJECTIONS: usize = 256;
 // will.
 const MAX_CLAIMS: usize = 16 * 1024;
 
-/// The event source of one host, and its record of the matches whose content is claimed. A
-/// match is a ticket with all of its renewals, which share one `audit_trace_id`.
+/// The event source of one host, and its record of the matches whose content or assisted fetch
+/// is claimed. A match is a ticket with all of its renewals, which share one `audit_trace_id`.
 ///
 /// Every event carries the identifiers of a ticket whose issuer signature the host has
 /// verified; other refusals emit nothing.
@@ -55,7 +55,7 @@ impl SessionEvents {
 
     /// Refuses another transfer for these matches until the given `expires_at`, which is the
     /// latest one among the tickets of a match. Call this after a restart, before the first
-    /// session, with every match whose content was claimed.
+    /// session, with every match whose content or assisted fetch was claimed.
     ///
     /// The record takes all of them, even beyond its limit. It then refuses further claims
     /// until enough matches have expired.

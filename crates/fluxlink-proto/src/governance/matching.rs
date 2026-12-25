@@ -7,7 +7,9 @@ use crate::ticket::PeerId;
 
 use super::{Directory, GovernanceError, Participant};
 
-const MAX_PEERS: usize = 16;
+/// Bounds the work of one match, not the peers of a download: the host asks again without the
+/// ones that it already has.
+const MAX_PEERS: usize = 64;
 const MAX_SPANS: usize = 4096;
 
 /// Fresh observations scoped to the active network/socket. Missing data must
@@ -77,6 +79,7 @@ pub struct Selection {
     pub requester: Participant,
     pub network: Connectivity,
     pub wanted_bytes: Range<u64>,
+    /// At most 64 are selected, however high this is.
     pub limit: usize,
 }
 
@@ -84,6 +87,7 @@ pub struct Selection {
 struct Candidate {
     peer: PeerId,
     egress: Option<u64>,
+    fresh_exit: bool,
     useful: bool,
     affinity: (u8, bool, bool),
     matched: u64,
@@ -110,7 +114,6 @@ impl Directory {
         }
         let limit = request.limit.min(MAX_PEERS).min(offers.len());
         let mut selected = Vec::with_capacity(limit);
-        let mut egress = Vec::with_capacity(limit);
         // Validate and score each offer once; only exit diversity changes per round.
         let mut candidates = Vec::new();
         for offer in offers {
@@ -129,6 +132,7 @@ impl Directory {
             candidates.push(Candidate {
                 peer: peer.peer,
                 egress: offer.network.egress,
+                fresh_exit: true,
                 useful: useful != 0,
                 affinity: request.network.affinity(offer.network),
                 matched: useful.min(offer.upload_bytes_per_sec),
@@ -136,27 +140,27 @@ impl Directory {
             });
         }
         // Greedy diversity: prefer another exit over a second correlated path.
-        // Only retain K results; the registry supplies a bounded, content-indexed slice.
+        // The registry supplies a bounded, content-indexed slice, and a round passes over it
+        // twice.
         for _ in 0..limit {
-            let best = candidates
-                .iter()
-                .filter(|candidate| !selected.contains(&candidate.peer))
-                .max_by_key(|candidate| {
-                    let fresh_exit = candidate.egress.is_none_or(|id| !egress.contains(&id));
-                    (
-                        candidate.useful,
-                        fresh_exit,
-                        candidate.affinity,
-                        candidate.matched,
-                        candidate.upload,
-                        candidate.peer,
-                    )
-                });
-            let Some(candidate) = best else { break };
-            selected.push(candidate.peer);
-            if let Some(id) = candidate.egress {
-                egress.push(id);
-            }
+            let best = candidates.iter().copied().max_by_key(|candidate| {
+                (
+                    candidate.useful,
+                    candidate.fresh_exit,
+                    candidate.affinity,
+                    candidate.matched,
+                    candidate.upload,
+                    candidate.peer,
+                )
+            });
+            let Some(best) = best else { break };
+            selected.push(best.peer);
+            candidates.retain_mut(|candidate| {
+                if best.egress.is_some() && candidate.egress == best.egress {
+                    candidate.fresh_exit = false;
+                }
+                candidate.peer != best.peer
+            });
         }
         Ok(selected)
     }

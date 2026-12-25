@@ -1,14 +1,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use fluxlink_path::ConnectionPath;
 use fluxlink_path::native::{Content, NativeSession, Totals};
 use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ObservabilityEventKind, TransferReceipt};
 use fluxlink_proto::ticket::{ContentBinding, PeerId};
-use tokio::sync::SemaphorePermit;
 
 use crate::availability::{self, AvailabilityError};
-use crate::stream::{self, PeerResponse, StreamError, Upload};
+use crate::stream::{self, DownloadShare, Downloader, PeerResponse, StreamError, Upload};
 use crate::{PartialSeed, RangeLease, RangeRequest, XferError};
 
 /// The only way to transfer content on an authenticated P2SP session. There is one per match,
@@ -26,6 +26,8 @@ pub struct Exchange<'s> {
     pub(super) content: Content<'s>,
     pub(super) direct: bool,
     remote: PeerId,
+    /// Whose memory a [`Self::fetch`] without a scheduler uses.
+    downloader: Downloader,
     changed: AtomicBool,
     /// The peer does not implement range streams.
     unsupported: AtomicBool,
@@ -40,6 +42,7 @@ impl<'s> Exchange<'s> {
             content: session.content()?,
             direct,
             remote: session.peers().remote,
+            downloader: Downloader::new(),
             changed: AtomicBool::new(false),
             unsupported: AtomicBool::new(false),
         })
@@ -59,7 +62,10 @@ impl<'s> Exchange<'s> {
     ///
     /// Waiting for a stream and the exchange on it each have a 30-second deadline. The peer has
     /// to complete its request within 5 seconds and to take every 64 KiB of the reply within 10.
-    /// Drop the future to cancel the exchange. A successful return means the response was
+    /// Drop the future to cancel the exchange. Run as many of these calls at once as streams
+    /// should be answered at once: memory is bounded by [`stream::set_upload_budget`], which
+    /// keeps room for other peers, and a request beyond it fails with [`StreamError::Busy`].
+    /// A successful return means the response was
     /// submitted to QUIC, not acknowledged. Its payload counts as sent from the first write on,
     /// never proof or framing bytes. An error ends this request, but the session only if its
     /// ticket no longer holds.
@@ -103,26 +109,36 @@ impl<'s> Exchange<'s> {
     /// Await one request before the next. The deadline of a second one also runs while the peer
     /// still answers the first, and the receipt then says that the peer ignored it. Only
     /// [`Swarm`](crate::swarm::Swarm) keeps several requests open at one peer.
+    ///
+    /// Fails with [`StreamError::Busy`] while [`stream::set_download_budget`] has no room.
     pub async fn fetch(&self, lease: RangeLease) -> Result<PeerResponse<'_>, StreamError> {
-        self.fetch_reserved(lease, None).await
+        let share = DownloadShare::reserve(self.downloader, self.remote, lease.request())?
+            .ok_or(StreamError::Busy)?;
+        self.fetch_reserved(lease, share).await
     }
 
     pub(super) async fn fetch_reserved(
         &self,
         lease: RangeLease,
-        slot: Option<SemaphorePermit<'static>>,
+        share: DownloadShare,
     ) -> Result<PeerResponse<'_>, StreamError> {
         // The peer's answer holds for the whole session. Do not open another stream for it.
         if self.unsupported.load(Ordering::Relaxed) {
             return Err(StreamError::RemoteReset(AppErrorCode::Unsupported));
         }
-        stream::fetch(&self.content, lease, slot)
+        stream::fetch(&self.content, lease, share)
             .await
             .inspect_err(|error| {
                 if matches!(error, StreamError::RemoteReset(AppErrorCode::Unsupported)) {
                     self.unsupported.store(true, Ordering::Relaxed);
                 }
             })
+    }
+
+    /// The round trip of the active path, or zero without one.
+    pub(super) fn round_trip(&self) -> Duration {
+        let stats = self.content.session().link_stats();
+        stats.map_or(Duration::ZERO, |stats| stats.rtt)
     }
 
     /// Whether the peer may be asked for ranges of `binding`.

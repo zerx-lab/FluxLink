@@ -4,10 +4,12 @@
 #[path = "cooperative/network.rs"]
 mod network;
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::num::NonZeroU64;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
@@ -19,11 +21,11 @@ use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::registry::StreamKind;
 use fluxlink_proto::ticket::{ContentBinding, PeerId};
 use fluxlink_xfer::availability::Availability;
-use fluxlink_xfer::stream::StreamError;
+use fluxlink_xfer::stream::{StreamError, set_download_budget, set_upload_budget};
 use fluxlink_xfer::swarm::{Exchange, Options, Progress, Swarm, SwarmError};
 use fluxlink_xfer::{
-    CHUNK_GROUP_SIZE_BYTES, DownloadTask, PartialSeed, RANGE_REQUEST_WIRE_LEN, RangeRequest,
-    RootTrust, XferError, compute_outboard, encode_validated_range,
+    CHUNK_GROUP_SIZE_BYTES, DownloadTask, PartialSeed, RANGE_REQUEST_WIRE_LEN, RangeLease,
+    RangeRequest, RootTrust, XferError, compute_outboard, encode_validated_range,
 };
 use network::Network;
 use tokio::sync::Notify;
@@ -33,14 +35,18 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const LIMIT: Duration = Duration::from_secs(5);
 /// The fixture file spans eight groups, the last one short.
 const GROUPS: u64 = 8;
+/// Requests that a peer of a known rate holds on a path too short to need more.
 const DEPTH: usize = 4;
-/// Process-wide download slots, and those that queued requests leave free.
-const SLOTS: usize = 32;
-const RESERVED: usize = 8;
+/// Groups of a file that one request can cover, and that fills the smallest budget.
+const LARGE: u64 = 256;
 /// Longer than any test, so that no hedge interferes.
 const NEVER: Duration = Duration::from_secs(60);
+/// Far longer than a round trip here. A peer that takes this long for its first reply shows a
+/// rate at which the path holds next to nothing, so it gets exactly [`DEPTH`] requests.
+const FIRST_REPLY: Duration = Duration::from_millis(20);
 
 type Asked<'a> = (NativeStream<'a>, RangeRequest);
+type Running<'a> = Pin<Box<dyn Future<Output = TestResult> + 'a>>;
 
 fn options(groups_per_request: u32, hedge_after: Duration) -> Options {
     Options {
@@ -79,9 +85,37 @@ async fn answer((mut stream, request): Asked<'_>, data: &[u8]) -> TestResult {
     Ok(stream.finish()?)
 }
 
+/// Like [`answer`], for tests that encode many replies with one index.
+async fn send(mut stream: NativeStream<'_>, reply: &[u8]) -> TestResult {
+    stream.write_all(reply).await?;
+    Ok(stream.finish()?)
+}
+
+/// Drive all futures to their end, or to the first error.
+async fn join_all(mut running: Vec<Running<'_>>) -> TestResult {
+    poll_fn(|cx| {
+        let mut failed = None;
+        running.retain_mut(|one| match one.as_mut().poll(cx) {
+            Poll::Pending => true,
+            Poll::Ready(result) => {
+                failed = failed.take().or(result.err());
+                false
+            }
+        });
+        match failed {
+            Some(error) => Poll::Ready(Err(error)),
+            None if running.is_empty() => Poll::Ready(Ok(())),
+            None => Poll::Pending,
+        }
+    })
+    .await
+}
+
 /// Prove the peer with one reply, then hold every request it has queued since.
 async fn hold_pipeline<'s>(remote: &Content<'s>, data: &[u8]) -> TestResult<Vec<Asked<'s>>> {
-    answer(asked(remote).await?, data).await?;
+    let first = asked(remote).await?;
+    sleep(FIRST_REPLY).await;
+    answer(first, data).await?;
     let mut held = Vec::new();
     while held.len() < DEPTH {
         held.push(asked(remote).await?);
@@ -89,19 +123,22 @@ async fn hold_pipeline<'s>(remote: &Content<'s>, data: &[u8]) -> TestResult<Vec<
     Ok(held)
 }
 
-/// Free download slots of this process, counted by filling them with requests on `link`,
-/// another session, which must not serve them.
-async fn free_slots(net: &Network, link: &Exchange<'_>, name: &str) -> TestResult<usize> {
-    let mut task = net.files.task(name, &net.a.watch, net.binding)?;
-    let mut started = Vec::new();
-    loop {
-        let mut fetch = Box::pin(link.fetch(task.begin_range(0, 1)?));
-        match poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx))).await {
-            Poll::Pending => started.push(fetch),
-            Poll::Ready(Err(StreamError::Busy)) => return Ok(started.len()),
-            Poll::Ready(other) => return Err(format!("unexpected reply: {other:?}").into()),
-        }
+/// Whether a request on `link` gets memory for its reply. It is cancelled at once.
+async fn starts(link: &Exchange<'_>, lease: RangeLease) -> TestResult<bool> {
+    let mut fetch = Box::pin(link.fetch(lease));
+    match poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx))).await {
+        Poll::Pending => Ok(true),
+        Poll::Ready(Err(StreamError::Busy)) => Ok(false),
+        Poll::Ready(other) => Err(format!("unexpected reply: {other:?}").into()),
     }
+}
+
+/// Whether this process holds no memory for any reply. Needs the smallest download budget, in
+/// which the whole file of `net`, with [`LARGE`] groups, only fits alone. `link` is another
+/// session than those under test.
+async fn memory_is_free(net: &Network, link: &Exchange<'_>, name: &str) -> TestResult<bool> {
+    let mut task = net.files.task(name, &net.a.watch, net.binding)?;
+    starts(link, task.begin_range(0, u32::try_from(LARGE)?)?).await
 }
 
 /// A task that holds the whole file, and the seed that shares it.
@@ -274,6 +311,52 @@ async fn the_origin_gets_its_next_requests_before_it_answers() -> TestResult {
 }
 
 #[tokio::test]
+async fn the_host_changes_the_origin_requests_of_a_running_swarm() -> TestResult {
+    let net = Network::new().await?;
+    let (_, index) = compute_outboard(&net.files.read("origin")?)?;
+    let open = AtomicUsize::new(0);
+    let most = AtomicUsize::new(0);
+    let mut task = net.files.task("a", &net.a.watch, net.binding)?;
+    let options = Options {
+        origin_requests: 1,
+        ..options(1, NEVER)
+    };
+    let mut swarm = Swarm::new(&mut task, options)?;
+    for invalid in [0, usize::MAX] {
+        assert!(matches!(
+            swarm.set_origin_requests(invalid),
+            Err(SwarmError::Options)
+        ));
+    }
+    let mut origin = |request| {
+        let now = open.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        most.fetch_max(now, Ordering::Relaxed);
+        net.files.origin(request, Duration::from_millis(5))
+    };
+    let mut commits = 0;
+    timeout(LIMIT, async {
+        while let Some(item) = swarm.next(&mut origin).await? {
+            open.fetch_sub(1, Ordering::Relaxed);
+            assert!(matches!(item.commit(&index)?, Progress::Committed(_)));
+            commits += 1;
+            if commits == 1 {
+                assert_eq!(most.swap(0, Ordering::Relaxed), 1);
+                swarm.set_origin_requests(DEPTH)?;
+            } else if commits == 2 {
+                assert_eq!(most.swap(0, Ordering::Relaxed), DEPTH);
+                swarm.set_origin_requests(1)?;
+            }
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    // Nothing was cancelled, and no request started while another was still open.
+    assert_eq!(commits, GROUPS);
+    assert_eq!(most.load(Ordering::Relaxed), 1);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_failed_origin_request_does_not_disturb_the_others() -> TestResult {
     let net = Network::new().await?;
     let data = net.files.read("origin")?;
@@ -350,13 +433,109 @@ async fn queued_requests_share_an_injected_round_trip() -> TestResult {
     let elapsed = start.elapsed();
     assert!(failure.is_none());
     eprintln!("{GROUPS} requests, injected delay {ROUND_TRIP:?}: {elapsed:?}, peak {peak}");
-    assert_eq!(peak, DEPTH);
+    assert!(peak >= DEPTH, "{peak}");
+    Ok(())
+}
+
+/// Six downloads want more than the budget. A reply counts from its request to its commit.
+#[tokio::test]
+async fn requested_replies_never_exceed_the_memory_budget() -> TestResult {
+    const BUDGET: usize = 5 * 1024 * 1024;
+    const TASKS: usize = 6;
+    /// One mebibyte, the first request to a peer of an unknown rate.
+    const REQUEST: u32 = 64;
+    set_download_budget(u64::try_from(BUDGET)?);
+    let net = Network::with_file(network::B, LARGE).await?;
+    let data = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    let link = Exchange::new(&net.a.session)?;
+    let remote = net.b.session.content()?;
+    let mut extra = net.files.task("extra", &net.a.watch, net.binding)?;
+    let mut tasks = (0..TASKS)
+        .map(|id| net.files.task(&format!("t{id}"), &net.a.watch, net.binding))
+        .collect::<TestResult<Vec<_>>>()?;
+    let mut swarms = Vec::new();
+    for task in &mut tasks {
+        let mut swarm = Swarm::new(task, options(REQUEST, NEVER))?;
+        swarm.offer(&link, window(0, 0..LARGE))?;
+        fill(&mut swarm).await?;
+        swarms.push(swarm);
+    }
+
+    // The budget is used as far as whole replies fit, and no further.
+    let reply = extra.begin_range(0, REQUEST)?;
+    let size = reply.request().max_response_bytes()?;
+    let open = Cell::new(0_usize);
+    let mut first = VecDeque::new();
+    while open.get() + size <= BUDGET {
+        let one = timeout(LIMIT, asked(&remote)).await??;
+        open.set(open.get() + one.1.max_response_bytes()?);
+        first.push_back(one);
+    }
+    assert!(first.len() < TASKS);
+    assert!(!starts(&link, reply).await?);
+
+    let most = Cell::new(open.get());
+    let replies = async {
+        loop {
+            let (stream, request) = if let Some(one) = first.pop_front() {
+                one
+            } else {
+                let one = asked(&remote).await?;
+                open.set(open.get() + one.1.max_response_bytes()?);
+                most.set(most.get().max(open.get()));
+                one
+            };
+            send(stream, &encode_validated_range(&data, &index, &request)?).await?;
+        }
+    };
+    let (held, proof) = (&open, &index);
+    let content_id = net.binding.content_id;
+    let downloads = swarms
+        .iter_mut()
+        .map(|swarm| -> Running<'_> {
+            Box::pin(async move {
+                while let Some(item) = swarm.next_peer().await? {
+                    // The commit releases the memory. Nothing else runs until it is counted.
+                    let Progress::Committed(done) = item.commit(proof)? else {
+                        return Err("a request failed".into());
+                    };
+                    let request = RangeRequest {
+                        content_id,
+                        start_group: done.start_group,
+                        group_count: done.group_count,
+                        omit_proof: false,
+                    };
+                    held.set(held.get() - request.max_response_bytes()?);
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result = join_all(downloads) => result,
+            ended = replies => ended,
+        }
+    })
+    .await??;
+    assert!(most.get() <= BUDGET, "{} of {BUDGET}", most.get());
+    for swarm in &swarms {
+        assert_eq!(swarm.contribution().direct_bytes, content_id.total_bytes);
+        assert_eq!(swarm.contribution().peer_failures, 0);
+    }
+    // In the smallest budget, the whole file does not fit beside any reply that kept its memory.
+    set_download_budget(0);
+    let whole_file = extra.begin_range(0, u32::try_from(LARGE)?)?;
+    assert!(starts(&link, whole_file).await?);
     Ok(())
 }
 
 #[tokio::test]
-async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestResult {
-    const UPLOADS: usize = 16;
+async fn stalled_requests_of_one_peer_leave_upload_memory_for_others() -> TestResult {
+    /// More streams than the smallest budget has room for.
+    const UPLOADS: usize = 100;
+    set_upload_budget(0);
     let net = Network::new().await?;
     let other = Network::with_responder([43; 32]).await?;
     let (_task, seed) = stocked(&net, "stock", &net.a).await?;
@@ -371,23 +550,24 @@ async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestRes
     let mut uploads: Vec<_> = (0..UPLOADS)
         .map(|_| Box::pin(uploader.serve(Arc::clone(&seed))))
         .collect();
-    let mut refused = 0;
+    let mut refused = false;
     let settled = poll_fn(|cx| {
         uploads.retain_mut(|upload| match upload.as_mut().poll(cx) {
             Poll::Ready(result) => {
-                refused += usize::from(matches!(result, Err(StreamError::Busy)));
+                refused |= matches!(result, Err(StreamError::Busy));
                 false
             }
             Poll::Pending => true,
         });
-        if refused == UPLOADS - RESERVED {
+        if refused {
             Poll::Ready(())
         } else {
             Poll::Pending
         }
     });
+    // The peer has all that it can get, and keeps it from here on.
     timeout(LIMIT, settled).await?;
-    assert_eq!(uploads.len(), RESERVED);
+    assert!(!uploads.is_empty());
 
     let downloader = Exchange::new(&other.b.session)?;
     let sender = Exchange::new(&other.a.session)?;
@@ -403,7 +583,7 @@ async fn stalled_requests_of_one_peer_leave_upload_slots_for_others() -> TestRes
         .await??;
         Ok(())
     };
-    // More than all slots, so a finished upload that kept its slot would show.
+    // More than the whole budget, so a finished upload that kept its memory would show.
     for _ in 0..=UPLOADS {
         transfer().await?;
     }
@@ -487,8 +667,9 @@ async fn an_ended_seed_refuses_a_stream_before_it_fails() -> TestResult {
 
 #[tokio::test]
 async fn a_serial_uploader_serves_a_pipeline_without_failures() -> TestResult {
+    set_download_budget(0);
     let net = Network::new().await?;
-    let probe = Network::with_responder([43; 32]).await?;
+    let probe = Network::with_file([43; 32], LARGE).await?;
     let data = net.files.read("origin")?;
     let (id, index) = compute_outboard(&data)?;
     let index = Arc::new(index);
@@ -512,7 +693,7 @@ async fn a_serial_uploader_serves_a_pipeline_without_failures() -> TestResult {
     let progress = first.ok_or("no response")?.commit(index.as_ref())?;
     assert!(matches!(progress, Progress::Committed(_)));
     fill(&mut swarm).await?;
-    assert_eq!(free_slots(&probe, &probing, "probe").await?, SLOTS - DEPTH);
+    assert!(!memory_is_free(&probe, &probing, "queued").await?);
     let upload = async {
         for _ in 1..GROUPS {
             uploader.serve(Arc::clone(&seed)).await?;
@@ -526,6 +707,7 @@ async fn a_serial_uploader_serves_a_pipeline_without_failures() -> TestResult {
     assert!(failure.is_none());
     assert_eq!(swarm.contribution().direct_bytes, id.total_bytes);
     assert_eq!(swarm.contribution().peer_failures, 0);
+    assert!(memory_is_free(&probe, &probing, "committed").await?);
     drop(swarm);
     let (received, sent) = (link.finish(None), uploader.finish(None));
     assert_eq!(received.ticket_id, net.ticket.payload.ticket_id);
@@ -554,7 +736,7 @@ async fn refused_queued_requests_shrink_the_pipeline_without_a_failure() -> Test
         answer(held.pop().ok_or("no request")?, &data).await?;
         loop {
             let one = asked(&remote).await?;
-            // The peer has one upload slot. It has to be enough from now on.
+            // The peer has memory for one upload. It has to be enough from now on.
             let second = poll_fn(|cx| {
                 let extra = std::pin::pin!(remote.accept_bi());
                 Poll::Ready(extra.poll(cx).is_ready())
@@ -724,7 +906,7 @@ async fn refusals_after_a_long_hold_are_one_failure() -> TestResult {
     swarm.offer(&link, whole(0))?;
     let upload = async {
         let held = hold_pipeline(&remote, &data).await?;
-        // Much longer than a peer without a free upload slot needs to say so.
+        // Much longer than a peer without upload memory needs to say so.
         sleep(Duration::from_millis(2500)).await;
         for (mut stream, _) in held {
             stream.reset(AppErrorCode::Unavailable)?;
@@ -1029,8 +1211,9 @@ async fn a_bad_proof_ends_the_whole_pipeline_and_is_reported_once() -> TestResul
 
 #[tokio::test]
 async fn a_revocation_stops_every_queued_request() -> TestResult {
+    set_download_budget(0);
     let net = Network::new().await?;
-    let probe = Network::with_responder([43; 32]).await?;
+    let probe = Network::with_file([43; 32], LARGE).await?;
     let data = net.files.read("origin")?;
     let link = Exchange::new(&net.a.session)?;
     let remote = net.b.session.content()?;
@@ -1045,14 +1228,14 @@ async fn a_revocation_stops_every_queued_request() -> TestResult {
         }
     })
     .await??;
-    assert_eq!(free_slots(&probe, &probing, "before").await?, SLOTS - DEPTH);
+    assert!(!memory_is_free(&probe, &probing, "before").await?);
     net.set_script_rule(2, true)?;
     assert!(matches!(
         timeout(LIMIT, swarm.next_peer()).await?,
         Err(SwarmError::Task(XferError::ContentRevoked))
     ));
     // The coordinator still exists, but none of its requests does.
-    assert_eq!(free_slots(&probe, &probing, "after").await?, SLOTS);
+    assert!(memory_is_free(&probe, &probing, "after").await?);
     assert_eq!(swarm.contribution().direct_bytes, CHUNK_GROUP_SIZE_BYTES);
     assert!(net.b.session.ticket().is_err());
     drop(held);
@@ -1257,7 +1440,84 @@ async fn a_late_challenger_loses_without_blame() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_downlink_target_limits_the_peers_of_a_task() -> TestResult {
+async fn forty_peers_all_contribute_when_the_target_needs_them() -> TestResult {
+    const PEERS: u8 = 40;
+    let mut nets = Vec::new();
+    for seed in 100..100 + PEERS {
+        nets.push(Network::with_file([seed; 32], LARGE).await?);
+    }
+    let links = nets
+        .iter()
+        .map(|net| Exchange::new(&net.a.session))
+        .collect::<Result<Vec<_>, _>>()?;
+    let remotes = nets
+        .iter()
+        .map(|net| net.b.session.content())
+        .collect::<Result<Vec<_>, _>>()?;
+    let net = nets.first().ok_or("no network")?;
+    let data = net.files.read("origin")?;
+    let (_, index) = compute_outboard(&data)?;
+    let mut task = net.files.task("a", &net.a.watch, net.binding)?;
+    let mut swarm = Swarm::new(
+        &mut task,
+        Options {
+            downlink_target: Some(NonZeroU64::MAX),
+            ..options(1, NEVER)
+        },
+    )?;
+
+    // No peer sends a second reply before every peer has sent one. The download only ends if
+    // the task goes on accepting peers until it has all of them.
+    let together = tokio::sync::Barrier::new(usize::from(PEERS));
+    let (together, bytes, proof) = (&together, data.as_slice(), &index);
+    let uploads = remotes
+        .iter()
+        .map(|remote| -> Running<'_> {
+            Box::pin(async move {
+                let (stream, request) = asked(remote).await?;
+                sleep(FIRST_REPLY).await;
+                send(stream, &encode_validated_range(bytes, proof, &request)?).await?;
+                together.wait().await;
+                loop {
+                    let (stream, request) = asked(remote).await?;
+                    send(stream, &encode_validated_range(bytes, proof, &request)?).await?;
+                }
+            })
+        })
+        .collect();
+    let download = async {
+        let mut connected = 0;
+        for sequence in 0.. {
+            // A host connects to as many peers as the task accepts, and they announce again.
+            connected = swarm.peer_limit().min(links.len()).max(connected);
+            for link in links.iter().take(connected) {
+                swarm.offer(link, window(sequence, 0..LARGE))?;
+            }
+            let Some(item) = swarm.next_peer().await? else {
+                break;
+            };
+            assert!(matches!(item.commit(&index)?, Progress::Committed(_)));
+        }
+        TestResult::Ok(())
+    };
+    timeout(Duration::from_secs(30), async {
+        tokio::select! {
+            result = download => result,
+            ended = join_all(uploads) => ended,
+        }
+    })
+    .await??;
+    for (at, link) in links.iter().enumerate() {
+        assert!(link.totals().verified_bytes > 0, "peer {at} did nothing");
+    }
+    let done = swarm.contribution();
+    assert_eq!(done.direct_bytes, net.binding.content_id.total_bytes);
+    assert_eq!(done.peer_failures, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_task_accepts_no_more_peers_than_it_needs() -> TestResult {
     let mut nets = Vec::new();
     for seed in 60..69 {
         nets.push(Network::with_responder([seed; 32]).await?);
@@ -1267,10 +1527,9 @@ async fn a_downlink_target_limits_the_peers_of_a_task() -> TestResult {
         .map(|net| Exchange::new(&net.a.session))
         .collect::<Result<Vec<_>, _>>()?;
     let net = nets.first().ok_or("no network")?;
-    let (ninth, eight) = links.split_last().ok_or("no peer")?;
     let data = net.files.read("origin")?;
     let (_, index) = compute_outboard(&data)?;
-    for (name, downlink_target) in [("limited", Some(NonZeroU64::MAX)), ("open", None)] {
+    for (name, downlink_target) in [("limited", Some(NonZeroU64::MIN)), ("open", None)] {
         let mut task = net.files.task(name, &net.a.watch, net.binding)?;
         let mut swarm = Swarm::new(
             &mut task,
@@ -1279,30 +1538,33 @@ async fn a_downlink_target_limits_the_peers_of_a_task() -> TestResult {
                 ..options(1, NEVER)
             },
         )?;
-        for link in eight {
+        let limit = swarm.peer_limit();
+        let (accepted, others) = links.split_at_checked(limit).ok_or("too few peers")?;
+        let extra = others.first().ok_or("too few peers")?;
+        for link in accepted {
             swarm.offer(link, whole(0))?;
         }
-        if downlink_target.is_none() {
-            assert_eq!(swarm.peer_limit(), 16);
-            swarm.offer(ninth, whole(0))?;
-            continue;
-        }
-        assert_eq!(swarm.peer_limit(), 8);
         assert!(matches!(
-            swarm.offer(ninth, whole(0)),
+            swarm.offer(extra, whole(0)),
             Err(SwarmError::Offer)
         ));
-        assert!(matches!(swarm.follow(ninth), Err(SwarmError::Offer)));
+        assert!(matches!(swarm.follow(extra), Err(SwarmError::Offer)));
         // A peer that the task already has may still refresh its offer.
-        let first = eight.first().ok_or("no peer")?;
+        let [first, _, third, ..] = accepted else {
+            return Err("too few peers".into());
+        };
         swarm.offer(first, whole(1))?;
-        swarm.disconnect(net.a.session.peers().remote);
-        swarm.offer(ninth, whole(0))?;
+        swarm.disconnect(first.remote());
+        swarm.offer(extra, whole(0))?;
         assert!(matches!(
             swarm.offer(first, whole(2)),
             Err(SwarmError::Offer)
         ));
-        // The first sample shows that eight peers cannot reach the target.
+        if downlink_target.is_none() {
+            continue;
+        }
+        // The first sample shows that one peer reaches the target. A lost one needs no
+        // replacement then.
         let second = nets.get(1).ok_or("no second network")?;
         let remote = second.b.session.content()?;
         fill(&mut swarm).await?;
@@ -1310,29 +1572,34 @@ async fn a_downlink_target_limits_the_peers_of_a_task() -> TestResult {
         let item = timeout(LIMIT, swarm.next_peer()).await??;
         let progress = item.ok_or("no response")?.commit(&index)?;
         assert!(matches!(progress, Progress::Committed(_)));
-        assert_eq!(swarm.peer_limit(), 16);
-        swarm.offer(first, whole(2))?;
+        assert!(swarm.peer_limit() < limit);
+        swarm.disconnect(third.remote());
+        assert!(matches!(
+            swarm.offer(first, whole(2)),
+            Err(SwarmError::Offer)
+        ));
     }
     Ok(())
 }
 
-/// Sixteen fast peers want four requests each. A task that joins later still starts,
-/// first from the slots that queued requests leave free, and once those are taken,
+/// Four tasks queue more than the budget holds. A task that joins later still starts,
+/// first from the memory that queued requests leave free, and once that is taken,
 /// from the next queued request that ends.
 #[tokio::test]
 async fn queued_requests_cannot_starve_another_task() -> TestResult {
-    const PEERS: usize = 16;
-    let net = Network::new().await?;
-    let probe = Network::with_responder([43; 32]).await?;
+    const OWNERS: usize = 4;
+    /// Fifteen replies of this size fit into the smallest budget.
+    const REQUEST: u32 = 16;
+    set_download_budget(0);
+    let net = Network::with_file(network::B, LARGE).await?;
+    let probe = Network::with_file([43; 32], LARGE).await?;
     let data = net.files.read("origin")?;
     let (_, index) = compute_outboard(&data)?;
     let link = Exchange::new(&net.a.session)?;
     let remote = net.b.session.content()?;
     let probing = Exchange::new(&probe.a.session)?;
-    // Slots are shared by the process, so one peer in each of sixteen tasks competes
-    // like sixteen peers of one task. The fixture file is too small for the latter.
     let mut tasks = Vec::new();
-    for id in 0..PEERS {
+    for id in 0..OWNERS {
         tasks.push(
             net.files
                 .task(&format!("t{id}"), &net.a.watch, net.binding)?,
@@ -1340,14 +1607,14 @@ async fn queued_requests_cannot_starve_another_task() -> TestResult {
     }
     let mut swarms = Vec::new();
     for task in &mut tasks {
-        let mut swarm = Swarm::new(task, options(1, NEVER))?;
-        swarm.offer(&link, whole(0))?;
+        let mut swarm = Swarm::new(task, options(REQUEST, NEVER))?;
+        swarm.offer(&link, window(0, 0..LARGE))?;
         fill(&mut swarm).await?;
         swarms.push(swarm);
     }
-    // Each peer proves its rate while the others hold their first request.
+    // Each task proves the rate while the others hold their first request.
     let mut first = VecDeque::new();
-    while first.len() < PEERS {
+    while first.len() < OWNERS {
         first.push_back(timeout(LIMIT, asked(&remote)).await??);
     }
     for swarm in &mut swarms {
@@ -1357,20 +1624,30 @@ async fn queued_requests_cannot_starve_another_task() -> TestResult {
         assert!(matches!(progress, Progress::Committed(_)));
         fill(swarm).await?;
     }
-    assert_eq!(free_slots(&probe, &probing, "probe").await?, RESERVED);
+    let mut spare = probe.files.task("spare", &probe.a.watch, probe.binding)?;
+    assert!(starts(&probing, spare.begin_range(0, REQUEST)?).await?);
 
-    // Other sources take the remaining slots. The joining task has to wait.
-    let mut other = probe.files.task("other", &probe.a.watch, probe.binding)?;
+    // Other tasks take the remaining memory. The joining task has to wait.
+    let mut others = (0..16)
+        .map(|id| {
+            let name = format!("o{id}");
+            probe.files.task(&name, &probe.a.watch, probe.binding)
+        })
+        .collect::<TestResult<Vec<_>>>()?;
     let mut started = Vec::new();
-    while started.len() < RESERVED {
-        let lease = other.begin_range(0, 1)?;
-        let mut fetch = Box::pin(probing.fetch(lease));
-        assert!(poll_fn(|cx| Poll::Ready(fetch.as_mut().poll(cx).is_pending())).await);
-        started.push(fetch);
+    for other in &mut others {
+        if !starts(&probing, spare.begin_range(0, REQUEST)?).await? {
+            break;
+        }
+        let mut swarm = Swarm::new(other, options(REQUEST, NEVER))?;
+        swarm.offer(&probing, window(0, 0..LARGE))?;
+        fill(&mut swarm).await?;
+        started.push(swarm);
     }
+    assert!(!starts(&probing, spare.begin_range(0, REQUEST)?).await?);
     let mut task = net.files.task("late", &net.a.watch, net.binding)?;
-    let mut joining = Swarm::new(&mut task, options(1, NEVER))?;
-    joining.offer(&link, whole(0))?;
+    let mut joining = Swarm::new(&mut task, options(REQUEST, NEVER))?;
+    joining.offer(&link, window(0, 0..LARGE))?;
     fill(&mut joining).await?;
 
     // One request of a full pipeline ends. Its owner has every chance to refill first.

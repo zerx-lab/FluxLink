@@ -11,7 +11,7 @@ P2SP 从陌生对端拉取数据替代/补充官方源站，最严重的风险�
 - **流式即验**：每收到一个 16 KiB 分组及其最小父哈希路径，立即使用 `blake3` SIMD 校验回锚至 `content_id.blake3_root_hash`：
   - 校验通过 → 才允许写入目标文件并更新已完成位图；
   - 首个失败分组立即丢弃。本任务隔离来源、重新调度并保存本地诊断。TLS 认证通信端身份，单方回执仅证明报告者曾作此声明。处理争议时不得仅凭报告封禁整个账号或同网段其他节点。
-- **任务快照**固定 `epoch`、`ContentBinding`、原协议表示版本和可信根来源。HTTP 要求强 ETag、固定内容编码与范围响应一致，弱 ETag、Last-Modified、FTP SIZE/MDTM 单独均不足以绑定版本。任何版本变化都停止旧写入，废弃旧租约并重建快照。
+- **任务快照**固定 `epoch`、`ContentBinding`、原协议表示版本和可信根来源。HTTP 要求强 ETag、固定内容编码与范围响应一致，弱 ETag、Last-Modified、FTP SIZE/MDTM 单独均不足以绑定版本。自己的设备之间代取时可以没有强 ETag，改由发布者的强摘要或抽查核对，结果不写入目录，见 [09 第 5 节](09-verified-multi-source-download.md)。任何版本变化都停止旧写入，废弃旧租约并重建快照。
 - **发布条件**见 [03 §3](03-transport-and-performance.md)。在临时文件上验证每段，写入并同步后才记录进度。恢复时重新校验，完成时核对整树、大小及独立摘要，最后同目录原子发布。若只有 SHA-256 等异构摘要可信，BLAKE3 根只作临时校验依据，独立终验前不得发布、执行或做种。
 
 ---
@@ -111,13 +111,13 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 | 链路窃听 / 中间人篡改 | 运营商/局域网路径 | QUIC TLS 1.3 + 双向 RFC 7250 Raw Public Key 钉扎；私密/组网场景可启 `pq-hybrid`（`X25519MLKEM768`，须 `noq >= 1.7.0`） |
 | 坏块投毒 / 供应链替换 | 恶意做种者 / 被攻破索引 | 按 §2 独立验真。社区运营方可以要求某些文件类别必须达到 Verified，默认不要求 |
 | 做种方本地文件被改/坏道致误封 | 正常做种者磁盘损坏 | 发送端默认启用 `bao_tree::encode_ranges_validated`，发前自检捕获异常后以专用 `RESET_STREAM` 错误码 `ERR_LOCAL_DATA_CHANGED` 优雅中止并下架，下载方重调度且**不误拉黑** `peer_pk` |
-| 枚举他人下载历史或内网拓扑 | 恶意发起方试探响应方 | 经中继 `SessionAttach` 握手前预钉扎；直拨走受限隔离槽（1 流/2s/禁 0-RTT）验票后才放行；**对端之间**永不传递私密 URL 或本地路径（仅凭经社区登记授权的 `content_id` 交互） |
+| 枚举他人下载历史或内网拓扑 | 恶意发起方试探响应方 | 经中继 `SessionAttach` 握手前预钉扎；直拨走受限隔离槽（1 流/2s/禁 0-RTT）验票后才放行；**陌生对端之间**永不传递私密 URL 或本地路径（仅凭经社区登记授权的 `content_id` 交互）。自己的设备之间代取时，完整网址只经加密会话交给用户确认过的设备 |
 | 会合节点 / Peer Relay / 企业代理被入侵或 SSRF | 被攻破中继、恶意静态端点或企业 TLS 代理 | 内层始终为双向 RFC 7250 RPK 端到端加密 QUIC，微探测 MAC 密钥严禁由明文票据派生、只由端到端 `export_keying_material`/X25519 导出；Peer Relay 必须凭 `ALLOW_PEER_RELAY` 票据鉴权，且 `static_endpoints` 签票前经控制面主动签名挑战并禁私网/云元数据段 |
 | 伪造源地址刷爆 `0x0C` 中继配额 DoS | 同网段/同 CGNAT 攻击者注入垃圾包 | `0x0C` 升级为 17B 逐跳认证帧（`4B session_id + 4B seq + 8B keyed BLAKE3 tag`），MAC 密钥由客户端↔中继控制连接独立导出，先验签与滑动窗口防重放再转发扣费；同时兼容 NAT 端口重绑定 |
 | 同票据跨节点/重复重连透支中继 | 客户端重复请求 | 目标与实例双重绑定、单一账本、累计扣费，详见 §3.3 |
 | 0-RTT 过期/撤销票据绕过与重放磁盘放大 | 捕获重放 0-RTT `RangeRequest` | TLS 票据寿命截断 `<= min(SignedTicket.expires_at, 300s)` 并按 `(peer_pk, app_scope, content_id)` 隔离；服务端启用单次防重放（`BloomTokenLog`）+ 撤销核查，重型磁盘读与 >16 KiB 响应硬门控于 `Connection::authenticated().await` |
 | UDP 反射 / 放大 / 错包解复用 / SSDP SSRF | 伪造源地址、QUIC Bit Greasing 碰撞或局域网恶意 SSDP | 双端强制 `grease_quic_bit(false)` + RFC 9443 首字节 `[0x04..=0x0F]`；`0x0D` 过滤探测仅由已 Retry 验签的控制面 RPC 触发单次回包；Hairpin 自检携带 128-bit 随机 nonce；微探测恒 20B（<21B 无状态重置阈值）；UPnP SSDP `LOCATION` 强制校验字面量私网 IP 且匹配源 IP |
-| 做种方资源耗尽（DoS / Slowloris） | 恶意下载方占满连接或慢速耗带宽 | 每对端并发流数、请求速率、空闲超时、每对端与全局上传配额硬限制 |
+| 做种方资源耗尽（DoS / Slowloris） | 恶意下载方占满连接或慢速耗带宽 | 每个会话同时打开的流有防滥用的上限；收齐请求和取走应答都有时限；上传占用全进程共用的内存预算，各对端公平分配。不用固定的小数量限制上传，见 [10 第 7 节](10-protocol-specification.md) |
 | 断点续传脏写 | 异常中断导致未校验数据落盘 | 先校验后 `pwrite`；仅持久化已验分组位图；完成前复核整树根与源站强摘要 |
 | 解析器内存安全漏洞 | 畸形报文 / 畸形证明树 | `fluxlink-*` 全仓 `#![forbid(unsafe_code)]`；签名消息、探测帧、中继帧和区间证明由确定性变异测试覆盖，在 CI 中运行。`fuzz/` 含十个 `cargo-fuzz` 目标。CI 对触及解析器的 PR 每目标运行 60 秒，每周合计运行 24 小时。验收要求见 [06](06-roadmap-and-decisions.md) |
 | 紧急安全事件 | 违规传播 | 签名快照、连续增量与失联截止时间见 [07 §3](07-community-governance-and-protocol-extensibility.md) |
@@ -129,7 +129,7 @@ SignedTicket { key_id: String, payload: TicketPayload, sig: [u8; 64] }
 
 在面向多宿主的 FluxLink P2P 社区中，必须诚实、清晰地划分两类信息边界（完整五张台账与审计模型见 [`docs/07 §3`](07-community-governance-and-protocol-extensibility.md)）：
 
-1. **面向陌生对端（P2P 数据面）最小暴露**：对端间始终采用端到端 TLS 1.3 RPK 加密，只交互授权后的 `content_id` 与字节区间，不向陌生对端暴露私密 URL、本地路径或账号信息（直连必然向持票对端暴露公网 IP，与 BitTorrent 相同）。宿主设置 `PeerConnConfig::traversal` 后，持票对端还能得知本机 NAT 的映射、过滤和端口分配类型、最新外部端口，以及本机是否正与他人打洞。其中的端口块可能长期不变，可用于关联同一用户。此项默认关闭，详见 [08](08-relay-coordinated-traversal.md)。
+1. **面向陌生对端（P2P 数据面）最小暴露**：对端间始终采用端到端 TLS 1.3 RPK 加密，只交互授权后的 `content_id` 与字节区间，不向陌生对端暴露私密 URL、本地路径或账号信息（直连必然向持票对端暴露公网 IP，与 BitTorrent 相同）。宿主设置 `PeerConnConfig::traversal` 后，持票对端还能得知本机 NAT 的映射、过滤和端口分配类型、最新外部端口，以及本机是否正与他人打洞。其中的端口块可能长期不变，可用于关联同一用户。此项默认关闭，详见 [08](08-relay-coordinated-traversal.md)。同一账号的设备不是陌生对端：`DEVICE_LINK` 会话传什么由宿主决定，代取会话会交出完整网址，两者都须先由用户在两边确认设备，见 [11 第 3.12 节](11-host-integration.md)。
 2. **面向社区控制与治理面全量可管可查**：为了实现内容可控、可观与合规追责，加入公共社区加速池的客户端（含 FluxDown 作为首个旗舰宿主）必须与社区控制面交换以下可审计信息：
    - 做种节点宣告其持有的 `content_id`、NAT 画像与宿主 `app_id`；
    - 下载节点查询多协议 `ResourceKey` 并获取带 `audit_trace_id` 的 `SignedTicket`；
@@ -146,11 +146,17 @@ FluxDown 社区数据流例外仍待 D7 审批。批准前不得启用，批准�
 
 宿主在首次查询前、每跳重定向、重新解析 DNS、切换出口和任务恢复时检查完整链路。仅在来源可公开共享、实际连接地址和出口合规、路径及参数无私密信息、表示一致时标记 `PublicAnonymous`。未知状态按私有处理，包括尚未取得元数据的 Magnet。FluxLink 只接收宿主已经核实的分类，`admit_resource` 不解析 URL 或执行 DNS。切换到 StrongDigest 查询也不能跳过原任务隐私门禁。
 
-以下任务**无论开关是否打开，一律禁止上报目录、查询索引、签票加速或参与做种**：
+以下任务**无论开关是否打开，一律禁止上报目录、查询索引、签票加速或参与做种**，自己的设备之间代取的两处例外见本节末尾：
 - **HTTP(S)**：请求携带 `Cookie`、`Authorization`、自定义鉴权头或基本认证凭据；URL 命中典型私有/签名特征（`token=`、`sig=`、`signature=`、`X-Amz-Signature`、`OSSAccessKeyId`、`Expires=` 等）或私网/内网地址；忽略了 TLS 证书校验；
 - **FTP / FTPS**：使用非匿名账号密码（非 `anonymous`）的私密 FTP 或内网 FTP 地址；
 - **BT / Magnet**：**私有种子（`private=1`，PT 站）绝对硬禁止**接入社区索引与 P2P 加速（防止破坏 PT 站规则导致用户封号）；
 - **通用环境与体积门控**：任务走代理或处于已识别的 TUN/VPN 全局路由（与 `cdn_crowd_enabled` 的 `unproxied_tls` 门控一致，`download_manager.rs:12150`）；小于最小体积阈值（如 <16 MiB，原协议直连即可秒下）。
+
+自己的设备之间代取时有两处例外，条件见 [11 第 3.12 节](11-host-integration.md)。它们不适用于目录、索引、做种和社区撮合：
+- **带签名或有效期参数的 URL** 可以代取。发给控制面之前先去掉这些参数，控制面把去掉之后的网址记入台账。
+- **走代理或 VPN 的任务** 可以请求代取。开着代理或 VPN 的代取设备把访问来源的连接绑定到物理网卡，不能绑定时才拒绝。
+
+需要 Cookie、鉴权头或账号密码的来源、内网地址，以及忽略 TLS 证书校验的任务，仍然一律禁止。
 
 ### 5.3 合规与法务待核实项
 

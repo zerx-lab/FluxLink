@@ -1,0 +1,537 @@
+{
+  "format": "fluxlink-resource-v1",
+  "rules": "docs/11-host-integration.md 3.13",
+  "cases": [
+    {
+      "name": "plain",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "scheme-host-and-default-port",
+      "url": "HTTPS://EXAMPLE.com:443/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "http-is-another-resource",
+      "url": "http://example.com:80/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "http://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "e6d9dc48583918939b823106fc3eb5d6ef8b09ad40eb6ae1ef5ab593e4c0deea"
+    },
+    {
+      "name": "other-port-is-kept",
+      "url": "https://example.com:8443/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com:8443/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "4948cb22db4b778a59be44bd766d579d9cabddf04fc6b21b8a3ad11ac2bde56e"
+    },
+    {
+      "name": "surrounding-space-dot-segments-and-fragment",
+      "url": " https://example.com/x/.././a.iso#part ",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "empty-path",
+      "url": "https://example.com",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "1716d284b852934ca1dd7805c0bbf159d7b3388bd2a2cf222917de25fe34f078"
+    },
+    {
+      "name": "plain-query-keeps-its-order",
+      "url": "https://example.com/get?v=2&id=1",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/get?v=2&id=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a6362785b1bf3f6dadd37a78c1bdb69df8b3bfe20a853c62b9b9e1229eb961f1"
+    },
+    {
+      "name": "empty-query-parts",
+      "url": "https://example.com/get?&v=2&&id=1&",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/get?v=2&id=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a6362785b1bf3f6dadd37a78c1bdb69df8b3bfe20a853c62b9b9e1229eb961f1"
+    },
+    {
+      "name": "question-mark-only",
+      "url": "https://example.com/a.iso?",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "percent-encoding-is-kept",
+      "url": "https://example.com/a%2fb%2Fc%7E.iso?n=%e6%b1%89",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a%2fb%2Fc%7E.iso?n=%e6%b1%89",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "77493797024e62677f42a83806b6d335efddc6e67d18bde83a9acab3403bfe07"
+    },
+    {
+      "name": "non-ascii-path",
+      "url": "https://example.com/汉 字.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/%E6%B1%89%20%E5%AD%97.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "93312aa54a33ff90131465dc8525bd7276c47cea8efe7536437f96af9504ab64"
+    },
+    {
+      "name": "non-ascii-host",
+      "url": "https://例え.jp/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://xn--r8jz45g.jp/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "3659ba751ecea583605f0526d0abff25e60651f7a4893e053b8a3adbafc36d73"
+    },
+    {
+      "name": "s3-presigned",
+      "url": "https://bucket.s3.amazonaws.com/a.iso?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=AK%2F20261224&X-Amz-Date=20261224T000000Z&X-Amz-Expires=3600&X-Amz-SignedHeaders=host&X-Amz-Signature=00ff&versionId=7",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://bucket.s3.amazonaws.com/a.iso?versionId=7",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "ae6f07add240f19c3ab29af2faf3b8d8bbecb44aa3da1d6d706db25885463aee"
+    },
+    {
+      "name": "oss-presigned",
+      "url": "https://bucket.oss-cn-hangzhou.aliyuncs.com/a.iso?Expires=1&OSSAccessKeyId=2&Signature=3",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://bucket.oss-cn-hangzhou.aliyuncs.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "c410a4892d96bf874cb4e37492c7dcc7d4df949fc3e001560917f0f46f28c096"
+    },
+    {
+      "name": "cloudfront-signed",
+      "url": "https://cdn.example.com/a.iso?Policy=p&Signature=s&Key-Pair-Id=k&lang=zh",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://cdn.example.com/a.iso?lang=zh",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "ae39846b33f43e18bd877f2aad98e875d36bdcc34d75dc603b05f6ddd0ec8b9c"
+    },
+    {
+      "name": "percent-encoded-name",
+      "url": "https://example.com/a.iso?%73ig=1&v=1",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?v=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "af8974491f8082c6ae6afa450dfe92ff2a8e341b69a0b8be8bdb146569298d04"
+    },
+    {
+      "name": "separators-in-a-name",
+      "url": "https://example.com/a.iso?api.key=1&access_key=2&__gda__=3&v=1",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?v=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "af8974491f8082c6ae6afa450dfe92ff2a8e341b69a0b8be8bdb146569298d04"
+    },
+    {
+      "name": "similar-names-are-kept",
+      "url": "https://example.com/a.iso?key=1&id=2&x_cost=3&monkey=4&version=5",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?key=1&id=2&x_cost=3&monkey=4&version=5",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "be79b8caf4091506733f2cb8b98f595fd16e0df478e166dd6f4f4619ee0decf8"
+    },
+    {
+      "name": "name-without-value",
+      "url": "https://example.com/a.iso?token&v=1",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?v=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "af8974491f8082c6ae6afa450dfe92ff2a8e341b69a0b8be8bdb146569298d04"
+    },
+    {
+      "name": "value-is-not-inspected",
+      "url": "https://example.com/a.iso?file=token",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?file=token",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "c3eb9ce8386f1870b8baf04a94246f4a5dad7d65053fe8ce773a2ade0f074699"
+    },
+    {
+      "name": "path-parameter",
+      "url": "https://example.com/a.iso;to%6ben=abc",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "path-parameter-cuts-the-rest-of-the-segment",
+      "url": "https://example.com/d/a.iso;v=1;token=abc;w=2",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/d/a.iso;v=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "45705f5698398d71ae6e2ab892986bc8c553601e32cdbfe78675a04002c1569e"
+    },
+    {
+      "name": "path-token-segment",
+      "url": "https://example.com/hdnts=exp=1~acl=*~hmac=ff/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "path-equals-sign-is-kept",
+      "url": "https://example.com/v=1/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/v=1/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "5c799c4c2c5605971c0f7fd27c784822c4a021d6f1802ce44efbf88cd45d9576"
+    },
+    {
+      "name": "telegram-bot-token",
+      "url": "https://api.telegram.org/file/bot123456:AAAAAAAAAAAAAAAAAAAAAAAA/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://api.telegram.org/file/bot123456/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "b0de635c63633c1876fce104c33812e140c5a8e347afce5c1bfa39bd16e82b67"
+    },
+    {
+      "name": "telegram-bot-token-percent-encoded",
+      "url": "https://api.telegram.org/file/bot123456%3AAAAAAAAAAAAAAAAAAAAAAAAA/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://api.telegram.org/file/bot123456/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "b0de635c63633c1876fce104c33812e140c5a8e347afce5c1bfa39bd16e82b67"
+    },
+    {
+      "name": "short-bot-segment-is-kept",
+      "url": "https://example.com/bot:1/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/bot:1/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "2fe0939bed12319d9336e0022d5c1ef6390af51521d29ea0fb906e6e27c6fc96"
+    },
+    {
+      "name": "repeated-until-stable",
+      "url": "https://example.com/x/..;token=abc/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "a572bc4f4b883729491e038c49a2787c9ffa5a31da739c3a4ce164caf9f488e5"
+    },
+    {
+      "name": "no-etag",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 734003200,
+      "etag": null,
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "",
+      "resourceHash": "808597b083c6853e83acdd7c82cb5bfc534f32a0f17e956f493ff97529e3ef51"
+    },
+    {
+      "name": "weak-etag",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 734003200,
+      "etag": "W/\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "",
+      "resourceHash": "808597b083c6853e83acdd7c82cb5bfc534f32a0f17e956f493ff97529e3ef51"
+    },
+    {
+      "name": "empty-etag",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "",
+      "resourceHash": "808597b083c6853e83acdd7c82cb5bfc534f32a0f17e956f493ff97529e3ef51"
+    },
+    {
+      "name": "unquoted-etag",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 734003200,
+      "etag": "abc",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "",
+      "resourceHash": "808597b083c6853e83acdd7c82cb5bfc534f32a0f17e956f493ff97529e3ef51"
+    },
+    {
+      "name": "other-size",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 734003201,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "2a782325ee5bea8804fcec23333b7602c34326db55746c3d06a8965000b8da74"
+    },
+    {
+      "name": "one-byte",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 1,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "1271baadc9ab6d11b72767470089029a56a9ae0642186f0d53faa9f6814c0254"
+    },
+    {
+      "name": "one-tebibyte",
+      "url": "https://example.com/a.iso",
+      "totalBytes": 1099511627776,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "5f49a882e2f5eab15580864b28bc441d957182e1c0caad52eebeea81ce93ef5c"
+    },
+    {
+      "name": "azure-signature-takes-its-companions",
+      "url": "https://a.blob.core.windows.net/c/a.iso?sp=r&st=1&se=2&spr=https&sv=3&sr=b&sig=x&file=a",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://a.blob.core.windows.net/c/a.iso?file=a",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "6bcfcacce8b00bb55a7c0f5c7fe053c5cc5cd95ec874403ea4b9e54fc97f4db2"
+    },
+    {
+      "name": "azure-delegation-key-parameters",
+      "url": "https://a.blob.core.windows.net/c/a.iso?skoid=1&sktid=2&skt=3&ske=4&sks=b&skv=5&sip=6&ss=b&srt=o&sig=x",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://a.blob.core.windows.net/c/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "dae076b9def85c04cd4f09a1bb0b67034131c810b8ce8163bdabc95bea21df7b"
+    },
+    {
+      "name": "discord-signature-takes-its-companions",
+      "url": "https://cdn.discordapp.com/attachments/1/2/a.zip?ex=1&is=2&hm=x",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://cdn.discordapp.com/attachments/1/2/a.zip",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "3187da480148d168c330d03bc4580ae54490b375757f13ba6e1e50f8c45f378a"
+    },
+    {
+      "name": "azure-names-without-the-marker-are-kept",
+      "url": "https://example.com/a.iso?sv=1&file=a",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?sv=1&file=a",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "15ec1d9eb0a0ca7b3e7b209c3f4a661b64fb8fa11c719fbacff3076673bf464e"
+    },
+    {
+      "name": "companion-names-without-a-marker-are-kept",
+      "url": "https://example.com/a.iso?ex=1&is=2&se=3",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?ex=1&is=2&se=3",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "415568418d73b1960da05b681b64a88ce619172a35977c926d0d67c7877b3ecb"
+    },
+    {
+      "name": "marker-sig-removes-only-its-own-list",
+      "url": "https://example.com/a.iso?sig=x&ex=1&is=2&se=3",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?ex=1&is=2",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "e9d7135d345fc3daf84d5c5fbbabdec17d887f24f8801c57c280165268f17b98"
+    },
+    {
+      "name": "marker-hm-removes-only-its-own-list",
+      "url": "https://example.com/a.iso?hm=x&ex=1&is=2&se=3",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?se=3",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "4e99074b658856d4a596aece44df50a9a7788f08245283ab9769c4fa295e494c"
+    },
+    {
+      "name": "marker-without-value",
+      "url": "https://example.com/a.iso?se=3&v=1&sig",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?v=1",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "af8974491f8082c6ae6afa450dfe92ff2a8e341b69a0b8be8bdb146569298d04"
+    },
+    {
+      "name": "marker-in-the-path-does-not-count",
+      "url": "https://example.com/a.iso;sig=x?se=3",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/a.iso?se=3",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "4e99074b658856d4a596aece44df50a9a7788f08245283ab9769c4fa295e494c"
+    },
+    {
+      "name": "only-the-token-names-the-file",
+      "url": "https://example.com/download?token=x",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/download",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "167fc73c7ceaf64f85290b66ea4b62733d7edf73eac6ddb75af26f8e3a99fe11"
+    },
+    {
+      "name": "removed-segment-with-a-segment-after-it",
+      "url": "https://example.com/d/token=abc/a.iso",
+      "totalBytes": 734003200,
+      "etag": "\"abc\"",
+      "canonicalUrl": "https://example.com/d/a.iso",
+      "canonicalEtag": "\"abc\"",
+      "resourceHash": "fe45c5b0f2fad5bf756bef40a8a11c164bf60a4cd436222b79428ad09690ca15"
+    }
+  ],
+  "rejected": [
+    {
+      "name": "ftp",
+      "url": "ftp://example.com/a.iso",
+      "reason": "scheme"
+    },
+    {
+      "name": "file",
+      "url": "file:///etc/hosts",
+      "reason": "scheme"
+    },
+    {
+      "name": "relative",
+      "url": "/a.iso",
+      "reason": "url"
+    },
+    {
+      "name": "no-host",
+      "url": "https://",
+      "reason": "url"
+    },
+    {
+      "name": "loopback",
+      "url": "http://127.0.0.1/a",
+      "reason": "host"
+    },
+    {
+      "name": "loopback-as-one-number",
+      "url": "http://2130706433/a",
+      "reason": "host"
+    },
+    {
+      "name": "private-v4",
+      "url": "http://192.168.1.2/a",
+      "reason": "host"
+    },
+    {
+      "name": "carrier-nat",
+      "url": "http://100.64.0.1/a",
+      "reason": "host"
+    },
+    {
+      "name": "link-local-metadata",
+      "url": "http://169.254.169.254/a",
+      "reason": "host"
+    },
+    {
+      "name": "loopback-v6",
+      "url": "http://[::1]/a",
+      "reason": "host"
+    },
+    {
+      "name": "unique-local-v6",
+      "url": "http://[fd00::1]/a",
+      "reason": "host"
+    },
+    {
+      "name": "mapped-v4",
+      "url": "http://[::ffff:10.0.0.1]/a",
+      "reason": "host"
+    },
+    {
+      "name": "nat64-v4",
+      "url": "http://[64:ff9b::10.0.0.1]/a",
+      "reason": "host"
+    },
+    {
+      "name": "six-to-four",
+      "url": "http://[2002:a00:1::]/a",
+      "reason": "host"
+    },
+    {
+      "name": "localhost",
+      "url": "http://localhost/a",
+      "reason": "host"
+    },
+    {
+      "name": "single-label",
+      "url": "http://router/a",
+      "reason": "host"
+    },
+    {
+      "name": "local-name",
+      "url": "http://nas.local/a",
+      "reason": "host"
+    },
+    {
+      "name": "userinfo",
+      "url": "https://user:pw@example.com/a.iso",
+      "reason": "credentials"
+    },
+    {
+      "name": "username-only",
+      "url": "https://user@example.com/a.iso",
+      "reason": "credentials"
+    },
+    {
+      "name": "path-token-is-the-last-segment",
+      "url": "https://example.com/d/token=abc",
+      "reason": "credentials"
+    },
+    {
+      "name": "path-token-before-an-empty-segment",
+      "url": "https://example.com/d/token=abc/",
+      "reason": "credentials"
+    },
+    {
+      "name": "path-keeps-hmac-after-stripping",
+      "url": "https://example.com/hdnts=exp=1~acl=/d/*~hmac=ff/a.iso",
+      "reason": "credentials"
+    },
+    {
+      "name": "canonical-url-over-2048-bytes",
+      "url": "https://example.com/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "reason": "length"
+    }
+  ]
+}

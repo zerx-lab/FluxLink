@@ -224,11 +224,14 @@ impl Network {
     }
 
     pub(crate) async fn with_responder(seed: [u8; 32]) -> TestResult<Self> {
+        Self::with_file(seed, 8).await
+    }
+
+    /// The file spans `groups` groups, the last one short.
+    pub(crate) async fn with_file(seed: [u8; 32], groups: u64) -> TestResult<Self> {
+        let full = CHUNK_GROUP_SIZE_BYTES.saturating_mul(groups.saturating_sub(1));
         let mut script = b"#!/bin/sh\n#".to_vec();
-        script.resize(
-            usize::try_from(CHUNK_GROUP_SIZE_BYTES.saturating_mul(7).saturating_add(97))?,
-            b'a',
-        );
+        script.resize(usize::try_from(full.saturating_add(97))?, b'a');
         let files = Files::new(&script)?;
         let classification = Classification::inspect(&script, Some("application/x-sh"))?;
         let id = classification.content_id();

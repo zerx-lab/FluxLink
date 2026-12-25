@@ -2,6 +2,10 @@
 //!
 //! QUIC validates every path with the session's own keys, so this task decides only which one
 //! to prefer. Each side prefers for what it sends. The gate limits where probes may go.
+//!
+//! An ASSIST session never returns to the relay, which must not carry its payload. It counts as
+//! direct only once its relayed path is closed. Until then it has sent no payload, so losing the
+//! direct path still costs nothing but time. Afterwards that ends the session, see [`silence`].
 
 use std::future::{pending, poll_fn};
 use std::net::SocketAddr;
@@ -15,12 +19,14 @@ use fluxlink_proto::registry::AppScope;
 use fluxlink_sock::MappedAddr;
 use fluxlink_sock::policy::collect_host_candidates;
 use futures_core::Stream;
-use noq::{FourTuple, NetworkChangeHint, Path, PathEvent, PathId, PathStatus, VarInt};
-use tokio::time::{Instant, sleep_until};
+use noq::{
+    ConnectionError, FourTuple, NetworkChangeHint, Path, PathEvent, PathId, PathStatus, VarInt,
+};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
 
 use super::coordinate::is_internal;
 use super::session::Live;
-use super::{RelayLink, canonical};
+use super::{NativeError, RelayLink, canonical};
 use crate::{ConnectionPath, SessionPolicy, relay_control};
 
 /// Addresses that each side may offer to the other.
@@ -39,6 +45,11 @@ const DIRECT_IDLE: Duration = Duration::from_secs(3);
 const DIRECT_KEEP_ALIVE: Duration = Duration::from_secs(1);
 const STANDBY_IDLE: Duration = Duration::from_secs(15);
 const STANDBY_KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// How often [`silence`] looks for packets from the peer.
+const LISTEN: Duration = Duration::from_secs(1);
+/// Pings without any packet from the peer before an ASSIST session ends. A mistake costs the
+/// session, so this outlasts a short outage, e.g. a change of the Wi-Fi access point.
+const UNANSWERED: u32 = 4;
 
 /// After a network change, direct paths must be replaced. The path through the relay stays:
 /// the relay learns the new address of the socket below it.
@@ -94,6 +105,47 @@ fn set_timers(path: &Path, idle: Option<Duration>, keep_alive: Option<Duration>)
     // An abandoned path has no timers. Its event follows.
     let _closed = path.set_max_idle_timeout(idle);
     let _closed = path.set_keep_alive_interval(keep_alive);
+}
+
+/// Returns when the peer of an ASSIST session is silent on a direct route, about 5 s after its
+/// last packet. The session cannot go on without that route, and a requester should ask another
+/// helper long before the timeout of the connection. Sessions of other scopes wait for that.
+///
+/// noq does not end a connection when its last path is silent, so this has to.
+pub(super) async fn silence(live: &Live) -> NativeError {
+    let scope = live.peer.borrow().authorization().payload().app_scope;
+    if scope != AppScope::ASSIST {
+        return pending().await;
+    }
+    let mut events = live.connection.path_events();
+    // Also those that replace another one after a network change.
+    let mut paths = Vec::from_iter(live.connection.path(PathId::ZERO));
+    let mut ticks = interval(LISTEN);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let (mut heard, mut unanswered) = (0, 0_u32);
+    loop {
+        tokio::select! {
+            event = next(&mut events) => {
+                if let Ok(PathEvent::Established { id, .. }) = event {
+                    paths.extend(live.connection.path(id));
+                }
+            }
+            _ = ticks.tick() => {
+                let received = live.connection.stats().udp_rx.datagrams;
+                let direct = live.peer.borrow().route() == ConnectionPath::Direct;
+                if !direct || received != heard {
+                    (heard, unanswered) = (received, 0);
+                    continue;
+                }
+                // Counts pings rather than time, which also passes while the host sleeps.
+                if unanswered == UNANSWERED {
+                    return ConnectionError::TimedOut.into();
+                }
+                unanswered = unanswered.saturating_add(1);
+                paths.retain(|path| path.ping().is_ok());
+            }
+        }
+    }
 }
 
 /// Runs until dropped, or until there is nothing left to do.
@@ -207,8 +259,13 @@ impl Paths<'_> {
         self.live.connection.side().is_client()
     }
 
+    fn scope(&self) -> AppScope {
+        self.live.peer.borrow().authorization().payload().app_scope
+    }
+
     fn keeps_standby(&self) -> bool {
-        self.live.peer.borrow().session_policy() == SessionPolicy::Persistent
+        self.scope() != AppScope::ASSIST
+            && self.live.peer.borrow().session_policy() == SessionPolicy::Persistent
     }
 
     fn try_soon(&mut self) {
@@ -234,9 +291,8 @@ impl Paths<'_> {
             tokio::task::spawn_blocking(move || collect_host_candidates(local, network.as_ref()))
                 .await
                 .unwrap_or_default();
-        let scope = self.live.peer.borrow().authorization().payload().app_scope;
         let hosts = hosts.into_iter().map(|host| host.addr);
-        let current = offered(scope, external.into_iter().chain(hosts));
+        let current = offered(self.scope(), external.into_iter().chain(hosts));
         let connection = &self.live.connection;
         // An error means that the peer does not support this or that the session has ended.
         // Then the session stays on the relay.
@@ -325,7 +381,8 @@ impl Paths<'_> {
         };
         if remote == self.relay.gate.relay() {
             // The peer could offer this address as its own. It must not count as direct.
-            if self.relayed.is_none() && !self.direct.is_empty() {
+            if self.relayed.is_none() && !self.direct.is_empty() && self.scope() != AppScope::ASSIST
+            {
                 set_timers(&path, Some(STANDBY_IDLE), Some(STANDBY_KEEP_ALIVE));
                 let _closed = path.set_status(PathStatus::Backup);
                 self.relayed = Some(path);
@@ -365,8 +422,17 @@ impl Paths<'_> {
             set_timers(relayed, Some(STANDBY_IDLE), Some(STANDBY_KEEP_ALIVE));
             let _closed = relayed.set_status(PathStatus::Backup);
         }
-        self.switched(ConnectionPath::Direct);
+        self.promoted();
         self.release_relay();
+    }
+
+    /// There is a direct path. Without payload for the relay, the session may use it at once.
+    fn promoted(&self) {
+        if self.relayed.is_some() && self.scope() == AppScope::ASSIST {
+            self.record_carrier();
+        } else {
+            self.switched(ConnectionPath::Direct);
+        }
     }
 
     fn abandoned(&mut self, id: PathId) {
@@ -376,6 +442,9 @@ impl Paths<'_> {
         if self.relayed.as_ref().is_some_and(|path| path.id() == id) {
             self.relayed = None;
             self.watch_direct();
+            if !self.direct.is_empty() {
+                self.promoted();
+            }
             if self.keeps_standby() {
                 self.next = after(FIRST_RETRY);
             } else if !self.direct.is_empty() {
@@ -386,6 +455,7 @@ impl Paths<'_> {
         let before = self.direct.len();
         self.direct.retain(|path| path.id() != id);
         if self.direct.len() == before || !self.direct.is_empty() {
+            self.record_carrier();
             return;
         }
         let Some(relayed) = &self.relayed else {
@@ -432,10 +502,19 @@ impl Paths<'_> {
         {
             let _closed = relayed.close();
             self.watch_direct();
+            self.promoted();
+        }
+    }
+
+    /// The first direct path carries the session, or else the relayed one.
+    fn record_carrier(&self) {
+        if let Some(path) = self.direct.first().or(self.relayed.as_ref()) {
+            self.live.carrier.send_replace(path.id());
         }
     }
 
     fn switched(&self, route: ConnectionPath) {
+        self.record_carrier();
         let limit = self.live.connection.max_datagram_size();
         let mut changed = false;
         self.live.peer.send_if_modified(|peer| {

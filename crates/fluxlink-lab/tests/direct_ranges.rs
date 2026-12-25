@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::net::{Ipv4Addr, UdpSocket};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -25,7 +26,7 @@ use fluxlink_proto::ticket::{
     TicketId, TicketPayload,
 };
 use fluxlink_sock::DefaultNetworkPolicy;
-use fluxlink_xfer::stream::{PeerResponse, StreamError, Upload};
+use fluxlink_xfer::stream::{PeerResponse, StreamError, Upload, set_upload_budget};
 use fluxlink_xfer::swarm::Exchange;
 use fluxlink_xfer::{
     CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, DownloadSnapshot, DownloadTask, FileSeed,
@@ -203,6 +204,10 @@ impl Direct {
     }
 
     async fn with_tail_after(groups: u32) -> TestResult<Self> {
+        Self::with_downloader(groups, DOWNLOADER).await
+    }
+
+    async fn with_downloader(groups: u32, seed_of_downloader: [u8; 32]) -> TestResult<Self> {
         let scratch = Scratch::new()?;
         let size = CHUNK_GROUP_SIZE_BYTES
             .saturating_mul(u64::from(groups))
@@ -223,7 +228,7 @@ impl Direct {
             revoked: AtomicBool::new(false),
             receipts: Mutex::default(),
         });
-        let client_id = Identity::from_seed(DOWNLOADER)?;
+        let client_id = Identity::from_seed(seed_of_downloader)?;
         let server_id = Identity::from_seed([7; 32])?;
         let remote = server_id.peer_id();
         let ticket = grant(&issuer, client_id.peer_id(), remote, binding)?;
@@ -1151,8 +1156,8 @@ async fn an_unfinished_request_is_given_up_after_five_seconds() -> TestResult {
     Ok(())
 }
 
-/// A peer that does not take its reply holds a slot for the time of one batch, not for that of
-/// the whole exchange.
+/// A peer that does not take its reply holds its memory for the time of one batch, not for that
+/// of the whole exchange.
 #[tokio::test]
 async fn a_reply_that_the_peer_does_not_take_ends_after_ten_seconds() -> TestResult {
     let link = Direct::with_tail_after(16).await?;
@@ -1175,33 +1180,79 @@ async fn a_reply_that_the_peer_does_not_take_ends_after_ten_seconds() -> TestRes
     Ok(())
 }
 
-/// A stream whose first byte never comes takes one of the peer's upload slots, like one whose
-/// request never comes.
+/// Polls `running` until `enough` results are in `ended`.
+async fn settle<T>(
+    running: &mut Vec<Pin<Box<impl Future<Output = T>>>>,
+    ended: &mut Vec<T>,
+    enough: usize,
+) {
+    poll_fn(|cx| {
+        running.retain_mut(|one| match one.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                ended.push(result);
+                false
+            }
+            Poll::Pending => true,
+        });
+        if ended.len() < enough {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+/// A stream whose first byte never comes counts as an upload, like one whose request never
+/// comes. A peer that opens many gets no more than its share, and that only for five seconds.
 #[tokio::test]
-async fn a_withheld_stream_kind_holds_an_upload_slot() -> TestResult {
-    /// Upload slots of the process that one peer may hold for one content.
-    const SHARE: usize = 8;
+async fn withheld_stream_kinds_leave_room_for_others_and_end_after_five_seconds() -> TestResult {
+    /// More streams than the smallest budget has room for.
+    const SILENT: usize = 100;
+    set_upload_budget(0);
     let link = Direct::new().await?;
+    let other = Direct::with_downloader(2, [9; 32]).await?;
     let (_raw, connection, session) = raw_peer(&link).await?;
     let uploader = Exchange::new(&session)?;
     // The first byte on a stream also opens all streams before it, which stay empty.
     let mut silent = Vec::new();
-    for _ in 0..SHARE {
+    for _ in 0..SILENT {
         silent.push(connection.open_bi().await?);
     }
     let (mut send, _recv) = connection.open_bi().await?;
     send.write_all(&[StreamKind::Range.as_u8()]).await?;
-    let mut uploads: Vec<_> = (0..=SHARE)
+    let started = Instant::now();
+    let mut uploads: Vec<_> = (0..=SILENT)
         .map(|_| Box::pin(uploader.serve(Arc::clone(&link.seed))))
         .collect();
-    let first = poll_fn(|cx| {
-        uploads
-            .iter_mut()
-            .map(|upload| upload.as_mut().poll(cx))
-            .find(Poll::is_ready)
-            .unwrap_or(Poll::Pending)
-    });
-    let refused = timeout(LIMIT, first).await?;
+    let mut ended = Vec::new();
+    timeout(LIMIT, settle(&mut uploads, &mut ended, 1)).await?;
+    let refused = ended.first().ok_or("no result")?;
     assert!(matches!(refused, Err(StreamError::Busy)), "{refused:?}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    // The peer has its full share now. Another one is served all the same.
+    let ends = other.exchanges()?;
+    let mut task = other.task(other.binding)?;
+    let whole = task.begin_range(0, other.whole()?.group_count)?;
+    drop(other.fetch(&ends, whole).await?);
+
+    let every = SILENT + 1;
+    let released = settle(&mut uploads, &mut ended, every);
+    timeout(Duration::from_secs(15), released).await?;
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    let late = |result: &&Result<_, _>| matches!(result, Err(StreamError::Timeout));
+    let busy = |result: &&Result<_, _>| matches!(result, Err(StreamError::Busy));
+    let timeouts = ended.iter().filter(late).count();
+    assert!(timeouts > 0);
+    assert_eq!(timeouts + ended.iter().filter(busy).count(), every);
+
+    // A full share leaves no room for one more stream, so this one shows that it was released.
+    let request = link.whole()?;
+    let mut reply = ask(&connection, &request).await?;
+    let served = timeout(LIMIT, uploader.serve(Arc::clone(&link.seed))).await??;
+    assert_eq!(served, request);
+    let reply = timeout(LIMIT, reply.read_to_end(request.max_response_bytes()?)).await??;
+    assert!(reply.len() > link.data.len());
     Ok(())
 }

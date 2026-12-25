@@ -400,17 +400,15 @@ async fn a_renewal_cancelled_by_flow_control_does_not_end_the_session() -> TestR
     let deadline = now()?.saturating_add(60);
     let later = deadline.saturating_add(20);
     let (a, b) = sessions(&client, &server, refreshable(1, deadline)).await?;
-    // Nobody reads, so these take the whole window of the connection.
-    let data = vec![0; 4 * 1024 * 1024];
-    let mut unread = Vec::new();
-    for _ in 0..5 {
-        let mut stream = a.open_bi().await?;
-        let _blocked = timeout(Duration::from_millis(500), stream.write_all(&data)).await;
-        unread.push(stream);
+    // Nobody reads, so this takes the whole window of the connection.
+    let data = vec![0; 64 * 1024];
+    let mut unread = a.open_bi().await?;
+    while let Ok(written) = timeout(Duration::from_millis(500), unread.write_all(&data)).await {
+        written?;
     }
     let blocked = timeout(Duration::from_millis(300), a.renew(refreshable(2, later)));
     assert!(blocked.await.is_err());
-    // Resets the streams, which returns the window.
+    // Resets the stream, which returns the window.
     drop(unread);
     timeout(LIMIT, a.renew(refreshable(2, later))).await??;
     assert_eq!(b.ticket()?.payload.ticket_id, TicketId([2; 16]));
@@ -838,16 +836,26 @@ async fn revocation_wakes_blocked_operations_and_retires_lease() -> TestResult {
     trust.revoked.store(false, Ordering::Release);
     assert!(matches!(
         a.ticket(),
-        Err(NativeError::Path(PathError::StaleConnection))
+        Err(NativeError::Path(PathError::AuthorizationDenied {
+            code: AppErrorCode::ContentRevoked,
+            ..
+        }))
     ));
     assert!(a.max_datagram_size().is_none());
     let after_drop = b.authorization_check();
+    // Until the peer's denial has arrived.
+    assert!(timeout(LIMIT, b.accept_bi()).await?.is_err());
     drop(held);
     drop(b);
-    assert!(matches!(
-        after_drop.check(),
-        Err(NativeError::Path(PathError::StaleConnection))
-    ));
+    // The peer's denial came first. Dropping this end does not replace the cause.
+    let error = after_drop.check().err().ok_or("the session goes on")?;
+    let NativeError::Connection(noq::ConnectionError::ApplicationClosed(close)) = &error else {
+        return Err(error.into());
+    };
+    assert_eq!(
+        close.error_code,
+        AppErrorCode::ContentRevoked.as_u32().into()
+    );
     Ok(())
 }
 

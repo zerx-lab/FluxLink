@@ -46,7 +46,7 @@ pub use nat64::{
     Ipv4Route, Nat64Error, Nat64Resolver, SystemResolver, add_nat64_candidates,
     discover_nat64_prefixes,
 };
-pub use native::{ExternalPorts, Pairing, Traversal, TraversalPlan, TraversalState};
+pub use native::{ExternalPorts, Pairing, Traversal, TraversalPlan, TraversalState, WindowBudget};
 #[cfg(feature = "portmap")]
 pub use portmap::{ActiveLeases, GatewayPortMapper, PortMapDiscoveryConfig, PortMapError};
 pub use ports::{

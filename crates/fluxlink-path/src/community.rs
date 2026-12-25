@@ -1,6 +1,6 @@
 //! Pinned community authorization for native sessions and long-lived downloads.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
@@ -9,7 +9,9 @@ use fluxlink_proto::AppErrorCode;
 use fluxlink_proto::control::{ContentId, PolicyEnvelope};
 use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::revocation::{PolicyError, PolicyState};
-use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket, TicketId};
+use fluxlink_proto::ticket::{
+    ContentBinding, MAX_ASSIST_RELAY_BYTES, PeerId, SignedTicket, TicketId, TicketPayload,
+};
 
 use crate::native::unix_time;
 use crate::{AuthDecision, PolicyDecision, PolicyGuard, SessionAuthorizer};
@@ -44,12 +46,50 @@ struct LivePolicy {
     /// The other apps that the host accepts tickets with.
     linked_apps: BTreeSet<u32>,
     watches: Vec<Weak<Registration>>,
-    // Only caches signature verification for exactly equal tickets. Time, scope and
-    // governance are evaluated against live state on every I/O poll, including hits.
-    verified: HashMap<TicketId, SignedTicket>,
+    verified: VerifiedTickets,
 }
 
-const MAX_VERIFIED: usize = 256;
+/// Protects memory only. It has to exceed the live tickets of a busy host by far, because every
+/// poll of a session checks its ticket, and one that is missing here costs a signature check.
+/// Only the issuer can fill this, with tickets that live for at most five minutes.
+const MAX_VERIFIED: usize = 16 * 1024;
+
+/// Only caches signature verification for exactly equal tickets. Time, scope and governance
+/// are evaluated against live state on every I/O poll, including hits.
+#[derive(Default)]
+struct VerifiedTickets {
+    tickets: HashMap<TicketId, SignedTicket>,
+    /// Every key of `tickets` once, in the order of insertion. Tickets live for a similar
+    /// time, so this is roughly the order in which they expire.
+    order: VecDeque<TicketId>,
+}
+
+impl VerifiedTickets {
+    fn contains(&self, ticket: &SignedTicket) -> bool {
+        self.tickets.get(&ticket.payload.ticket_id) == Some(ticket)
+    }
+
+    /// Takes amortized constant time, because every entry is removed only once.
+    fn remember(&mut self, ticket: &SignedTicket, now: i64) {
+        if ticket.payload.expires_at <= now || self.contains(ticket) {
+            return;
+        }
+        while let Some(oldest) = self.order.front()
+            && (self.tickets.len() >= MAX_VERIFIED
+                || self
+                    .tickets
+                    .get(oldest)
+                    .is_none_or(|cached| cached.payload.expires_at <= now))
+        {
+            self.tickets.remove(oldest);
+            self.order.pop_front();
+        }
+        let id = ticket.payload.ticket_id;
+        if self.tickets.insert(id, ticket.clone()).is_none() {
+            self.order.push_back(id);
+        }
+    }
+}
 
 /// One task, one exact binding. A new permission requires a new watch, never a reset.
 #[derive(Debug)]
@@ -125,7 +165,7 @@ impl CommunityGuard {
                 policy: PolicyState::new(min_sequence, min_epoch),
                 linked_apps: BTreeSet::new(),
                 watches: Vec::new(),
-                verified: HashMap::new(),
+                verified: VerifiedTickets::default(),
             }),
         }))
     }
@@ -199,31 +239,6 @@ impl CommunityGuard {
 }
 
 impl LivePolicy {
-    fn verified(&self, ticket: &SignedTicket) -> bool {
-        self.verified.get(&ticket.payload.ticket_id) == Some(ticket)
-    }
-
-    fn remember(&mut self, ticket: &SignedTicket, now: i64) {
-        if ticket.payload.expires_at <= now || self.verified(ticket) {
-            return;
-        }
-        if self.verified.len() >= MAX_VERIFIED {
-            self.verified
-                .retain(|_, cached| cached.payload.expires_at > now);
-        }
-        if self.verified.len() >= MAX_VERIFIED
-            && let Some(expiring) = self
-                .verified
-                .iter()
-                .min_by_key(|(_, cached)| cached.payload.expires_at)
-                .map(|(id, _)| *id)
-        {
-            self.verified.remove(&expiring);
-        }
-        self.verified
-            .insert(ticket.payload.ticket_id, ticket.clone());
-    }
-
     fn check_ticket(&self, ticket: &SignedTicket, now: i64) -> Result<(), PolicyError> {
         if ticket.payload.policy_epoch > self.policy.last_sequence() {
             return Err(PolicyError::PolicyUnavailable);
@@ -327,11 +342,10 @@ impl Community {
             || (self.app_id != p.app_id && self.app_id != responder_app)
             || self.issuer_id.is_empty()
             || ticket.key_id != self.issuer_id
-            || p.app_scope != AppScope::P2SP
         {
             return Err(PolicyError::Unauthorized);
         }
-        validate_binding(p.binding.ok_or(PolicyError::Unauthorized)?)?;
+        validate_scope(p)?;
         {
             let state = self
                 .state
@@ -340,7 +354,7 @@ impl Community {
             if other_app != self.app_id && !state.linked_apps.contains(&other_app) {
                 return Err(PolicyError::Unauthorized);
             }
-            if state.verified(ticket) {
+            if state.verified.contains(ticket) {
                 *verified = true;
                 return state.check_ticket(ticket, self.clock.now()?);
             }
@@ -356,7 +370,7 @@ impl Community {
                 .map_err(|_| PolicyError::PolicyUnavailable)?;
             let now = self.clock.now()?;
             state.check_ticket(ticket, now)?;
-            if state.verified(ticket) {
+            if state.verified.contains(ticket) {
                 return Ok(());
             }
         }
@@ -369,8 +383,29 @@ impl Community {
             .map_err(|_| PolicyError::PolicyUnavailable)?;
         let now = self.clock.now()?;
         state.check_ticket(ticket, now)?;
-        state.remember(ticket, now);
+        state.verified.remember(ticket, now);
         Ok(())
+    }
+}
+
+/// A P2SP ticket names its content, an ASSIST ticket only a resource in its claims. An
+/// assisted fetch may use a relay to connect, but never for payload, so its quota is small.
+///
+/// A `DEVICE_LINK` ticket opens a general channel, which names no content. The issuer signs it
+/// only for two devices of one user. Its claims are for the host to interpret.
+fn validate_scope(p: &TicketPayload) -> Result<(), PolicyError> {
+    match p.app_scope {
+        AppScope::DEVICE_LINK if p.binding.is_none() => Ok(()),
+        AppScope::P2SP => validate_binding(p.binding.ok_or(PolicyError::Unauthorized)?),
+        AppScope::ASSIST => {
+            // This also refuses a content binding.
+            p.assist_claims()?;
+            if p.relay_quota_bytes > MAX_ASSIST_RELAY_BYTES {
+                return Err(PolicyError::Unauthorized);
+            }
+            Ok(())
+        }
+        _ => Err(PolicyError::Unauthorized),
     }
 }
 
@@ -481,20 +516,24 @@ fn denial(error: &PolicyError) -> PolicyDecision {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use bytes::Bytes;
     use ed25519_dalek::SigningKey;
     use fluxlink_proto::ProtoError;
+    use fluxlink_proto::assist::{AssistClaims, AssistKind, ResourceHash};
     use fluxlink_proto::control::{PolicyAction, PolicyRevision, PolicyTarget, RevocationEntry};
-    use fluxlink_proto::ticket::{
-        AuditTraceId, PROTOCOL_VERSION, RelayTarget, TicketFlags, TicketPayload,
-    };
+    use fluxlink_proto::ticket::{AuditTraceId, PROTOCOL_VERSION, RelayTarget, TicketFlags};
 
     use fluxlink_sock::DefaultNetworkPolicy;
+    use tokio::time::{sleep, timeout};
 
     use super::*;
     use crate::native::{NativeEndpoint, NativeError, NativeSession, SessionGuards};
     use crate::rpk::Identity;
     use crate::{ObservabilitySink, PathError, PeerConnConfig, SessionEvents};
 
+    const LIMIT: Duration = Duration::from_secs(5);
     const BINDING: ContentBinding = ContentBinding {
         content_id: ContentId {
             blake3_root_hash: [6; 32],
@@ -582,6 +621,38 @@ mod tests {
         TicketPayload {
             app_claims: vec![1, 0, 0, 0, 2],
             ..payload(now)
+        }
+    }
+
+    fn assist_payload(now: i64) -> Result<TicketPayload, ProtoError> {
+        let claims = AssistClaims {
+            kind: AssistKind::OwnDevices,
+            resource: ResourceHash::new([5; 32])?,
+        };
+        Ok(TicketPayload {
+            app_scope: AppScope::ASSIST,
+            app_claims: claims.encode().to_vec(),
+            binding: None,
+            ..payload(now)
+        })
+    }
+
+    fn link_payload(now: i64) -> TicketPayload {
+        TicketPayload {
+            app_scope: AppScope::DEVICE_LINK,
+            binding: None,
+            ..payload(now)
+        }
+    }
+
+    /// The same ticket, but it may use a relay up to `quota`.
+    fn relayed(payload: TicketPayload, quota: u64) -> TicketPayload {
+        TicketPayload {
+            relay_target: RelayTarget::Rv { rv_id: "rv".into() },
+            flags: TicketFlags::ALLOW_RELAY_DATA,
+            relay_instance: [1; 16],
+            relay_quota_bytes: quota,
+            ..payload
         }
     }
 
@@ -735,6 +806,276 @@ mod tests {
     }
 
     #[test]
+    fn assist_ticket_is_admitted_for_both_parties() -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let guard = guard();
+        guard.apply(envelope(now, 3, None, None))?;
+        for payload in [
+            assist_payload(now)?,
+            relayed(assist_payload(now)?, MAX_ASSIST_RELAY_BYTES),
+        ] {
+            let ticket = sign(TicketPayload {
+                ticket_id: TicketId([if payload.relay_quota_bytes == 0 { 1 } else { 2 }; 16]),
+                ..payload
+            });
+            for remote in [ticket.payload.initiator_pk, ticket.payload.responder_pk] {
+                assert_eq!(guard.authorize(&ticket, remote), AuthDecision::Allow);
+            }
+            assert_eq!(guard.check_ticket(&ticket), PolicyDecision::Allow);
+            assert!(matches!(
+                guard.authorize(&ticket, PeerId([5; 32])),
+                AuthDecision::Deny { .. }
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn assist_ticket_needs_its_own_scope_claims_and_a_small_relay_quota()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let guard = guard();
+        guard.apply(envelope(now, 3, None, None))?;
+        let assist = assist_payload(now)?;
+        let claims = assist.app_claims.as_slice();
+        let with_claims = |app_claims: Vec<u8>| -> Result<_, ProtoError> {
+            Ok(TicketPayload {
+                app_claims,
+                ..assist_payload(now)?
+            })
+        };
+        let (version, rest) = claims.split_first().ok_or("empty claims")?;
+        let (_, resource) = rest.split_first().ok_or("short claims")?;
+        let community = [&[*version, 2][..], resource].concat();
+        let no_resource = [&[*version, 1][..], &[0; 32]].concat();
+        let short = claims.split_last().ok_or("empty claims")?.1.to_vec();
+        let long = [claims, &[0]].concat();
+        for (case, refused) in [
+            (
+                "names content",
+                TicketPayload {
+                    binding: Some(BINDING),
+                    ..assist_payload(now)?
+                },
+            ),
+            (
+                "P2SP without content",
+                TicketPayload {
+                    app_scope: AppScope::P2SP,
+                    app_claims: Vec::new(),
+                    ..assist_payload(now)?
+                },
+            ),
+            (
+                "P2SP with the claims of ASSIST",
+                TicketPayload {
+                    app_scope: AppScope::P2SP,
+                    binding: Some(BINDING),
+                    ..assist_payload(now)?
+                },
+            ),
+            (
+                "claims of ASSIST in another scope",
+                TicketPayload {
+                    app_scope: AppScope::MESH,
+                    ..assist_payload(now)?
+                },
+            ),
+            ("no claims", with_claims(Vec::new())?),
+            ("claims of a linked app", with_claims(vec![1, 0, 0, 0, 2])?),
+            ("reserved kind", with_claims(community)?),
+            ("no resource", with_claims(no_resource)?),
+            ("short claims", with_claims(short)?),
+            ("long claims", with_claims(long)?),
+            (
+                "relay quota for payload",
+                relayed(
+                    assist_payload(now)?,
+                    MAX_ASSIST_RELAY_BYTES.saturating_add(1),
+                ),
+            ),
+        ] {
+            let ticket = sign(refused);
+            let remote = ticket.payload.initiator_pk;
+            assert!(
+                matches!(guard.authorize(&ticket, remote), AuthDecision::Deny { .. }),
+                "{case}"
+            );
+            assert!(
+                matches!(guard.check_ticket(&ticket), PolicyDecision::Deny { .. }),
+                "{case}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn device_link_ticket_is_admitted_whatever_its_claims_and_relay_quota()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let guard = guard();
+        guard.apply(envelope(now, 3, None, None))?;
+        for payload in [
+            link_payload(now),
+            TicketPayload {
+                app_claims: vec![0xFF; 256],
+                ..link_payload(now)
+            },
+            relayed(link_payload(now), 1 << 30),
+        ] {
+            let ticket = sign(payload);
+            for remote in [ticket.payload.initiator_pk, ticket.payload.responder_pk] {
+                assert_eq!(guard.authorize(&ticket, remote), AuthDecision::Allow);
+            }
+            assert_eq!(guard.check_ticket(&ticket), PolicyDecision::Allow);
+            assert!(matches!(
+                guard.authorize(&ticket, PeerId([5; 32])),
+                AuthDecision::Deny { .. }
+            ));
+        }
+        let bound = sign(TicketPayload {
+            binding: Some(BINDING),
+            ..link_payload(now)
+        });
+        assert!(matches!(
+            guard.authorize(&bound, bound.payload.initiator_pk),
+            AuthDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            guard.check_ticket(&bound),
+            PolicyDecision::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn own_device_ticket_of_another_app_is_refused_even_if_linked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        let foreign = guard_of(2);
+        foreign.apply(envelope(now, 3, None, None))?;
+        foreign.accept_linked_apps([1]);
+        for payload in [assist_payload(now)?, link_payload(now)] {
+            let ticket = sign(payload);
+            let scope = ticket.payload.app_scope;
+            for remote in [ticket.payload.initiator_pk, ticket.payload.responder_pk] {
+                assert!(
+                    matches!(
+                        foreign.authorize(&ticket, remote),
+                        AuthDecision::Deny { .. }
+                    ),
+                    "{scope:?}"
+                );
+            }
+            assert!(
+                matches!(foreign.check_ticket(&ticket), PolicyDecision::Deny { .. }),
+                "{scope:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Two devices of app 1, each with a guard of its own, and a ticket of theirs.
+    struct Devices {
+        client: (NativeEndpoint, Arc<CommunityGuard>),
+        server: NativeEndpoint,
+        ticket: SignedTicket,
+    }
+
+    impl Devices {
+        fn new(payload: TicketPayload) -> Result<Self, Box<dyn std::error::Error>> {
+            let [near, far] = [Arc::new(guard()), Arc::new(guard())];
+            for guard in [&near, &far] {
+                guard.apply(envelope(payload.issued_at, 3, None, None))?;
+            }
+            let (client, initiator_pk) = endpoint(1, &near)?;
+            let (server, responder_pk) = endpoint(2, &far)?;
+            let ticket = sign(TicketPayload {
+                initiator_pk,
+                responder_pk,
+                ..payload
+            });
+            Ok(Self {
+                client: (client, near),
+                server,
+                ticket,
+            })
+        }
+
+        async fn connect(&self) -> Result<[NativeSession; 2], Box<dyn std::error::Error>> {
+            let (client, _) = &self.client;
+            let responder = self.ticket.payload.responder_pk;
+            let address = self.server.local_addr()?;
+            let connecting = async {
+                tokio::try_join!(
+                    client.connect(address, responder, self.ticket.clone()),
+                    self.server.accept()
+                )
+            };
+            Ok(Box::pin(timeout(LIMIT, connecting)).await??.into())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_link_carries_host_data_in_several_sessions_of_one_ticket()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let devices = Devices::new(link_payload(unix_time()?))?;
+        let sessions = [devices.connect().await?, devices.connect().await?];
+        for [near, far] in &sessions {
+            for (from, to) in [(near, far), (far, near)] {
+                let mut asking = from.open_bi().await?;
+                asking.write_all(b"request").await?;
+                asking.finish()?;
+                let mut answering = timeout(LIMIT, to.accept_bi()).await??;
+                let request = timeout(LIMIT, answering.read_to_end(64)).await??;
+                assert_eq!(request, b"request");
+                answering.write_all(b"reply").await?;
+                answering.finish()?;
+                let reply = timeout(LIMIT, asking.read_to_end(64)).await??;
+                assert_eq!(reply, b"reply");
+                from.send_datagram(Bytes::from_static(b"datagram"))?;
+                let datagram = timeout(LIMIT, to.read_datagram()).await??;
+                assert_eq!(datagram.as_ref(), b"datagram");
+                // Nothing here is claimed or has a receipt.
+                assert!(from.content().is_err() && from.assist().is_err());
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_live_revocation_ends_the_sessions_of_own_devices()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let now = unix_time()?;
+        for payload in [assist_payload(now)?, link_payload(now)] {
+            for target in [
+                PolicyTarget::Ticket(payload.ticket_id),
+                PolicyTarget::Peer(Identity::from_seed([1; 32])?.peer_id()),
+                PolicyTarget::Peer(Identity::from_seed([2; 32])?.peer_id()),
+                PolicyTarget::AppId(payload.app_id),
+                PolicyTarget::SigningKeyId("issuer".into()),
+                PolicyTarget::GlobalKillSwitch,
+            ] {
+                let case = format!("{:?}, {target:?}", payload.app_scope);
+                let devices = Devices::new(payload.clone())?;
+                let [near, far] = devices.connect().await?;
+                near.ticket()?;
+                // Only this side learns of the revocation. The other one sees the session end.
+                let (_, guard) = &devices.client;
+                guard.apply(envelope(unix_time()?, 4, Some(3), Some(target)))?;
+                assert!(is_refused(&near), "{case}");
+                let ending = async {
+                    while far.ticket().is_ok() {
+                        sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                timeout(LIMIT, ending).await.map_err(|_| case)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pinned_keys_claims_identity_and_epoch_gate_both_checks()
     -> Result<(), Box<dyn std::error::Error>> {
         let guard = guard();
@@ -783,7 +1124,8 @@ mod tests {
                 ..payload(now)
             }),
             sign(TicketPayload {
-                app_scope: AppScope::DEVICE_LINK,
+                app_scope: AppScope::MESH,
+                binding: None,
                 ..payload(now)
             }),
             sign(TicketPayload {
@@ -1187,34 +1529,78 @@ mod tests {
         Ok(())
     }
 
+    fn numbered(now: i64, number: u32) -> TicketPayload {
+        let mut id = [0; 16];
+        if let Some(head) = id.first_chunk_mut() {
+            *head = number.to_be_bytes();
+        }
+        TicketPayload {
+            ticket_id: TicketId(id),
+            ..payload(now)
+        }
+    }
+
     #[test]
-    fn verified_cache_evicts_expiring_entries_instead_of_refusing_inserts()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let guard = guard();
+    fn every_live_ticket_of_a_busy_host_is_verified_once() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut guard = guard();
         let now = unix_time()?;
         guard.apply(envelope(now, 3, None, None))?;
-        let id = |offset: u16| {
-            let mut id = [0; 16];
-            id[0..2].copy_from_slice(&offset.to_be_bytes());
-            TicketId(id)
-        };
-        let signed = |offset: u16| {
-            sign(TicketPayload {
-                ticket_id: id(offset),
-                expires_at: now.saturating_add(20).saturating_add(i64::from(offset)),
-                ..payload(now)
-            })
-        };
-        for offset in 1..=(MAX_VERIFIED.saturating_add(8)) {
-            let offset = u16::try_from(offset)?;
-            let ticket = signed(offset);
-            guard.0.ticket(&ticket, &mut false)?;
+        let tickets: Vec<_> = (0..2000)
+            .map(|number| sign(numbered(now, number)))
+            .collect();
+        for ticket in &tickets {
+            assert_eq!(guard.check_ticket(ticket), PolicyDecision::Allow);
         }
-        let state = guard.0.state.read().map_err(|_| "policy lock poisoned")?;
-        assert_eq!(state.verified.len(), MAX_VERIFIED);
-        assert!(!state.verified.contains_key(&id(1)));
-        let newest = u16::try_from(MAX_VERIFIED.saturating_add(8))?;
-        assert!(state.verified.contains_key(&id(newest)));
+        // From here on no signature of the issuer passes, so a second check would refuse.
+        let community = Arc::get_mut(&mut guard.0).ok_or("the guard is shared")?;
+        community.issuer = governance().verifying_key();
+        for _ in 0..3 {
+            for ticket in &tickets {
+                assert_eq!(guard.check_ticket(ticket), PolicyDecision::Allow);
+            }
+        }
+        assert!(matches!(
+            guard.check_ticket(&sign(numbered(now, 2000))),
+            PolicyDecision::Deny { .. }
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn verified_tickets_leave_when_they_expire_or_the_oldest_make_room()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Nothing here checks the signature.
+        let ticket = |number, expires_at| SignedTicket {
+            key_id: "issuer".into(),
+            payload: TicketPayload {
+                expires_at,
+                ..numbered(0, number)
+            },
+            signature: [0; 64],
+        };
+        let limit = u32::try_from(MAX_VERIFIED)?;
+        let mut verified = VerifiedTickets::default();
+        for number in 0..limit {
+            verified.remember(&ticket(number, 100), 0);
+        }
+        assert!(verified.contains(&ticket(0, 100)));
+        verified.remember(&ticket(limit, 200), 0);
+        assert_eq!(verified.tickets.len(), MAX_VERIFIED);
+        assert!(!verified.contains(&ticket(0, 100)));
+        for kept in [ticket(1, 100), ticket(limit, 200)] {
+            assert!(verified.contains(&kept));
+        }
+        // Another ticket with a known ID takes the place of the first one.
+        verified.remember(&ticket(limit, 300), 0);
+        assert!(!verified.contains(&ticket(limit, 200)));
+        assert_eq!(verified.order.len(), verified.tickets.len());
+        // All but that one have expired.
+        verified.remember(&ticket(0, 300), 100);
+        assert_eq!((verified.tickets.len(), verified.order.len()), (2, 2));
+        for kept in [ticket(limit, 300), ticket(0, 300)] {
+            assert!(verified.contains(&kept));
+        }
         Ok(())
     }
 }

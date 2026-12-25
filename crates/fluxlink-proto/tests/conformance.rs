@@ -2,9 +2,12 @@
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use fluxlink_proto::admission::{ReceiptEvidence, SignedReceipt};
+use fluxlink_proto::assist::{FetchRequest, MAX_FETCH_REQUEST_BYTES, Refusal};
+use fluxlink_proto::blocks::{BlockLayout, ChainValue, merge_root};
 use fluxlink_proto::control::{ContentId, PolicyEnvelope, PolicyRevision};
+use fluxlink_proto::registry::{AppScope, StreamKind};
 use fluxlink_proto::revocation::{PolicyError, PolicyState};
-use fluxlink_proto::ticket::SignedTicket;
+use fluxlink_proto::ticket::{SignedTicket, TicketPayload};
 use fluxlink_proto::{AppErrorCode, ProtoError};
 
 #[path = "conformance/cases.rs"]
@@ -63,6 +66,13 @@ fn content_id_vectors_match_the_codec() -> Result<(), Failure> {
     Ok(())
 }
 
+/// An endpoint reads the claims according to the scope. A relay reads none.
+fn refused_claims(payload: &TicketPayload) -> Option<&'static str> {
+    let refused = payload.responder_app_id().is_err()
+        || (payload.app_scope == AppScope::ASSIST && payload.assist_claims().is_err());
+    refused.then_some("claims")
+}
+
 #[test]
 fn ticket_vectors_match_the_codec() -> Result<(), Failure> {
     for case in vectors("ticket.txt")? {
@@ -70,13 +80,8 @@ fn ticket_vectors_match_the_codec() -> Result<(), Failure> {
             verdict(&case, Some("decode"))?;
             continue;
         };
-        let refused_at = refusal(&ticket.verify_key_bytes(&verify_key(&case)?)).or_else(|| {
-            ticket
-                .payload
-                .responder_app_id()
-                .is_err()
-                .then_some("claims")
-        });
+        let refused_at = refusal(&ticket.verify_key_bytes(&verify_key(&case)?))
+            .or_else(|| refused_claims(&ticket.payload));
         if verdict(&case, refused_at)? {
             assert_eq!(cases::ticket_case(case.name(), &ticket)?, case);
         }
@@ -207,6 +212,64 @@ fn registration_vectors_match_the_signed_text() -> Result<(), Failure> {
         };
         verdict(&case, refused_at)?;
     }
+    Ok(())
+}
+
+#[test]
+fn fetch_request_vectors_match_the_codec() -> Result<(), Failure> {
+    let mut longest = 0;
+    for case in vectors("fetch-request.txt")? {
+        let stream = bytes(&case)?;
+        let request = match stream.split_first() {
+            Some((kind, request)) if StreamKind::from_u8(*kind) == Some(StreamKind::Fetch) => {
+                request
+            }
+            _ => {
+                verdict(&case, Some("kind"))?;
+                continue;
+            }
+        };
+        let decoded = FetchRequest::decode(request);
+        if verdict(&case, decoded.is_err().then_some("request"))? {
+            assert_eq!(cases::assist::request_case(case.name(), &decoded?)?, case);
+            longest = longest.max(request.len());
+        }
+    }
+    assert_eq!(longest, MAX_FETCH_REQUEST_BYTES);
+    Ok(())
+}
+
+#[test]
+fn fetch_refusal_vectors_match_the_codec() -> Result<(), Failure> {
+    for case in vectors("fetch-refusal.txt")? {
+        let decoded = Refusal::decode(&bytes(&case)?);
+        if verdict(&case, decoded.is_err().then_some("response"))? {
+            assert_eq!(cases::assist::refusal_case(case.name(), decoded?), case);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn file_block_vectors_merge_into_the_hash_of_the_file() -> Result<(), Failure> {
+    let mut merged = 0;
+    for case in vectors("file-blocks.txt")? {
+        let total_bytes = field(&case, "total_bytes")?.parse()?;
+        let layout = BlockLayout::new(total_bytes)?;
+        let Some(root) = case.get("root_hash") else {
+            assert_eq!(cases::assist::layout_case(case.name(), total_bytes)?, case);
+            continue;
+        };
+        assert_eq!(cases::assist::hashed_case(case.name(), total_bytes)?, case);
+        let mut values = Vec::new();
+        for block in 0..layout.count() {
+            let value = unhex(field(&case, &format!("chain_{block}"))?)?;
+            values.push(ChainValue::new(value.as_slice().try_into()?));
+        }
+        assert_eq!(merge_root(&layout, &values)?.as_slice(), unhex(root)?);
+        merged += 1;
+    }
+    assert_eq!(merged, 5, "cases with chain values");
     Ok(())
 }
 

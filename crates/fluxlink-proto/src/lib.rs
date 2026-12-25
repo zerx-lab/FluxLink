@@ -6,6 +6,8 @@
 //! - Zero I/O, zero `unsafe`, zero panics on untrusted inputs.
 
 pub mod admission;
+pub mod assist;
+pub mod blocks;
 mod codec;
 pub mod control;
 pub mod error;

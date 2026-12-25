@@ -95,9 +95,9 @@ flowchart TB
 | [`docs/06-roadmap-and-decisions.md`](docs/06-roadmap-and-decisions.md) | Phase 0–7 实施计划与量化门禁（含多协议扩展与开放社区生态）、已定案 ADR（D1–D5、D12–D13）与待拍板项（D6–D11）、多协议与跨协议互助收益校准及未来组网演进基线 |
 | [`docs/07-community-governance-and-protocol-extensibility.md`](docs/07-community-governance-and-protocol-extensibility.md) | **P2P 社区四层边界、多协议 `ResourceKey` 扩展模型、跨协议互助规范、五大可管可查资产台账、三道内容可控技术闭环、核心库治理/审计原语** |
 | [`docs/08-relay-coordinated-traversal.md`](docs/08-relay-coordinated-traversal.md) | **经中继协调的困难 NAT 打洞：宿主接口、协议、安全约束与资源上限** |
-| [`docs/09-verified-multi-source-download.md`](docs/09-verified-multi-source-download.md) | **可校验的多来源下载与代取（设计稿）：校验依据、代取协议、调度、FluxCloud 改动与实施顺序** |
-| [`docs/10-protocol-specification.md`](docs/10-protocol-specification.md) | **协议规范：票据授权、编号登记、消息字节格式、未知值处理、上限、版本与变更流程、未决问题** |
-| [`docs/11-host-integration.md`](docs/11-host-integration.md) | **宿主接入规范：接入步骤、带编号的要求与强制方、控制面接口、验收清单、违规后果** |
+| [`docs/09-verified-multi-source-download.md`](docs/09-verified-multi-source-download.md) | **可校验的多来源下载与代取（自己的设备互相代取已实现，其余为设计稿）：校验依据、代取协议、调度、FluxCloud 改动与实施顺序** |
+| [`docs/10-protocol-specification.md`](docs/10-protocol-specification.md) | **协议规范：票据授权、自己的设备之间的通用通道、编号登记、消息字节格式、未知值处理、上限、版本与变更流程、未决问题** |
+| [`docs/11-host-integration.md`](docs/11-host-integration.md) | **宿主接入规范：接入步骤、带编号的要求与强制方、代取的网址规则与资源哈希、控制面接口、验收清单、违规后果** |
 | [`docs/12-acceleration-eligibility.md`](docs/12-acceleration-eligibility.md) | **加速资格：贡献或会员的规则、怎样确认共享是真的、协议与 FluxCloud 的分工、启用步骤** |
 | [`conformance/`](conformance/README.md) | 一致性向量：其他软件用来核对编码、解码与拒绝行为的字节样例 |
 
@@ -105,9 +105,11 @@ flowchart TB
 
 ## 状态说明
 
-工作区包含七个 crate。`fluxlink_path::native::NativeEndpoint` 在宿主提供的 UDP socket 上建立双向 Ed25519 RPK 认证的 QUIC 连接，协商应用协议 `fluxlink/2`。宿主通过 `SessionGuards` 注入网络许可、验票与治理策略。P2SP 会话只经 `NativeSession::content` 交换票据绑定的内容；其他范围可以使用通用的双向流和有容量上限的 DATAGRAM。双方已有同一张中继票时，可各自调用 `fluxlink_path::relay_control::join`，由中继转发端到端加密的 QUIC 数据。
+工作区包含七个 crate。`fluxlink_path::native::NativeEndpoint` 在宿主提供的 UDP socket 上建立双向 Ed25519 RPK 认证的 QUIC 连接，协商应用协议 `fluxlink/2`。宿主通过 `SessionGuards` 注入网络许可、验票与治理策略。协议负责打洞和提供经过认证、加密的通道，上面传什么由宿主决定：同一账号的设备之间的 `DEVICE_LINK` 会话可以使用通用的双向流和有容量上限的 DATAGRAM。内容会话与代取会话是受审计的特例：`P2SP` 会话只经 `NativeSession::content` 交换票据绑定的内容，`ASSIST` 会话只经 `NativeSession::assist` 代取票据写明的资源。双方已有同一张中继票时，可各自调用 `fluxlink_path::relay_control::join`，由中继转发端到端加密的 QUIC 数据。
 
 `fluxlink_xfer::FileSeed` 从宿主打开的文件核验可信根并建立索引。上传端用 `Exchange::serve` 服务一个区间。下载端用 `DownloadTask::begin_range` 取得租约，经 `Exchange::fetch` 收取响应，在宿主串行写入端调用 `PeerResponse::commit` 验证证明并提交。全部区间完成后调用 `publish` 做终验和同目录原子发布。真实回环用例见 `crates/fluxlink-lab/tests/direct_ranges.rs` 和 `crates/fluxlink-lab/tests/rv_transport.rs`。
+
+**自己的设备互相代取。** 同一账号的其他设备各自访问原始来源，把取得的数据经直接连接交给请求方。`fluxlink_xfer::assist` 负责传输，`planner` 决定向谁要哪一段，`lanes` 决定对来源开几路连接。设备、连接和上传的数量跟随实测带宽，没有固定的小上限。库不解析网址，也不发 HTTP 请求，这些由宿主实现，要求见 [11 第 3.12 节](docs/11-host-integration.md)。社区成员之间的代取还没有规范，端点一律拒绝。
 
 ### 会话连续性、穿透与兜底
 

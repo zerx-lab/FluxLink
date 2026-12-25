@@ -9,8 +9,8 @@
 //! them, to continue a live session on a fresh ticket and to find a direct path. A receiver
 //! discards messages of a kind that it does not know.
 //!
-//! A P2SP session carries only [`Content`], where every stream starts with a type byte. The
-//! general streams and datagrams belong to the other scopes.
+//! A P2SP session carries only [`Content`] and an ASSIST session only [`Assist`], where every
+//! stream starts with a type byte. The general streams and datagrams belong to the other scopes.
 
 use std::fmt;
 use std::future::poll_fn;
@@ -46,6 +46,7 @@ use crate::{
     build_transport_config, configure_congestion, rpk_sni_for_peer,
 };
 
+mod assist;
 mod content;
 mod coordinate;
 mod punch;
@@ -54,32 +55,44 @@ mod session;
 pub(crate) mod socket;
 mod traverse;
 mod upgrade;
+mod windows;
 
 use punch::Inbound;
 pub(crate) use punch::{canonical, reachable};
 
+pub use assist::Assist;
 pub use content::{Content, Fault, Totals};
 pub use coordinate::TraversalState;
 pub use renewal::RenewalMessage;
-pub use session::{NativeSession, NativeStream, PacketCount, SessionCheck, SessionTicket};
+pub use session::{
+    LinkStats, NativeSession, NativeStream, PacketCount, SessionCheck, SessionEnd, SessionTicket,
+};
 pub use traverse::{
     ExternalPorts, MAX_TRAVERSAL_SOCKETS, MAX_TRAVERSAL_TARGETS, Pairing, Traversal, TraversalPlan,
 };
+pub use windows::{MIN_SEND_WINDOW, WindowBudget};
 
 // Datagrams noq holds per unaccepted attempt, and for all of them together. Such an
 // attempt can wait indefinitely, and its sender is not authenticated. This leaves room
 // for a multi-packet ClientHello and for every slot of the accept queue.
 const INCOMING_BUFFER: u64 = 16 * 1024;
 const INCOMING_BUFFER_TOTAL: u64 = 1024 * 1024;
-const BUSINESS_STREAMS: u32 = 32;
+/// Abuse protection: the state that a peer can make this side keep for streams it has opened.
+/// It does not limit throughput, because one stream can use the whole window of the connection.
+const BUSINESS_STREAMS: u32 = 256;
 /// A request and an answer for a renewal, and one signal of the traversal. None of them has to
 /// wait for another one to be read.
 const CONTROL_STREAMS: u32 = 3;
-const BUSINESS_WINDOW: u32 = 16 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLICY_INTERVAL: Duration = Duration::from_millis(50);
 /// The experimental numbers of [`AppScope`]. The host's authorizer decides about them.
 const EXPERIMENTAL_SCOPES: RangeInclusive<u16> = 0xFF00..=0xFFFE;
+
+/// Whether a session of this scope is one transfer: it settles exactly one receipt, and its
+/// match cannot be used again.
+fn is_transfer(scope: AppScope) -> bool {
+    scope == AppScope::P2SP || scope == AppScope::ASSIST
+}
 
 type StreamPair = (SendStream, RecvStream);
 
@@ -128,8 +141,8 @@ pub struct SessionGuards {
     pub authorizer: Arc<dyn SessionAuthorizer>,
     pub min_policy_epoch: u64,
     /// Lifecycle events, transfer receipts and claimed matches, shared by all endpoints of
-    /// this node identity. `None` disables them at no cost, but refuses every P2SP ticket: its
-    /// receipt needs a sink.
+    /// this node identity. `None` disables them at no cost, but refuses every P2SP and ASSIST
+    /// ticket: its receipt needs a sink.
     pub events: Option<Arc<SessionEvents>>,
 }
 
@@ -176,7 +189,7 @@ impl SessionGuards {
         auth.admit(unix_time()?, self.policy.as_ref())
             .map_err(NativeError::from)
             .inspect_err(|error| self.rejected(keys, error))?;
-        if self.events.is_none() && auth.payload().app_scope == AppScope::P2SP {
+        if self.events.is_none() && is_transfer(scope) {
             return Err(NativeError::EventSinkRequired);
         }
         Ok(auth)
@@ -195,7 +208,7 @@ impl SessionGuards {
         let auth = self.authorize(route, ticket, peers, version)?;
         let payload = auth.payload();
         if let Some(events) = &self.events
-            && payload.app_scope == AppScope::P2SP
+            && is_transfer(payload.app_scope)
         {
             events.require_unclaimed(payload.audit_trace_id)?;
         }
@@ -300,13 +313,13 @@ pub enum NativeError {
     PunchTimeout,
     #[error("unexpected QUIC quarantine message or identity")]
     Quarantine,
-    #[error("a P2SP session carries only content, not general streams or datagrams")]
+    #[error("a P2SP or ASSIST session carries only its transfer, not general streams or datagrams")]
     ContentOnly,
     #[error("the match of this ticket has already had its transfer")]
     ContentClaimed,
     #[error("cannot record another claimed match until earlier ones expire")]
     ClaimLedgerFull,
-    #[error("a P2SP ticket requires an event sink for the transfer receipt")]
+    #[error("a P2SP or ASSIST ticket requires an event sink for the transfer receipt")]
     EventSinkRequired,
     #[error("stream exceeded the receive limit")]
     TooLong,
@@ -419,7 +432,7 @@ fn quarantine_transport(
         .max_concurrent_bidi_streams(VarInt::from(u8::from(server)))
         .max_concurrent_uni_streams(VarInt::from_u32(0))
         .receive_window(VarInt::from_u32(16 * 1024 + 1))
-        .stream_receive_window(VarInt::from_u32(4 * 1024 * 1024));
+        .stream_receive_window(VarInt::from_u32(windows::STREAM_WINDOW));
     if route == ConnectionPath::UdpRelay {
         // For a direct path later. The socket blocks it until the session is authorized,
         // and keeps the relay path at its first MTU.
@@ -800,14 +813,26 @@ impl NativeEndpoint {
                 Ok(peer)
             })
             .inspect_err(|error| close_denied(&connection, error))?;
-        Ok(NativeSession::new(
+        Ok(self.session(connection, peer, None))
+    }
+
+    /// `connection` has passed [`Self::upgrade`].
+    fn session(
+        &self,
+        connection: Connection,
+        peer: PeerConn,
+        first: Option<StreamPair>,
+    ) -> NativeSession {
+        let session = NativeSession::new(
             &self.endpoint,
             connection,
             peer,
             Arc::clone(&self.guards),
             self.relay.clone(),
-            None,
-        ))
+            first,
+        );
+        windows::follow(&session.live, &self.config.windows);
+        session
     }
 
     /// Wait for one inbound attempt. The handshake and ticket timers start after it arrives.
@@ -912,14 +937,7 @@ impl NativeEndpoint {
         // Cancellation also drops the sole connection and every temporary stream handle;
         // noq closes when its last handle goes away. No detached admission tasks exist.
         match bounded(deadline, NativeError::AuthorizationTimeout, exchange).await {
-            Ok((peer, first)) => Ok(NativeSession::new(
-                &self.endpoint,
-                connection,
-                peer,
-                Arc::clone(&self.guards),
-                self.relay.clone(),
-                Some(first),
-            )),
+            Ok((peer, first)) => Ok(self.session(connection, peer, Some(first))),
             Err(error) => {
                 close_denied(&connection, &error);
                 if let Some(keys) = accepted {
@@ -987,7 +1005,8 @@ impl NativeEndpoint {
         if connection.stats().frame_rx.datagram != 0 {
             return Err(NativeError::Quarantine);
         }
-        connection.set_receive_window(VarInt::from_u32(BUSINESS_WINDOW));
+        connection.set_receive_window(VarInt::from_u32(windows::BASE_WINDOW));
+        connection.set_send_window(MIN_SEND_WINDOW);
         connection.set_max_concurrent_bi_streams(VarInt::from_u32(BUSINESS_STREAMS));
         connection.set_max_concurrent_uni_streams(VarInt::from_u32(CONTROL_STREAMS));
         Ok(())
@@ -1128,7 +1147,8 @@ mod tests {
 
     use ed25519_dalek::SigningKey;
     use fluxlink_proto::AppErrorCode;
-    use fluxlink_proto::control::ContentId;
+    use fluxlink_proto::assist::{AssistClaims, AssistKind, ResourceHash};
+    use fluxlink_proto::control::{ContentId, ObservabilityEvent, TransferReceipt};
     use fluxlink_proto::registry::AppScope;
     use fluxlink_proto::ticket::{
         AuditTraceId, ContentBinding, PROTOCOL_VERSION, PeerId, RelayTarget, SignedTicket,
@@ -1144,10 +1164,18 @@ mod tests {
     };
     use crate::rpk::Identity;
     use crate::{
-        AuthDecision, ConnectionPath, PathError, PeerConnConfig, PeerPair, PolicyDecision,
-        PolicyGuard, ProtocolVersion, SessionAuthorizer, build_endpoint_config,
-        build_transport_config, rpk_sni_for_peer,
+        AuthDecision, ConnectionPath, ObservabilitySink, PathError, PeerConnConfig, PeerPair,
+        PolicyDecision, PolicyGuard, ProtocolVersion, SessionAuthorizer, SessionEvents,
+        build_endpoint_config, build_transport_config, rpk_sni_for_peer,
     };
+
+    struct Silent;
+
+    impl ObservabilitySink for Silent {
+        fn emit(&self, _: &ObservabilityEvent) {}
+
+        fn emit_receipt(&self, _: &TransferReceipt) {}
+    }
 
     /// Allows everything until it is revoked.
     #[derive(Default)]
@@ -1228,6 +1256,46 @@ mod tests {
             },
             &SigningKey::from_bytes(&[9; 32]),
         ))
+    }
+
+    #[test]
+    fn an_assist_ticket_needs_an_event_sink_and_an_unclaimed_match()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let initiator = Identity::from_seed([1; 32])?.peer_id();
+        let responder = Identity::from_seed([2; 32])?.peer_id();
+        let mut payload = ticket(initiator, responder)?.payload;
+        payload.app_scope = AppScope::ASSIST;
+        payload.binding = None;
+        payload.app_claims = AssistClaims {
+            kind: AssistKind::OwnDevices,
+            resource: ResourceHash::new([5; 32])?,
+        }
+        .encode()
+        .to_vec();
+        let (trace, expires_at) = (payload.audit_trace_id, payload.expires_at);
+        let signed =
+            SignedTicket::sign("issuer".into(), payload, &SigningKey::from_bytes(&[9; 32]));
+        let peers = PeerPair {
+            initiator,
+            responder,
+            remote: responder,
+        };
+        let version = ProtocolVersion::negotiate(&[PROTOCOL_VERSION], PROTOCOL_VERSION)?;
+        let admit = |guards: &SessionGuards| {
+            guards.authorize_session(ConnectionPath::Direct, signed.clone(), peers, version)
+        };
+
+        let mut guards = allow_all();
+        assert!(matches!(
+            admit(&guards),
+            Err(NativeError::EventSinkRequired)
+        ));
+        let events = Arc::new(SessionEvents::new(Arc::new(Silent)));
+        guards.events = Some(Arc::clone(&events));
+        admit(&guards)?;
+        events.claim(trace, expires_at)?;
+        assert!(matches!(admit(&guards), Err(NativeError::ContentClaimed)));
+        Ok(())
     }
 
     // A relay responder already holds a ticket, so its authorization can end during admission.

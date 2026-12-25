@@ -11,7 +11,9 @@ use std::io;
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::pin::Pin;
-use std::task::Poll;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use bao_tree::io::sync::Outboard;
@@ -21,7 +23,7 @@ use fluxlink_proto::ticket::PeerId;
 use tokio::time::sleep;
 
 use crate::availability::Availability;
-use crate::stream::{PeerResponse, StreamError, download_slot};
+use crate::stream::{DownloadShare, Downloader, PeerResponse, StreamError};
 use crate::{
     CHUNK_GROUP_SIZE_BYTES, CommittedRange, DownloadTask, MAX_RANGE_GROUPS, RangeLease,
     RangeRequest, XferError,
@@ -31,11 +33,12 @@ mod link;
 mod plan;
 
 pub use link::Exchange;
-use plan::{Gaps, MAX_PEERS, MAX_PIPELINE, Remaining, Source, Straggler, Supply, stragglers};
+use plan::{Crowd, Gaps, MAX_PEERS, Remaining, Source, Straggler, Supply, stragglers};
 
 const POLICY_POLL: Duration = Duration::from_millis(50);
-/// Each open origin request holds up to one full range in memory.
-const MAX_ORIGIN_REQUESTS: usize = 16;
+/// Protects the origin from a flood of connections, and memory: each open request holds up to
+/// one full range, so all of them hold 256 MiB at most.
+const MAX_ORIGIN_REQUESTS: usize = 64;
 
 /// Distinct slots prefer disjoint origin partitions. They are a preference, never
 /// an exclusive reservation: a missing or slow peer does not strand its partition.
@@ -44,15 +47,17 @@ pub struct Options {
     pub slot: u16,
     pub participants: u16,
     pub groups_per_request: u32,
-    /// Origin requests open at once, from 1 to 16. Every request waits for its first byte, so
+    /// Origin requests open at once, from 1 to 64. Every request waits for its first byte, so
     /// a single one leaves the downlink idle between ranges. Those after the first stay within
     /// this participant's partition. Use 1 for an origin that serves one request at a time.
+    /// [`Swarm::set_origin_requests`] changes it later.
     pub origin_requests: usize,
     /// When all remaining work is in flight, allow the origin or an idle faster peer to
     /// race a peer request that has been open this long.
     pub hedge_after: Duration,
-    /// Bytes per second that the host wants from peers. It limits the task to as many
-    /// peers as this rate needs, from 8 to 16. `None` always allows 16.
+    /// Bytes per second that the host wants from peers, and no more than its downlink can
+    /// carry. The task accepts as many peers as this rate needs. With `None`, it accepts more
+    /// for as long as more peers deliver more. See [`Swarm::peer_limit`].
     pub downlink_target: Option<NonZeroU64>,
 }
 
@@ -140,7 +145,73 @@ struct Flight<'s> {
     behind: bool,
     // `Swarm::paused` when this request became due.
     paused: Duration,
-    response: Pin<Box<dyn Future<Output = (Duration, Response<'s>)> + Send + 's>>,
+    response: Woken<'s, (Duration, Response<'s>)>,
+}
+
+/// A future that is polled only after it was woken. A task may have hundreds of requests open,
+/// and a packet for one of them must not cost a poll of all.
+struct Woken<'s, T> {
+    future: Pin<Box<dyn Future<Output = T> + Send + 's>>,
+    signal: Arc<Signal>,
+    waker: Waker,
+}
+
+struct Signal {
+    woken: AtomicBool,
+    /// Who polled last, until woken.
+    task: Mutex<Option<Waker>>,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.woken.store(true, Ordering::Release);
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = task {
+            task.wake();
+        }
+    }
+}
+
+impl<'s, T> Woken<'s, T> {
+    fn new(future: impl Future<Output = T> + Send + 's) -> Self {
+        let signal = Arc::new(Signal {
+            woken: AtomicBool::new(true),
+            task: Mutex::new(None),
+        });
+        Self {
+            future: Box::pin(future),
+            waker: Waker::from(Arc::clone(&signal)),
+            signal,
+        }
+    }
+
+    fn poll(&mut self, cx: &mut Context<'_>) -> Poll<T> {
+        // Register before the check. A wake in between then reaches the current task.
+        {
+            let mut task = self
+                .signal
+                .task
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if !task.as_ref().is_some_and(|task| task.will_wake(cx.waker())) {
+                *task = Some(cx.waker().clone());
+            }
+        }
+        if !self.signal.woken.swap(false, Ordering::Acquire) {
+            return Poll::Pending;
+        }
+        self.future
+            .as_mut()
+            .poll(&mut Context::from_waker(&self.waker))
+    }
 }
 
 impl Flight<'_> {
@@ -154,8 +225,10 @@ impl Flight<'_> {
     }
 }
 
-/// Up to [`Options::origin_requests`] at the origin, and up to four per peer once its rate
-/// is known. Peer offers are hints, not permission to upload; only responses under the
+/// Up to [`Options::origin_requests`] at the origin, and at each peer of a known rate as many
+/// as fill the path to it. All replies of peers share the memory of
+/// [`set_download_budget`](crate::stream::set_download_budget) with the other tasks of the
+/// process. Peer offers are hints, not permission to upload; only responses under the
 /// exact ticket can commit.
 pub struct Swarm<'s, 'guard> {
     task: &'s mut DownloadTask<'guard>,
@@ -164,6 +237,8 @@ pub struct Swarm<'s, 'guard> {
     peers: BTreeMap<PeerId, Source<'s>>,
     /// Only its measured rate is used.
     origin: Supply,
+    crowd: Crowd,
+    downloader: Downloader,
     flights: Vec<Flight<'s>>,
     contribution: Contribution,
     // Total time from handing out an item to the next call. No reply can be seen then.
@@ -186,7 +261,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         if options.slot >= options.participants
             || usize::from(options.participants) > 1 + MAX_PEERS
             || !(1..=MAX_RANGE_GROUPS).contains(&options.groups_per_request)
-            || !(1..=MAX_ORIGIN_REQUESTS).contains(&options.origin_requests)
+            || !valid_origin_requests(options.origin_requests)
             || options.hedge_after.is_zero()
         {
             return Err(SwarmError::Options);
@@ -198,6 +273,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             options,
             peers: BTreeMap::new(),
             origin: Supply::new(),
+            crowd: Crowd::new(),
+            downloader: Downloader::new(),
             flights: Vec::new(),
             contribution: Contribution::default(),
             paused: Duration::ZERO,
@@ -209,17 +286,37 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         self.contribution
     }
 
-    /// How many peers this task accepts now. A host need not connect to more. The limit
-    /// follows measured rates; when it falls, peers already accepted stay. It is 0 once the
-    /// origin has contradicted a community root.
+    /// Change [`Options::origin_requests`] between two calls of [`Self::next`], for example
+    /// when the origin throttles. Requests that are already open go on, so a lower number
+    /// takes effect as they end.
+    pub fn set_origin_requests(&mut self, count: usize) -> Result<(), SwarmError> {
+        if !valid_origin_requests(count) {
+            return Err(SwarmError::Options);
+        }
+        self.options.origin_requests = count;
+        Ok(())
+    }
+
+    /// How many peers this task accepts now. A host need not connect to more, and asks again
+    /// after each commit.
+    ///
+    /// The limit starts at 8 and follows measured rates. With [`Options::downlink_target`], it
+    /// is the number of peers that reach the target, with some to spare. Without one, it
+    /// doubles each time that more peers have brought a tenth more, so it ends one step after
+    /// the last that did. Peers that have offered
+    /// nothing for 10 s, or nothing that is still missing, do not count towards it. When it
+    /// falls, peers already accepted stay. It is 0 once the origin has contradicted a
+    /// community root, and never more than 256, which protects memory.
     pub fn peer_limit(&self) -> usize {
         if self.task.origin_only() {
             return 0;
         }
         let supplies = || self.peers.values().map(|peer| &peer.supply);
-        let idle = supplies().filter(|supply| !supply.usable()).count();
+        let idle = supplies()
+            .filter(|supply| supply.silent() || (supply.usable() && !self.gaps.wants(supply)))
+            .count();
         let rates = supplies().filter_map(Supply::rate);
-        plan::peer_limit(self.options.downlink_target, rates, idle)
+        self.crowd.limit(self.options.downlink_target, rates, idle)
     }
 
     /// Replace the latest availability hint, in half-open 16 KiB group coordinates.
@@ -309,9 +406,9 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
     pub async fn next_peer(&mut self) -> Result<Option<Pending<'_, 's, 'guard>>, SwarmError> {
         self.flights.retain(|flight| flight.peer.is_some());
         self.origin = Supply::new();
-        self.drive(|swarm, held, waiting_for_slot| {
+        self.drive(|swarm, held, waiting_for_memory| {
             if held == 0
-                && !waiting_for_slot
+                && !waiting_for_memory
                 && swarm.flights.is_empty()
                 && !swarm.peers.values().any(Source::listening)
             {
@@ -344,13 +441,20 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         loop {
             self.recheck()?;
             // Queue ahead only after every idle source, the origin included, had its turn.
-            for held in 0..MAX_PIPELINE.max(self.options.origin_requests) {
-                let waiting_for_slot = self.fill_peers(held)?;
-                supplement(self, held, waiting_for_slot)?;
+            let mut held = 0;
+            let mut waiting_for_memory = false;
+            while held == 0
+                || loads(&self.flights)
+                    .values()
+                    .any(|load| load.requests >= held)
+            {
+                waiting_for_memory = waiting_for_memory || self.fill_peers(held)?;
+                supplement(self, held, waiting_for_memory)?;
+                held += 1;
             }
             let ready = poll_fn(|cx| {
                 for (index, flight) in self.flights.iter_mut().enumerate() {
-                    if let Poll::Ready((elapsed, response)) = flight.response.as_mut().poll(cx) {
+                    if let Poll::Ready((elapsed, response)) = flight.response.poll(cx) {
                         return Poll::Ready((index, elapsed, response));
                     }
                 }
@@ -409,21 +513,20 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         let edges_only = self.task.near_confirmed_limit();
         let max = self.options.groups_per_request;
         let remaining = self.remaining();
+        let loads = loads(&self.flights);
         let mut sources: Vec<_> = self
             .peers
-            .values()
-            .filter(|source| source.supply.usable())
+            .iter()
+            .filter(|(_, source)| source.supply.usable())
+            .map(|(peer, source)| (source, loads.get(&Some(*peer)).copied().unwrap_or_default()))
+            .filter(|(_, load)| load.requests == held)
             .collect();
-        sources.sort_by_key(|source| source.supply.rank(source.link.direct));
-        for source in &sources {
+        sources.sort_by_key(|(source, _)| source.supply.rank(source.link.direct));
+        for (source, load) in sources {
             let link = source.link;
             let supply = &source.supply;
-            let queue = || held_by(&self.flights, link.remote());
-            if queue().count() != held {
-                continue;
-            }
-            let queued = queue().map(Flight::bytes).sum();
-            let Some(groups) = supply.next_groups(held, queued, max, remaining) else {
+            let path = link.round_trip();
+            let Some(groups) = supply.next_groups(held, load.bytes, max, remaining, path) else {
                 continue;
             };
             let span = if held == 0 {
@@ -441,16 +544,17 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             let Some(span) = span else {
                 continue;
             };
-            // Never reserve the last gap (or start a hedge timer) for a
-            // transfer that cannot run. The origin can claim it immediately.
-            let Some(slot) = download_slot(held > 0) else {
-                return Ok(true);
-            };
             let lease = match claim(self.task, &span) {
                 Ok(lease) => lease,
                 Err(XferError::RangeLimit) if !self.flights.is_empty() => return Ok(false),
                 Err(XferError::RangeOverlap) => continue,
                 Err(error) => return Err(error.into()),
+            };
+            // Never keep the last gap (or start a hedge timer) for a
+            // transfer that cannot run. The origin can claim it immediately.
+            let share = DownloadShare::reserve(self.downloader, link.remote(), lease.request())?;
+            let Some(share) = share else {
+                return Ok(true);
             };
             let start = Instant::now();
             self.flights.push(Flight {
@@ -460,8 +564,8 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                 delivered: supply.delivered(),
                 behind: held > 0,
                 paused: self.paused,
-                response: Box::pin(async move {
-                    let reply = link.fetch_reserved(lease, Some(slot)).await;
+                response: Woken::new(async move {
+                    let reply = link.fetch_reserved(lease, share).await;
                     (start.elapsed(), Response::Peer(link, reply))
                 }),
             });
@@ -518,7 +622,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
             let paused = self.paused.saturating_sub(flight.paused);
             let answered = elapsed.saturating_sub(paused);
             if matches!(error, StreamError::RemoteReset(AppErrorCode::Unavailable))
-                && source.supply.lacks_slots(flight, &self.flights, answered)
+                && source.supply.lacks_room(flight, &self.flights, answered)
             {
                 let others = held_by(&self.flights, peer).count();
                 source.supply.refused(others);
@@ -571,7 +675,7 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
                 delivered: self.origin.delivered(),
                 behind: held > 0,
                 paused: self.paused,
-                response: Box::pin(async move {
+                response: Woken::new(async move {
                     let response = Response::Origin(lease, read.await);
                     (start.elapsed(), response)
                 }),
@@ -579,6 +683,28 @@ impl<'s, 'guard> Swarm<'s, 'guard> {
         }
         Ok(())
     }
+}
+
+fn valid_origin_requests(count: usize) -> bool {
+    (1..=MAX_ORIGIN_REQUESTS).contains(&count)
+}
+
+/// What one source has been asked for and not yet delivered.
+#[derive(Debug, Default, Clone, Copy)]
+struct Load {
+    requests: usize,
+    bytes: u64,
+}
+
+/// The load of each source with open requests. `None` is the origin.
+fn loads(flights: &[Flight<'_>]) -> BTreeMap<Option<PeerId>, Load> {
+    let mut loads = BTreeMap::<_, Load>::new();
+    for flight in flights {
+        let load = loads.entry(flight.peer).or_default();
+        load.requests = load.requests.saturating_add(1);
+        load.bytes = load.bytes.saturating_add(flight.bytes());
+    }
+    loads
 }
 
 fn held_by<'f, 's>(
@@ -665,6 +791,9 @@ impl Pending<'_, '_, '_> {
                         self.flight.start,
                         self.elapsed,
                     );
+                let supplies = owner.peers.values().map(|source| &source.supply);
+                let usable = supplies.filter(|supply| supply.usable());
+                owner.crowd.review(usable.filter_map(Supply::rate));
                 owner.next_turn(link.remote(), self.flight.start, owner.paused);
                 let counter = if link.direct {
                     &mut owner.contribution.direct_bytes
@@ -690,5 +819,63 @@ impl Pending<'_, '_, '_> {
                 owner.contribution.cancelled_hedges.saturating_add(1);
         }
         Ok(Progress::Committed(committed))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    #[test]
+    fn a_future_is_polled_only_after_it_was_woken() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(Mutex::new(None::<Waker>));
+        let (counted, stored) = (Arc::clone(&polls), Arc::clone(&inner));
+        let mut future = Woken::new(poll_fn(move |cx| {
+            let polled = counted.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut waker) = stored.lock() {
+                *waker = Some(cx.waker().clone());
+            }
+            if polled == 2 {
+                Poll::Ready(polled)
+            } else {
+                Poll::<usize>::Pending
+            }
+        }));
+        let wake = || {
+            if let Some(waker) = inner.lock().ok().and_then(|mut waker| waker.take()) {
+                waker.wake();
+            }
+        };
+        // The task that polled last is the one to wake.
+        let (first, second) = (signal(), signal());
+        for task in [&first, &first, &second] {
+            assert!(future.poll(&mut context(&task.1)).is_pending());
+        }
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        wake();
+        assert!(!first.0.woken.load(Ordering::Relaxed));
+        assert!(second.0.woken.load(Ordering::Relaxed));
+        assert!(future.poll(&mut context(&second.1)).is_pending());
+        assert!(future.poll(&mut context(&second.1)).is_pending());
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        wake();
+        assert_eq!(future.poll(&mut context(&second.1)), Poll::Ready(2));
+    }
+
+    fn context(waker: &Waker) -> Context<'_> {
+        Context::from_waker(waker)
+    }
+
+    /// A task that notes whether it was woken.
+    fn signal() -> (Arc<Signal>, Waker) {
+        let signal = Arc::new(Signal {
+            woken: AtomicBool::new(false),
+            task: Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&signal));
+        (signal, waker)
     }
 }

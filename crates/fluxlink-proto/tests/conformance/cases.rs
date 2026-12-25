@@ -3,17 +3,20 @@
 
 use ed25519_dalek::{Signer, SigningKey};
 use fluxlink_proto::admission::SignedReceipt;
+use fluxlink_proto::assist::{AssistClaims, AssistKind, ResourceHash};
 use fluxlink_proto::control::{
     ContentId, MAX_CONTENT_BYTES, PolicyAction, PolicyEnvelope, PolicyRevision, PolicyTarget,
     RevocationEntry, TERMINAL_ABORTED, TERMINAL_UNREACHABLE, TERMINAL_UNUSED, TransferReceipt,
 };
 use fluxlink_proto::registry::AppScope;
 use fluxlink_proto::ticket::{
-    AuditTraceId, ContentBinding, MAX_TICKET_BYTES, PROTOCOL_VERSION, PeerId, RelayTarget,
-    SignedTicket, TicketFlags, TicketId, TicketPayload,
+    AuditTraceId, ContentBinding, MAX_ASSIST_RELAY_BYTES, MAX_TICKET_BYTES, PROTOCOL_VERSION,
+    PeerId, RelayTarget, SignedTicket, TicketFlags, TicketId, TicketPayload,
 };
 
 use crate::format::{Case, Failure, VectorFile, hex};
+
+pub(crate) mod assist;
 
 /// Each test key is one byte repeated 32 times. They are public: never trust them.
 const INITIATOR: u8 = 0x11;
@@ -64,7 +67,7 @@ const RECEIPT_CONTENT: usize = b"fluxlink-receipt-v3".len() + 16 + 16 + 4 + 32 +
 const RECEIPT_TERMINAL: usize = RECEIPT_CONTENT + 1 + 40 + 8 + 8 + 8;
 
 pub(crate) fn files() -> Result<Vec<VectorFile>, Failure> {
-    Ok(vec![
+    let mut files = vec![
         VectorFile {
             name: "ticket.txt",
             about: "Capability tickets, format v2.",
@@ -90,7 +93,9 @@ pub(crate) fn files() -> Result<Vec<VectorFile>, Failure> {
             about: "Proof of key possession for POST /peers/register. `bytes` is the signed text.",
             cases: registrations()?,
         },
-    ])
+    ];
+    files.extend(assist::files()?);
+    Ok(files)
 }
 
 fn key(seed: u8) -> SigningKey {
@@ -137,14 +142,19 @@ fn without_last(bytes: &[u8]) -> Result<&[u8], Failure> {
     Ok(head)
 }
 
-/// Content of the given length and its ID.
+/// Content of the given length. Byte i is i mod 251.
+fn content(total_bytes: u64) -> Result<Vec<u8>, Failure> {
+    let len = usize::try_from(total_bytes)?;
+    let period: Vec<u8> = (0..=250).collect();
+    let mut content = period.repeat(len.div_ceil(period.len()));
+    content.truncate(len);
+    Ok(content)
+}
+
+/// ID of the content with the given length.
 pub(crate) fn content_of(total_bytes: u64) -> Result<ContentId, Failure> {
-    let content: Vec<u8> = (0..=250)
-        .cycle()
-        .take(usize::try_from(total_bytes)?)
-        .collect();
     Ok(ContentId {
-        blake3_root_hash: *blake3::hash(&content).as_bytes(),
+        blake3_root_hash: *blake3::hash(&content(total_bytes)?).as_bytes(),
         total_bytes,
     })
 }
@@ -254,6 +264,45 @@ fn linked_ticket(claims: &[u8]) -> Result<TicketPayload, Failure> {
     })
 }
 
+/// A session between two devices of one user. Only their host reads the claims.
+fn device_link_ticket() -> Result<TicketPayload, Failure> {
+    Ok(TicketPayload {
+        binding: None,
+        app_scope: AppScope::DEVICE_LINK,
+        app_claims: vec![0xC0, 0xDE],
+        ..direct_ticket()?
+    })
+}
+
+/// Claims for help between two devices of one user.
+fn own_device_claims() -> Result<Vec<u8>, Failure> {
+    let claims = AssistClaims {
+        kind: AssistKind::OwnDevices,
+        resource: ResourceHash::new([0xA5; 32])?,
+    };
+    Ok(claims.encode().to_vec())
+}
+
+fn assist_ticket(app_claims: Vec<u8>) -> Result<TicketPayload, Failure> {
+    Ok(TicketPayload {
+        binding: None,
+        app_scope: AppScope::ASSIST,
+        app_claims,
+        ..direct_ticket()?
+    })
+}
+
+/// The relay serves only the handshake and coordinated punching.
+fn relayed_assist_ticket() -> Result<TicketPayload, Failure> {
+    Ok(TicketPayload {
+        binding: None,
+        relay_quota_bytes: MAX_ASSIST_RELAY_BYTES,
+        app_scope: AppScope::ASSIST,
+        app_claims: own_device_claims()?,
+        ..relayed_ticket()?
+    })
+}
+
 fn issue(payload: TicketPayload) -> SignedTicket {
     SignedTicket::sign(TICKET_KEY_ID.to_owned(), payload, &key(ISSUER))
 }
@@ -269,6 +318,9 @@ fn tickets() -> Result<Vec<Case>, Failure> {
         ("linked-apps", linked_ticket(&[1, 0, 0, 0x03, 0xE9])?),
         // A relay forwards a scope that it does not know.
         ("experimental-scope", experimental_ticket(vec![0xC0, 0xDE])?),
+        ("assist-direct", assist_ticket(own_device_claims()?)?),
+        ("assist-relayed", relayed_assist_ticket()?),
+        ("device-link", device_link_ticket()?),
     ] {
         cases.push(ticket_case(name, &issue(payload))?);
     }
@@ -290,9 +342,43 @@ fn tickets() -> Result<Vec<Case>, Failure> {
         let ticket = issue(linked_ticket(claims)?);
         cases.push(refused(name, "claims", ISSUER, &ticket.encode()));
     }
+    for (name, payload) in refused_assist_claims()? {
+        cases.push(refused(name, "claims", ISSUER, &issue(payload).encode()));
+    }
     cases.extend(refused_ticket_bytes()?);
     cases.extend(refused_ticket_signatures()?);
     Ok(cases)
+}
+
+/// Assist tickets that a relay forwards, but that every endpoint must refuse.
+fn refused_assist_claims() -> Result<Vec<(&'static str, TicketPayload)>, Failure> {
+    let valid = own_device_claims()?;
+    // Version, kind and resource follow each other.
+    let altered =
+        |offset, old: &[u8], new: &[u8]| replace(&valid, offset, old, new).and_then(assist_ticket);
+    Ok(vec![
+        (
+            "assist-with-content",
+            TicketPayload {
+                binding: direct_ticket()?.binding,
+                ..assist_ticket(own_device_claims()?)?
+            },
+        ),
+        ("assist-claims-empty", assist_ticket(Vec::new())?),
+        ("assist-claims-version-2", altered(0, &[1], &[2])?),
+        ("assist-kind-zero", altered(1, &[1], &[0])?),
+        // Reserved for help between members of the community.
+        ("assist-kind-community", altered(1, &[1], &[2])?),
+        ("assist-resource-zero", altered(2, &[0xA5; 32], &[0; 32])?),
+        (
+            "assist-claims-truncated",
+            assist_ticket(without_last(&valid)?.to_vec())?,
+        ),
+        (
+            "assist-claims-trailing-byte",
+            assist_ticket(with_extra(&valid))?,
+        ),
+    ])
 }
 
 /// Correctly signed and well-formed tickets that break one rule.

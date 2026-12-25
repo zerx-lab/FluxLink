@@ -1,7 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::num::NonZeroU64;
-use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use fluxlink_path::native::NativeError;
@@ -11,7 +10,7 @@ use crate::stream::StreamError;
 
 use super::{
     Availability, BTreeMap, CHUNK_GROUP_SIZE_BYTES, DownloadTask, Duration, Exchange, Flight,
-    Instant, Options, PeerId, Range, RangeRequest, SwarmError,
+    Instant, Options, PeerId, Range, RangeRequest, SwarmError, Woken,
 };
 
 const HINT_LIFETIME: Duration = Duration::from_secs(10);
@@ -19,23 +18,30 @@ const ADAPTIVE_MIN_GROUPS: u64 = 16;
 // 1 MiB. A slow peer proves its rate soon, and a fast one loses at most a round trip.
 const FIRST_GROUPS: u64 = 64;
 
-/// Four full-size requests fill the 16 MiB connection window of a session.
-pub(super) const MAX_PIPELINE: usize = 4;
-pub(super) const MAX_PEERS: usize = 16;
-const MIN_PEERS: usize = 8;
+/// Requests that a measured peer holds even on the shortest path, so that it still has work
+/// while the host commits a reply. A long path gets as many as it takes, see
+/// [`Supply::next_groups`].
+const MIN_PIPELINE: usize = 4;
+/// Protects memory, and does not set the throughput: every peer is a session with buffers of
+/// its own. Also as many as the ranges that a task can have open.
+pub(super) const MAX_PEERS: usize = 256;
+/// Where the search for the number of peers starts, before any of them has delivered.
+const FIRST_PEERS: usize = 8;
 // A peer that uploads one range at a time must finish its whole queue well inside
 // the 30 s deadline of the last request. This also fits four 1.5 s requests.
 const PIPELINE_SECONDS: u64 = 8;
 // Commits before a peer that refused a queued request is asked for one more again.
 const REGROW_AFTER: u32 = 16;
-// A peer without a free upload slot refuses as soon as it accepts the request. Allow a
+// A peer without memory for one more upload refuses as soon as it gets the request. Allow a
 // 300 ms round trip, one retransmission (about three more), and local writes between.
 const REFUSAL_GRACE: Duration = Duration::from_secs(2);
-// Commits kept per peer to prove a higher rate, four full pipelines.
-const RECENT: usize = 4 * MAX_PIPELINE;
+// Commits kept per peer to prove a higher rate: four full pipelines, however deep they are,
+// and at least this many. The upper bound protects memory. A task cannot have more than 256
+// requests open.
+const MIN_RECENT: usize = 4 * MIN_PIPELINE;
+const MAX_RECENT: usize = 4 * 256;
 
-type NextHint<'s> =
-    Pin<Box<dyn Future<Output = Result<Option<Availability>, NativeError>> + Send + 's>>;
+type NextHint<'s> = Woken<'s, Result<Option<Availability>, NativeError>>;
 
 pub(super) struct Source<'s> {
     pub(super) link: &'s Exchange<'s>,
@@ -52,8 +58,9 @@ pub(super) struct Supply {
     // Consecutive failed requests, cleared by a committed range.
     failures: u32,
     delivered: u64,
+    // In the order in which the requests were opened.
     recent: VecDeque<Served>,
-    // Requests this peer accepts at once, and commits since it last refused one.
+    // Requests this peer accepts at once as far as known, and commits since it last refused one.
     depth: usize,
     streak: u32,
 }
@@ -81,25 +88,74 @@ impl Remaining {
     }
 }
 
-/// Peers needed to reach `target` if new ones deliver the average of the measured `rates`.
-/// The `idle` peers offer nothing now, so they come on top once there is a sample.
-pub(super) fn peer_limit(
-    target: Option<NonZeroU64>,
-    rates: impl Iterator<Item = u64>,
-    idle: usize,
-) -> usize {
-    let Some(target) = target else {
-        return MAX_PEERS;
-    };
-    let (count, total) = rates.fold((0_u64, 0_u64), |(count, total), rate| {
-        (count.saturating_add(1), total.saturating_add(rate))
-    });
-    if count == 0 {
-        return MIN_PEERS;
+/// How many of the peers of a task to have at work.
+#[derive(Debug)]
+pub(super) struct Crowd {
+    // Without a target: the limit now, and the most that the peers delivered without those that
+    // came since it was last raised.
+    limit: usize,
+    rate: u64,
+}
+
+impl Crowd {
+    pub(super) const fn new() -> Self {
+        Self {
+            limit: FIRST_PEERS,
+            rate: 0,
+        }
     }
-    let needed = target.get().saturating_mul(count).div_ceil(total.max(1));
-    usize::try_from(needed).map_or(MAX_PEERS, |needed| {
-        needed.saturating_add(idle).clamp(MIN_PEERS, MAX_PEERS)
+
+    /// Double the limit if the peers that came since the last time brought at least a tenth
+    /// more. That is known once they fill half of the places that were added. `rates` are those
+    /// of all peers with something to offer.
+    ///
+    /// The first samples of a peer are low. As long as no others have come, a rising total only
+    /// shows that, so it raises the mark instead of the limit.
+    pub(super) fn review(&mut self, rates: impl Iterator<Item = u64>) {
+        let (count, total) = sum(rates);
+        // The path has changed, so what it once carried says nothing any more.
+        if total < self.rate / 2 {
+            self.rate = total;
+        }
+        let before = self.limit / 2;
+        if count <= before {
+            self.rate = self.rate.max(total);
+        }
+        let gained = total > self.rate.saturating_add(self.rate / 10);
+        if gained && count >= before.saturating_add(before.div_ceil(2)) {
+            self.limit = self.limit.saturating_mul(2).min(MAX_PEERS);
+            self.rate = total;
+        }
+    }
+
+    /// With a `target`, the peers needed to reach it if new ones deliver the average of the
+    /// measured `rates`, and a quarter more, so that the loss of a few does not matter. At most
+    /// twice the measured ones: the first samples are low, and too many peers would follow.
+    /// The `idle` peers have nothing to offer, so they come on top.
+    pub(super) fn limit(
+        &self,
+        target: Option<NonZeroU64>,
+        rates: impl Iterator<Item = u64>,
+        idle: usize,
+    ) -> usize {
+        let limit = target.map_or(self.limit, |target| {
+            let (count, total) = sum(rates);
+            if count == 0 {
+                return FIRST_PEERS;
+            }
+            let wanted = u128::from(target.get()).saturating_mul(count as u128);
+            let needed = wanted.div_ceil(u128::from(total.max(1)));
+            usize::try_from(needed.saturating_add(needed.div_ceil(4)))
+                .unwrap_or(usize::MAX)
+                .min(count.saturating_mul(2).max(FIRST_PEERS))
+        });
+        limit.saturating_add(idle).min(MAX_PEERS)
+    }
+}
+
+fn sum(rates: impl Iterator<Item = u64>) -> (usize, u64) {
+    rates.fold((0, 0), |(count, total), rate| {
+        (count.saturating_add(1), total.saturating_add(rate))
     })
 }
 
@@ -162,7 +218,7 @@ impl<'s> Source<'s> {
 
     pub(super) fn listen(&mut self) {
         let link = self.link;
-        self.listener = Some(Box::pin(receive(&link.content, self.supply.sequence)));
+        self.listener = Some(Woken::new(receive(&link.content, self.supply.sequence)));
     }
 
     pub(super) fn listening(&self) -> bool {
@@ -173,7 +229,7 @@ impl<'s> Source<'s> {
         let Some(listener) = self.listener.as_mut() else {
             return Poll::Pending;
         };
-        let window = std::task::ready!(listener.as_mut().poll(cx));
+        let window = std::task::ready!(listener.poll(cx));
         self.listener = None;
         let open = match window {
             Ok(Some(window)) => self.refresh(window).is_ok(),
@@ -212,7 +268,7 @@ impl Supply {
             failures: 0,
             delivered: 0,
             recent: VecDeque::new(),
-            depth: MAX_PIPELINE,
+            depth: usize::MAX,
             streak: 0,
         }
     }
@@ -251,6 +307,12 @@ impl Supply {
         !self.groups.is_empty() && self.updated.elapsed() < HINT_LIFETIME
     }
 
+    /// Whether the last offer is so old that another peer should take this one's place. A new
+    /// peer, or one that has just failed, gets as long to make an offer.
+    pub(super) fn silent(&self) -> bool {
+        self.updated.elapsed() >= HINT_LIFETIME
+    }
+
     /// Lowest first. A source that keeps failing may advertise again at once, but
     /// must not reclaim the range it dropped ahead of a peer that can deliver it.
     /// Rates compare by power of two: a direct path wins unless clearly slower, and
@@ -267,12 +329,16 @@ impl Supply {
     /// The size of one more request for a peer that holds `held` of them with `queued`
     /// bytes, or `None` if it has enough to do. An idle peer always gets one. Without a
     /// rate, or after a failure, one request at a time must prove it first.
+    ///
+    /// It has enough with twice of what it sends in one `round_trip`. Exactly that much would
+    /// keep it busy, but could never show that it is faster than its measured rate.
     pub(super) fn next_groups(
         &self,
         held: usize,
         queued: u64,
         max: u32,
         remaining: Remaining,
+        round_trip: Duration,
     ) -> Option<u64> {
         let share = self.rate.map_or(u64::MAX, |rate| remaining.share(rate));
         let room = share.saturating_sub(queued);
@@ -284,7 +350,8 @@ impl Supply {
             && room > 0
             && self.rate.is_some_and(|rate| {
                 let next = groups * CHUNK_GROUP_SIZE_BYTES;
-                queued.saturating_add(next) <= rate.saturating_mul(PIPELINE_SECONDS)
+                (held < MIN_PIPELINE || queued < transferred(rate, round_trip.saturating_mul(2)))
+                    && queued.saturating_add(next) <= rate.saturating_mul(PIPELINE_SECONDS)
             });
         (held == 0 || ahead).then_some(groups)
     }
@@ -318,12 +385,12 @@ impl Supply {
             .any(|have| have.start <= span.start && have.end >= span.end)
     }
 
-    /// Whether a peer that declined `flight` may only be out of upload slots, with
+    /// Whether a peer that declined `flight` may only be out of upload memory, with
     /// `flights` still open. It has to answer promptly once the request is due: when
     /// opened or, for a peer that uploads in turn, after the requests before it. The
     /// refusal may overtake the reply still being sent. A request on its own can tell
     /// nothing apart and is a failure, as is a request held for longer.
-    pub(super) fn lacks_slots(
+    pub(super) fn lacks_room(
         &self,
         flight: &Flight<'_>,
         flights: &[Flight<'_>],
@@ -388,7 +455,7 @@ impl Supply {
         self.delivered = self.delivered.saturating_add(bytes);
         self.streak = self.streak.saturating_add(1);
         if self.streak >= REGROW_AFTER {
-            self.depth = self.depth.saturating_add(1).min(MAX_PIPELINE);
+            self.depth = self.depth.saturating_add(self.depth.div_ceil(4));
             self.streak = 0;
         }
         let done = start.checked_add(elapsed).unwrap_or(start);
@@ -412,22 +479,30 @@ impl Supply {
     }
 
     fn remember(&mut self, served: Served) {
-        if self.recent.len() >= RECENT {
+        let done = served.done;
+        let place = self
+            .recent
+            .partition_point(|earlier| earlier.start <= served.start);
+        self.recent.insert(place, served);
+        // A request is open for as long as a full pipeline takes.
+        let open = |served: &Served| served.done.saturating_duration_since(served.start);
+        let longest = self.recent.iter().map(open).max().unwrap_or_default();
+        while let Some(first) = self.recent.front() {
+            let age = done.saturating_duration_since(first.done);
+            let old = self.recent.len() > MIN_RECENT && age > longest.saturating_mul(4);
+            if !old && self.recent.len() <= MAX_RECENT {
+                break;
+            }
             self.recent.pop_front();
         }
-        self.recent.push_back(served);
     }
 
     /// The highest rate up to `now` that recent commits prove. Each window starts with
     /// a request and counts only requests opened since, whose bytes all arrived in it.
     fn proven(&self, now: Instant) -> u64 {
-        let rates = self.recent.iter().map(|first| {
-            let bytes = self
-                .recent
-                .iter()
-                .filter(|served| served.start >= first.start)
-                .map(|served| served.bytes)
-                .fold(0, u64::saturating_add);
+        let mut bytes = 0_u64;
+        let rates = self.recent.iter().rev().map(|first| {
+            bytes = bytes.saturating_add(first.bytes);
             throughput(bytes, now.saturating_duration_since(first.start))
         });
         rates.max().unwrap_or(0)
@@ -501,6 +576,14 @@ impl Gaps {
                 self.missing.insert(last, end);
             }
         }
+    }
+
+    /// Whether `supply` offers anything that is still missing.
+    pub(super) fn wants(&self, supply: &Supply) -> bool {
+        supply.groups.iter().any(|span| {
+            let last = self.missing.range(..span.end).next_back();
+            last.is_some_and(|(_, &end)| end > span.start)
+        })
     }
 
     /// Whether no source could start new work, whatever it offers.
@@ -617,20 +700,19 @@ impl Gaps {
             let mut cursor = left.max(wanted.start);
             let end = right.min(wanted.end);
             while cursor < end {
-                let mut stop = end.min(cursor.saturating_add(limit));
-                let mut next = cursor;
-                for flight in flights {
-                    let span = flight.span();
+                // Most requests were opened in ascending order, so one pass skips many.
+                let before = cursor;
+                for span in flights.iter().map(Flight::span) {
                     if span.contains(&cursor) {
-                        next = next.max(span.end);
-                    } else if span.start > cursor {
-                        stop = stop.min(span.start);
+                        cursor = span.end;
                     }
                 }
-                if next == cursor {
-                    return Some(cursor..stop);
+                if cursor == before {
+                    let stop = end.min(cursor.saturating_add(limit));
+                    let next = flights.iter().map(|flight| flight.span().start);
+                    let next = next.filter(|&start| start > cursor).min();
+                    return Some(cursor..next.map_or(stop, |next| stop.min(next)));
                 }
-                cursor = next;
             }
         }
         None
@@ -709,6 +791,12 @@ fn throughput(bytes: u64, elapsed: Duration) -> u64 {
         .unwrap_or(u64::MAX)
         .max(1);
     bytes.saturating_mul(1000) / millis
+}
+
+/// Bytes that arrive at `rate` within `time`.
+fn transferred(rate: u64, time: Duration) -> u64 {
+    let bytes = u128::from(rate).saturating_mul(time.as_micros()) / 1_000_000;
+    u64::try_from(bytes).unwrap_or(u64::MAX)
 }
 
 fn duration(bytes: u64, rate: u64) -> Duration {
@@ -795,7 +883,7 @@ mod tests {
             delivered: 0,
             behind: false,
             paused: Duration::ZERO,
-            response: Box::pin(std::future::pending()),
+            response: Woken::new(std::future::pending()),
         }
     }
 
@@ -818,30 +906,133 @@ mod tests {
     };
 
     fn admits(peer: &Supply, held: usize, queued: u64) -> bool {
-        peer.next_groups(held, queued, 256, PLENTY).is_some()
+        let next = peer.next_groups(held, queued, 256, PLENTY, Duration::ZERO);
+        next.is_some()
     }
 
     #[test]
-    fn peer_limit_covers_the_downlink_target() -> Result<(), Box<dyn std::error::Error>> {
-        let limit =
-            |target, rates: &[u64]| peer_limit(NonZeroU64::new(target), rates.iter().copied(), 0);
-        // One of eight peers delivers. The silent ones do not count towards the target.
-        let one = |target| peer_limit(NonZeroU64::new(target), std::iter::once(100), 7);
-        same(&one(200), &9)?;
-        same(&one(2000), &16)?;
-        same(&peer_limit(NonZeroU64::new(200), std::iter::empty(), 8), &8)?;
-        // No target, then a target without any sample yet.
-        same(&limit(0, &[1]), &16)?;
-        same(&limit(1000, &[]), &8)?;
-        // Fast peers need no more than the minimum. Slower ones need 10, then too many.
-        same(&limit(1000, &[500, 500]), &8)?;
-        same(&limit(1000, &[150, 50]), &10)?;
-        same(&limit(1001, &[150, 50]), &11)?;
-        same(&limit(1000, &[10]), &16)?;
-        // Extreme rates neither divide by zero nor overflow.
-        same(&limit(1, &[0, 0]), &8)?;
-        same(&limit(u64::MAX, &[0]), &16)?;
-        same(&limit(u64::MAX, &[u64::MAX, u64::MAX]), &8)
+    fn a_target_gets_all_the_peers_it_needs_and_few_more() -> Result<(), Box<dyn std::error::Error>>
+    {
+        const RATE: u64 = 1_000_000;
+        let crowd = Crowd::new();
+        for needed in [1, 3, 40, 150] {
+            let target = NonZeroU64::new(RATE * needed);
+            let limit = |peers| crowd.limit(target, std::iter::repeat_n(RATE, peers), 0);
+            // The host connects as many peers as it may, and all of them deliver.
+            let mut peers = limit(0);
+            while limit(peers) > peers {
+                peers = limit(peers);
+            }
+            let needed = usize::try_from(needed)?;
+            same(&(limit(peers) >= needed), &true)?;
+            same(&(limit(peers) <= needed + needed.div_ceil(4)), &true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_target_does_not_count_idle_peers() -> Result<(), Box<dyn std::error::Error>> {
+        let crowd = Crowd::new();
+        let limit = |target, rates: &[u64], idle| {
+            crowd.limit(NonZeroU64::new(target), rates.iter().copied(), idle)
+        };
+        same(&limit(200, &[], 0), &FIRST_PEERS)?;
+        same(&limit(200, &[], 8), &(FIRST_PEERS + 8))?;
+        same(&(limit(200, &[100], 7) >= 2 + 7), &true)?;
+        // One low sample does not ask for a hundred peers at once.
+        same(&limit(1000, &[10], 0), &FIRST_PEERS)?;
+        // Extreme rates neither divide by zero nor overflow. Two peers, and one to spare.
+        same(&limit(1, &[0, 0], 0), &3)?;
+        same(&limit(u64::MAX, &[0], usize::MAX), &MAX_PEERS)?;
+        same(&limit(u64::MAX, &[u64::MAX, u64::MAX], 0), &3)
+    }
+
+    #[test]
+    fn without_a_target_peers_are_added_while_they_bring_more()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const RATE: u64 = 1_000_000;
+        // The downlink carries as much as `downlink` of these peers can send.
+        let settle = |crowd: &mut Crowd, downlink: u64| {
+            for _ in 0..20 {
+                let peers = crowd.limit(None, std::iter::empty(), 0);
+                let each = RATE.min(RATE * downlink / peers as u64);
+                crowd.review(std::iter::repeat_n(each, peers));
+            }
+            crowd.limit(None, std::iter::empty(), 0)
+        };
+        let mut crowd = Crowd::new();
+        // 64 peers still bring a quarter more than 32. Only the step after that brings nothing,
+        // and it is the last one.
+        same(&settle(&mut crowd, 40), &128)?;
+        same(&settle(&mut crowd, 40), &128)?;
+        // A better path is found out, and there is a limit to memory.
+        same(&settle(&mut crowd, 1000), &MAX_PEERS)?;
+
+        // Peers that have not delivered yet prove nothing.
+        let mut crowd = Crowd::new();
+        crowd.review(std::iter::repeat_n(RATE, 3));
+        same(&crowd.limit(None, std::iter::empty(), 0), &FIRST_PEERS)?;
+        // After a change to a much slower path, the search goes on from there.
+        crowd.review(std::iter::repeat_n(RATE, 8));
+        crowd.review(std::iter::repeat_n(RATE / 10, 8));
+        same(&crowd.limit(None, std::iter::empty(), 0), &16)?;
+        crowd.review(std::iter::repeat_n(RATE / 10, 16));
+        same(&crowd.limit(None, std::iter::empty(), 0), &32)
+    }
+
+    #[test]
+    fn a_step_is_measured_before_the_next_one() -> Result<(), Box<dyn std::error::Error>> {
+        const RATE: u64 = 1_000_000;
+        let mut crowd = Crowd::new();
+        let mut review = |rate, peers| {
+            crowd.review(std::iter::repeat_n(rate, peers));
+            crowd.limit(None, std::iter::empty(), 0)
+        };
+        same(&review(RATE / 2, 8), &16)?;
+        // The same peers reach their full rate, and one more says little about the others.
+        same(&review(RATE, 8), &16)?;
+        same(&review(RATE, 9), &16)?;
+        // All places are taken, but the path was full before.
+        same(&review(RATE / 2, 16), &16)?;
+        // Half of the new places bring half as much again.
+        same(&review(RATE, 12), &32)
+    }
+
+    #[test]
+    fn a_long_fat_path_stays_full() -> Result<(), Box<dyn std::error::Error>> {
+        let fill = |rate, max| {
+            let peer = rated(rate);
+            let (mut held, mut queued) = (0, 0);
+            let path = Duration::from_millis(200);
+            while let Some(groups) = peer.next_groups(held, queued, max, PLENTY, path) {
+                held += 1;
+                queued += groups * CHUNK_GROUP_SIZE_BYTES;
+            }
+            queued
+        };
+        // 1 Gbit/s at a round trip of 200 ms, in large requests and in small ones.
+        for max in [256, 64, 16] {
+            let queued = fill(125_000_000, max);
+            same(&(25_000_000..60_000_000).contains(&queued), &true)?;
+        }
+        // The deadline of the last request comes before a full path.
+        same(&(fill(100_000, 256) <= 100_000 * PIPELINE_SECONDS), &true)
+    }
+
+    #[test]
+    fn only_missing_groups_make_an_offer_useful() -> Result<(), Box<dyn std::error::Error>> {
+        let gaps = make_gaps(&[(4, 8), (12, 16)], 0..16, 16);
+        for (offer, useful) in [(0..4, false), (0..5, true), (8..12, false), (7..13, true)] {
+            let peer = supply(std::iter::once(offer).collect(), 16)?;
+            same(&gaps.wants(&peer), &useful)?;
+        }
+        same(&gaps.wants(&Supply::new()), &false)?;
+        // A new peer has some time to make its first offer.
+        let mut peer = Supply::new();
+        same(&peer.silent(), &false)?;
+        let earlier = Instant::now().checked_sub(HINT_LIFETIME);
+        peer.updated = earlier.ok_or("no earlier instant")?;
+        same(&peer.silent(), &true)
     }
 
     // One datagram splits a long confirmed span into request-sized entries, so an
@@ -897,7 +1088,8 @@ mod tests {
         let full = 256 * CHUNK_GROUP_SIZE_BYTES;
         let peer = rated(full);
         let next = |held, queued, bytes, rate| {
-            peer.next_groups(held, queued, 256, Remaining { bytes, rate })
+            let remaining = Remaining { bytes, rate };
+            peer.next_groups(held, queued, 256, remaining, Duration::ZERO)
         };
         // It delivers one of the four full requests that are missing.
         same(&next(0, 0, 4 * full, 4 * full), &Some(256))?;
@@ -913,7 +1105,10 @@ mod tests {
             bytes: 3 * small,
             rate: 999_983,
         };
-        same(&odd.next_groups(2, 2 * small, 256, alone), &Some(16))?;
+        same(
+            &odd.next_groups(2, 2 * small, 256, alone, Duration::ZERO),
+            &Some(16),
+        )?;
         // An idle source is worth a try even if its share is less than a request.
         same(&next(0, 0, 1, u64::MAX), &Some(ADAPTIVE_MIN_GROUPS))
     }
@@ -925,7 +1120,7 @@ mod tests {
         let gaps = make_gaps(&[(0, 256)], 0..0, 256);
         let mut peer = supply(std::iter::once(0..256).collect(), 256)?;
         let next = |peer: &Supply| {
-            let groups = peer.next_groups(0, 0, 256, PLENTY)?;
+            let groups = peer.next_groups(0, 0, 256, PLENTY, Duration::ZERO)?;
             gaps.for_peer(peer, &[], groups, false)
         };
         same(&next(&peer), &Some(0..64))?;
@@ -997,11 +1192,12 @@ mod tests {
     /// Payload rate of the simulated uploader, 25 groups per second.
     const UPLINK: u64 = 25 * CHUNK_GROUP_SIZE_BYTES;
 
-    /// Keep four requests open at a peer that always sends at [`UPLINK`], either in
+    /// Keep `depth` requests open at a peer that always sends at [`UPLINK`], either in
     /// turn or all at once. Return the estimated rate after each commit.
     fn upload(
         supply: &mut Supply,
         in_turn: bool,
+        depth: usize,
         commits: usize,
         mut groups: impl FnMut(usize, u64) -> u64,
     ) -> Result<Vec<u64>, Box<dyn std::error::Error>> {
@@ -1017,7 +1213,7 @@ mod tests {
         let mut rates = Vec::new();
         let mut queue: Vec<Open> = Vec::new();
         while rates.len() < commits {
-            while queue.len() < MAX_PIPELINE {
+            while queue.len() < depth {
                 let size = groups(opened, adaptive_groups(supply.rate, 256));
                 let bytes = size * CHUNK_GROUP_SIZE_BYTES;
                 queue.push(Open {
@@ -1073,7 +1269,7 @@ mod tests {
         supply.rate = Some(371_000);
         // Every ninth request is one group, opened while the other replies complete.
         let mut largest = 0;
-        let rates = upload(&mut supply, false, 64, |index, size| {
+        let rates = upload(&mut supply, false, 4, 64, |index, size| {
             largest = largest.max(size);
             if index % 9 == 4 { 1 } else { size }
         })?;
@@ -1086,23 +1282,25 @@ mod tests {
     #[test]
     fn a_low_first_sample_recovers_within_a_few_commits() -> Result<(), Box<dyn std::error::Error>>
     {
-        for in_turn in [true, false] {
+        for (in_turn, depth) in [(true, 4), (false, 4), (true, 32)] {
             let mut supply = Supply::new();
             supply.rate = Some(UPLINK / 10);
-            let rates = upload(&mut supply, in_turn, 64, |_, size| size)?;
+            let rates = upload(&mut supply, in_turn, depth, 64, |_, size| size)?;
             let early = rates.get(..12).and_then(|early| early.iter().max());
             let settled = rates.get(12..).and_then(|settled| settled.iter().min());
             let peak = rates.iter().max();
             let enough = Some(&(UPLINK / 4 * 3));
             if early < enough || settled < enough || peak > Some(&UPLINK) {
-                return Err(format!("in turn {in_turn}: {early:?} {settled:?} {peak:?}").into());
+                return Err(
+                    format!("in turn {in_turn}, {depth}: {early:?} {settled:?} {peak:?}").into(),
+                );
             }
         }
         Ok(())
     }
 
     #[test]
-    fn only_a_prompt_refusal_means_no_free_upload_slot() -> Result<(), Box<dyn std::error::Error>> {
+    fn only_a_prompt_refusal_means_no_upload_memory() -> Result<(), Box<dyn std::error::Error>> {
         let start = Instant::now();
         let second = Duration::from_secs(1);
         let at = |seconds: u32| {
@@ -1121,18 +1319,18 @@ mod tests {
         peer.rate = Some(mebibyte);
         let one = queued(start, 64);
         let prompt = Duration::from_millis(100);
-        same(&peer.lacks_slots(&one, &[], prompt), &true)?;
+        same(&peer.lacks_room(&one, &[], prompt), &true)?;
         // Kept waiting although nothing was sent before it.
-        same(&peer.lacks_slots(&one, &[], 8 * second), &false)?;
+        same(&peer.lacks_room(&one, &[], 8 * second), &false)?;
         same(
-            &peer.lacks_slots(&one, &[queued(start, 0)], 8 * second),
+            &peer.lacks_room(&one, &[queued(start, 0)], 8 * second),
             &false,
         )?;
-        // A request on its own says nothing about slots, however fast the answer is.
+        // A request on its own says nothing about memory, however fast the answer is.
         let alone = flight(Some(1), 64, 64);
-        same(&peer.lacks_slots(&alone, &[], prompt), &false)?;
+        same(&peer.lacks_room(&alone, &[], prompt), &false)?;
         same(
-            &peer.lacks_slots(&alone, &[flight(Some(2), 0, 64)], prompt),
+            &peer.lacks_room(&alone, &[flight(Some(2), 0, 64)], prompt),
             &false,
         )?;
 
@@ -1141,17 +1339,17 @@ mod tests {
             peer.measured(mebibyte, 0, start, 2 * turn * second);
         }
         let last = queued(start, 256);
-        same(&peer.lacks_slots(&last, &[], 8 * second + prompt), &true)?;
+        same(&peer.lacks_room(&last, &[], 8 * second + prompt), &true)?;
         // The refusal may overtake a reply that the peer has just begun to send.
         let sending = [queued(start, 192)];
-        same(&peer.lacks_slots(&last, &sending, 11 * second), &true)?;
-        same(&peer.lacks_slots(&last, &sending, 16 * second), &false)?;
+        same(&peer.lacks_room(&last, &sending, 11 * second), &true)?;
+        same(&peer.lacks_room(&last, &sending, 16 * second), &false)?;
 
         // Answering later requests does not excuse holding an earlier one.
         let mut held = Supply::new();
         held.rate = Some(mebibyte);
         held.measured(mebibyte, 0, at(1)?, 7 * second);
-        same(&held.lacks_slots(&one, &[], 8 * second), &false)
+        same(&held.lacks_room(&one, &[], 8 * second), &false)
     }
 
     #[test]
