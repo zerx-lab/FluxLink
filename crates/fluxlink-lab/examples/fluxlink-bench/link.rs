@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 /// How often the forwarding thread looks for the end of the measurement.
 const STOP_POLL: Duration = Duration::from_millis(50);
+/// Some systems wake a sleeping thread tens of milliseconds late. That would look like a
+/// path with much jitter, so a thread that was late by more than this no longer sleeps.
+const MAX_OVERSLEEP: Duration = Duration::from_millis(5);
 /// Larger than any packet that path MTU discovery tries.
 const PACKET: usize = 2048;
 const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -139,8 +142,16 @@ fn forward(
 
 /// The delay is constant, so packets become due in the order in which they were queued.
 fn deliver(socket: &UdpSocket, queue: &Receiver<Due>, delivered: &AtomicU64) {
+    let mut oversleeps = false;
     while let Ok(due) = queue.recv() {
-        thread::sleep(due.at.saturating_duration_since(Instant::now()));
+        if oversleeps {
+            while Instant::now() < due.at {
+                thread::yield_now();
+            }
+        } else {
+            thread::sleep(due.at.saturating_duration_since(Instant::now()));
+            oversleeps = due.at.elapsed() > MAX_OVERSLEEP;
+        }
         // An endpoint that is gone needs no packet.
         if let Ok(size) = socket.send_to(&due.data, due.to) {
             delivered.fetch_add(size as u64, Ordering::Relaxed);
