@@ -77,6 +77,9 @@ struct Queues {
     accepts: VecDeque<Queued>,
     /// Admissions from an address of a race, by a peer that the race does not concern.
     strays: VecDeque<Admission>,
+    /// Admissions by a peer of a race, with a ticket that no race expects yet, and their
+    /// source. Each side learns of a ticket on its own, so the dial can come first.
+    early: VecDeque<(SocketAddr, Admission)>,
     closed: bool,
 }
 
@@ -157,6 +160,7 @@ impl State {
                     accepts,
                     strays,
                     closed,
+                    ..
                 } = &mut *queues;
                 if *closed {
                     return None;
@@ -231,6 +235,19 @@ impl State {
                     candidate: entry.kind,
                     sender: mpsc::Sender::clone(&tx),
                 });
+            }
+            for (address, admission) in std::mem::take(&mut queues.early) {
+                let entry = selected.iter().find(|entry| entry.addr == address);
+                match entry {
+                    Some(entry)
+                        if admission.remote == remote
+                            && admission.ticket.signature == ticket.signature =>
+                    {
+                        // The channel has room for all that one peer may have waiting.
+                        let _sent = tx.try_send((entry.kind, admission));
+                    }
+                    _ => queues.early.push_back((address, admission)),
+                }
             }
         }
         self.routes.registered.notify_one();
@@ -337,17 +354,22 @@ fn expire_accepts(routes: &Routes) -> Option<Instant> {
     }
 }
 
-// Without an accept() call nothing else would close these connections.
-fn expire_strays(routes: &Routes) -> Option<Instant> {
+// Without an accept() call or a race nothing else would close these connections.
+fn expire_admissions(routes: &Routes) -> Option<Instant> {
     loop {
         let mut queues = routes.queues.lock().ok()?;
         let now = Instant::now();
-        let Some(index) = queues.strays.iter().position(|stray| stray.deadline <= now) else {
-            return queues.strays.iter().map(|stray| stray.deadline).min();
+        let Queues { strays, early, .. } = &mut *queues;
+        let expired = if let Some(index) = strays.iter().position(|stray| stray.deadline <= now) {
+            strays.remove(index)?
+        } else if let Some(index) = early.iter().position(|(_, held)| held.deadline <= now) {
+            early.remove(index)?.1
+        } else {
+            let early = early.iter().map(|(_, held)| held.deadline);
+            return strays.iter().map(|stray| stray.deadline).chain(early).min();
         };
-        let stray = queues.strays.remove(index)?;
         drop(queues);
-        super::close_denied(&stray.connection, &NativeError::AuthorizationTimeout);
+        super::close_denied(&expired.connection, &NativeError::AuthorizationTimeout);
     }
 }
 
@@ -356,7 +378,7 @@ async fn dispatch_loop(endpoint: Endpoint, routes: Arc<Routes>, auth_timeout: Du
     // Owner of each pending handshake, in no particular order.
     let mut charged: Vec<Owner> = Vec::new();
     loop {
-        let expiry = [expire_accepts(&routes), expire_strays(&routes)]
+        let expiry = [expire_accepts(&routes), expire_admissions(&routes)]
             .into_iter()
             .flatten()
             .min();
@@ -464,6 +486,7 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
     if let Ok(mut queues) = routes.queues.lock() {
         // The race may have ended since. Its peer is still not one for accept().
         let mut raced = owner.1 == admission.remote;
+        let mut expected = false;
         for route in queues.races.get(&address).into_iter().flatten() {
             if route.remote != admission.remote {
                 continue;
@@ -472,6 +495,7 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
             if route.signature != admission.ticket.signature {
                 continue;
             }
+            expected = true;
             admission = match route.sender.try_send((route.candidate, admission)) {
                 Ok(()) => return,
                 Err(TrySendError::Full((_, request)) | TrySendError::Closed((_, request))) => {
@@ -488,6 +512,17 @@ fn deliver(routes: &Routes, address: SocketAddr, owner: Owner, mut admission: Ad
                 strays.push_back(admission);
                 drop(queues);
                 routes.available.notify_waiters();
+                return;
+            }
+        } else if !expected {
+            // Another ticket for the same peer. Its race may be about to start here.
+            let early = &mut queues.early;
+            early.retain(|(_, held)| held.connection.close_reason().is_none());
+            let held = early
+                .iter()
+                .filter(|(_, held)| held.remote == admission.remote);
+            if early.len() < MAX_INPUT && held.count() < MAX_PARALLEL {
+                early.push_back((address, admission));
                 return;
             }
         }

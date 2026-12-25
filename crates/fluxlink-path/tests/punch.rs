@@ -639,6 +639,38 @@ async fn shared_socket_routes_second_ticket_before_first() -> TestResult {
 }
 
 #[tokio::test]
+async fn second_ticket_waits_for_its_race_while_the_first_one_races() -> TestResult {
+    let policy = Arc::new(Policy::default());
+    let a = endpoint(A, &policy)?;
+    let b = endpoint(B, &policy)?;
+    let address = b.local_addr()?;
+    let candidates = [candidate(a.local_addr()?, 1)];
+    let first = ticket(33, 1)?;
+    let second = ticket(34, 1)?;
+    let one = SignedTicket::decode(&first.encode())?;
+    let two = SignedTicket::decode(&second.encode())?;
+    let (left, right, (later, earlier)) = Box::pin(timeout(LIMIT, async {
+        tokio::try_join!(
+            biased;
+            b.punch(peer(A), first, &candidates),
+            async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                b.punch(peer(A), second, &candidates).await
+            },
+            async {
+                let later = a.connect(address, peer(B), two).await?;
+                let earlier = a.connect(address, peer(B), one).await?;
+                Ok((later, earlier))
+            }
+        )
+    }))
+    .await??;
+    assert_eq!(left.ticket()?, earlier.ticket()?);
+    assert_eq!(right.ticket()?, later.ticket()?);
+    Ok(())
+}
+
+#[tokio::test]
 async fn lost_endpoint_ends_current_and_later_responder_races() -> TestResult {
     let policy = Arc::new(Policy::default());
     let (cut, severed) = mpsc::channel(1);
