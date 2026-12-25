@@ -305,8 +305,8 @@ struct Flight {
     /// The block that arrives next.
     pos: u32,
     end: u32,
-    /// Bytes received of the block at `pos`.
-    partial: u64,
+    /// Bytes received of blocks that are not complete. Several connections may be ahead of `pos`.
+    partial: BTreeMap<u32, u64>,
     sent: Instant,
     /// Whether the previous flight of the source was still under way at `sent`.
     ahead: bool,
@@ -315,6 +315,12 @@ struct Flight {
     has_data: bool,
     /// Another flight for the same single block.
     rival: Option<FlightId>,
+}
+
+impl Flight {
+    fn partial(&self) -> u64 {
+        self.partial.values().sum()
+    }
 }
 
 /// The sources as they are at the start of one round of decisions.
@@ -436,9 +442,10 @@ impl Planner {
         self.unsettle(now);
     }
 
-    /// Reports payload as it arrives, before [`Self::completed`] for the same bytes. Parts of a
-    /// flight that several connections fetch count when they arrive, not when it is their turn.
-    pub fn received(&mut self, flight: FlightId, bytes: u64, now: Instant) {
+    /// Reports payload of one block as it arrives, before [`Self::completed`] for the same bytes.
+    /// Parts of a flight that several connections fetch count when they arrive, not when it is
+    /// their turn.
+    pub fn received(&mut self, flight: FlightId, block: u32, bytes: u64, now: Instant) {
         let Some(state) = self.flights.get_mut(&flight) else {
             return;
         };
@@ -469,7 +476,13 @@ impl Planner {
             source.delay = Some(delay.min(PATIENCE));
         }
         state.has_data = true;
-        state.partial = state.partial.saturating_add(bytes);
+        if (state.pos..state.end).contains(&block) {
+            let partial = state.partial.entry(block).or_default();
+            *partial = partial.saturating_add(bytes);
+        } else {
+            // Asked for before the flight was cut.
+            source.wasted = source.wasted.saturating_add(bytes);
+        }
         state.last = now;
         source.data(bytes, first && !state.ahead, now);
     }
@@ -492,7 +505,7 @@ impl Planner {
             // The host should not skip any, but no block may be lost if it does.
             self.pool.put(state.pos..block);
             state.pos = block.saturating_add(1);
-            state.partial = state.partial.saturating_sub(bytes);
+            state.partial = state.partial.split_off(&state.pos);
         }
         let (rival, over) = (state.rival, state.pos >= state.end);
         if let Some(source) = self.sources.get_mut(&state.source) {
@@ -528,7 +541,7 @@ impl Planner {
         };
         self.release(&state);
         if let Some(source) = self.sources.get_mut(&state.source) {
-            source.wasted = source.wasted.saturating_add(state.partial);
+            source.wasted = source.wasted.saturating_add(state.partial());
             if result.is_ok() && state.pos == state.start {
                 source.back_off(RETRY, now);
             }
@@ -641,7 +654,7 @@ impl Planner {
         };
         self.release(&flight);
         if let Some(source) = self.sources.get_mut(&flight.source) {
-            source.wasted = source.wasted.saturating_add(flight.partial);
+            source.wasted = source.wasted.saturating_add(flight.partial());
         }
         self.commands.push(Command::Cancel { flight: id });
     }
@@ -650,6 +663,11 @@ impl Planner {
     fn cut(&mut self, id: FlightId, end: u32) {
         if let Some(flight) = self.flights.get_mut(&id) {
             flight.end = end;
+            // What came early of the blocks behind it no longer counts as progress.
+            let early: u64 = flight.partial.split_off(&end).values().sum();
+            if let Some(source) = self.sources.get_mut(&flight.source) {
+                source.wasted = source.wasted.saturating_add(early);
+            }
             self.commands.push(Command::Truncate { flight: id, end });
         }
     }
@@ -673,7 +691,7 @@ impl Planner {
                 continue;
             };
             let (stop, end) = (flight.pos.saturating_add(1), flight.end);
-            if flight.partial == 0 {
+            if flight.partial.is_empty() {
                 self.cancel(id, now);
             } else if stop < end {
                 self.cut(id, stop);
@@ -801,7 +819,7 @@ impl Planner {
         };
         let left = |flight: &Flight| {
             let bytes = self.pool.bytes(flight.pos..flight.end);
-            bytes.saturating_sub(flight.partial)
+            bytes.saturating_sub(flight.partial())
         };
         let bytes = left(current).saturating_add(get(source.queued).map_or(0, left));
         wait.saturating_add(time_for(bytes, rate))
@@ -929,7 +947,7 @@ impl Planner {
                 continue;
             }
             let finish = self.finish(victim, now);
-            let untouched = victim.queued.is_some() && flight.partial == 0;
+            let untouched = victim.queued.is_some() && flight.partial.is_empty();
             let (pos, end) = (flight.pos, flight.end);
             // The first block it can still give away.
             let from = pos.saturating_add(u32::from(!untouched));
@@ -1041,7 +1059,7 @@ impl Planner {
                 start: blocks.start,
                 pos: blocks.start,
                 end: blocks.end,
-                partial: 0,
+                partial: BTreeMap::new(),
                 sent: now,
                 ahead,
                 last: now,

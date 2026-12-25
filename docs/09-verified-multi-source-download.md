@@ -167,7 +167,7 @@ sequenceDiagram
 
 前两行要等第 5 步有了块索引的交换才会出现。社区设备一列属于第 3 步，每一行都允许使用它们，任何文件类型都一样。
 
-- **整文件强摘要**由宿主取得后传入：用户填写、发布者公布（GitHub 发布接口的 SHA-256、Hugging Face 应答头 `x-linked-etag`），或源站 HTTPS 应答里的 `Repr-Digest`。不符时向源站重取所有设备给的块，与原来的链值一比，就知道是谁给错了。
+- **整文件强摘要**由宿主取得后传入：用户填写、发布者公布（GitHub 发布接口的 SHA-256、Hugging Face 应答头 `x-linked-etag`），或源站 HTTPS 应答里的 `Repr-Digest`。不符时向源站重取所有设备给的块，与原来的链值一比，就知道是谁给错了。有块因此换掉时再核对一次摘要，结果只能是一致或不一致。
 - **未完整校验的文件照常交付**，并提供"完整核对"：向源站重取社区设备给的块，逐块比较，不符就替换。文件不是音频、视频或位图时，打开前提示一次。类型由 A 按文件名和首块判断，只影响这条提示。
 - **自己的设备**须在两边各确认一次，双方记下对方的公钥。登录了同一个账号不等于可信。
 
@@ -365,7 +365,7 @@ A 的全部链接都返回 401、403、404 或 410，或者 60 秒得不到有�
 ### 7.3 源站
 
 - 收到 429 或 503 时，该来源按 `Retry-After` 暂停。没有这个头时等 5 秒，每次加倍，至多 1 分钟。
-- 本机的一条连接收到时，**只有被拒绝的连接和新的连接等到 `Retry-After` 过去**（`LaneControl::blocked_until`）。没有这个头时，`Planner` 让新的连接等 5 秒。已经交付过数据、最近一次请求也没有失败的连接照常继续，也可以请求下一段：它们不属于多出来的那部分。连接的数量按 7.4 减少。
+- 本机的一条连接收到时，**只有被拒绝的连接和新的连接等到 `Retry-After` 过去**（`LaneControl::blocked_until`）。没有这个头时，`Planner` 让新的连接等 5 秒。已经交付过数据、最近一次请求也没有失败的连接照常继续，也可以请求下一段：它们不属于多出来的那部分。被拒绝的那一段先交给下一条空出来的这种连接。没有一条连接还在交付时，才算这个来源被拒绝。连接的数量按 7.4 减少。
 - 帮手收到时，A 只暂停这台帮手。帮手对自己的各条连接用同样的规则。
 - 401 与 403 只停用收到它的来源：链接可能绑定了 IP。
 - 能否分段、版本是否变化的判断沿用宿主已有的实现。
@@ -383,9 +383,11 @@ A 的全部链接都返回 401、403、404 或 410，或者 60 秒得不到有�
 - 收到 429 或 503 时：
   - 最近增加过路数时，**退回增加之前的路数**，而不是减半。源站的上限已经知道了，下一次尝试按上一条的间隔等待。
   - 否则减半，至少留 1 路，此后每分钟恢复 1 路，直到原来的路数。恢复时又被拒绝，就退回前一个路数。
+  - 两种情况都**不少于其余没有被拒绝的连接数**：源站已经表明接受这么多。
   - 5 秒之内的多次拒绝只算一次。持续更久时再次减少。
   - 等待和恢复都从 `Retry-After` 过去之后算起。
-- 最多 64 路（`MAX_LANES`）。这是对源站的保护，不是对速度的估计。
+- 默认最多 64 路（`DEFAULT_MAX_LANES`）。这是对源站的保护，不是对速度的估计。抽查也占用这些路数，不另外多开。
+  - 宿主可以随时用 `LaneControl::set_limit` 改上限，至少 1 路，也可以超过 64。调低在下一次 `poll` 生效，试探与恢复的目标随之降低；调高之后按实测继续增加。
 
 它和 `Planner` 一样是纯计算：不做 I/O，时间由调用者传入。A 同时使用两者时，对照期间（`Planner::is_comparing`）不得增减本机的连接，并调用 `LaneControl::restart` 重新测量，否则两边的测量互相干扰。本机的一个来源代表几条连接时，路数每次改变都要调用 `Planner::lanes_changed`，改变前后的速率不能相互比较。
 
@@ -486,7 +488,8 @@ impl Planner {
     pub fn remove(&mut self, id: SourceId, now: Instant);
     /// 来源传完手上的一块再移除，用于减少本机的连接。
     pub fn retire(&mut self, id: SourceId, now: Instant);
-    pub fn received(&mut self, flight: FlightId, bytes: u64, now: Instant);
+    /// 某一块收到的数据。一段由几条连接同时取时，各块按到达的先后报告。
+    pub fn received(&mut self, flight: FlightId, block: u32, bytes: u64, now: Instant);
     /// 返回 `Duplicate` 时丢弃这一块。
     pub fn completed(&mut self, flight: FlightId, block: u32, now: Instant) -> Outcome;
     pub fn ended(&mut self, flight: FlightId, result: Result<(), Failure>, now: Instant);
@@ -506,12 +509,14 @@ pub struct LaneControl { /* 当前路数、实测吞吐与退避 */ }
 
 impl LaneControl {
     pub fn new(now: Instant) -> Self;
+    /// 改变路数上限，至少 1 路，默认 `DEFAULT_MAX_LANES`。下载途中随时可以调用。
+    pub fn set_limit(&mut self, limit: usize, now: Instant);
     /// 全部连接收到的数据。
     pub fn received(&mut self, bytes: u64, now: Instant);
     /// 同一个下载的其他来源（帮手）收到的数据。
     pub fn received_elsewhere(&mut self, bytes: u64, now: Instant);
-    /// 源站返回 429 或 503。
-    pub fn throttled(&mut self, retry_after: Option<Duration>, now: Instant);
+    /// 源站返回 429 或 503。`served` 是其余没有被拒绝的连接数。
+    pub fn throttled(&mut self, retry_after: Option<Duration>, served: usize, now: Instant);
     /// 速率因别的原因改变，重新测量。
     pub fn restart(&mut self, now: Instant);
     /// 现在应有几条连接。

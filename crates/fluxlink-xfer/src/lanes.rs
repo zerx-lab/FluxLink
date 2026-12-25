@@ -7,9 +7,10 @@
 
 use std::time::{Duration, Instant};
 
-/// Protects the origin from one device, whatever the measurements say. A connection needs only
-/// 400 kB in flight for 64 of them to fill 1 Gbit/s at a round trip of 200 ms.
-pub const MAX_LANES: usize = 64;
+/// Protects the origin from one device, whatever the measurements say, unless
+/// [`LaneControl::set_limit`] sets another limit. A connection needs only 400 kB in flight for 64
+/// of them to fill 1 Gbit/s at a round trip of 200 ms.
+pub const DEFAULT_MAX_LANES: usize = 64;
 /// Few enough for any origin. The second one hides the wait for the next response.
 const FIRST_LANES: usize = 2;
 /// Skipped after each change, while new connections speed up.
@@ -65,6 +66,8 @@ enum Phase {
 #[derive(Debug)]
 pub struct LaneControl {
     lanes: usize,
+    /// Never more than this many.
+    limit: usize,
     /// No increase was tried yet, and the origin never refused.
     untried: bool,
     /// An increase in vain leaves at least this many.
@@ -78,6 +81,8 @@ pub struct LaneControl {
     proven: Option<usize>,
     /// Start of the last event of refusals.
     throttled_at: Option<Instant>,
+    /// That event leaves at least this many.
+    floor: usize,
     blocked: Option<Instant>,
 }
 
@@ -90,6 +95,7 @@ impl LaneControl {
     pub fn new(now: Instant) -> Self {
         Self {
             lanes: FIRST_LANES,
+            limit: DEFAULT_MAX_LANES,
             untried: true,
             least: 1,
             phase: Phase::Measure {
@@ -101,6 +107,7 @@ impl LaneControl {
             retry: RETRY,
             proven: None,
             throttled_at: None,
+            floor: 1,
             blocked: None,
         }
     }
@@ -112,6 +119,33 @@ impl LaneControl {
     pub fn keeping(mut self, least: usize) -> Self {
         self.least = least;
         self
+    }
+
+    /// Allows at most `limit` lanes, at least one, from the next [`poll`](Self::poll) on. The
+    /// host may change it at any time. After a higher limit the lanes grow again as measured, and
+    /// at once if only the old limit stopped them.
+    pub fn set_limit(&mut self, limit: usize, now: Instant) {
+        let limit = limit.max(1);
+        let stopped = self.lanes >= self.limit && self.throttled_at.is_none();
+        let raised = limit > self.limit;
+        self.limit = limit;
+        if self.lanes > limit {
+            self.restart(now);
+            self.lanes = self.lanes.min(limit);
+            self.proven = self.proven.filter(|proven| *proven < self.lanes);
+        } else if raised && stopped && matches!(self.phase, Phase::Rest { .. }) {
+            self.retry = RETRY;
+            self.measure(now);
+        }
+        if let Phase::Recover { goal, .. } = &mut self.phase {
+            *goal = (*goal).min(limit);
+        }
+    }
+
+    /// The most lanes allowed now.
+    #[must_use]
+    pub fn limit(&self) -> usize {
+        self.limit
     }
 
     /// Reports payload from all lanes together.
@@ -143,7 +177,10 @@ impl LaneControl {
 
     /// The origin answered 429 or 503. That undoes the last increase, or else halves the lanes and
     /// lets one return every minute. Refusals that go on for longer halve them again.
-    pub fn throttled(&mut self, retry_after: Option<Duration>, now: Instant) {
+    ///
+    /// `served` is the number of other lanes that the origin has not refused. It accepts that
+    /// many, so they all stay.
+    pub fn throttled(&mut self, retry_after: Option<Duration>, served: usize, now: Instant) {
         if let Some(after) = retry_after {
             self.blocked = self.blocked.max(Some(later(now, after)));
         }
@@ -153,6 +190,8 @@ impl LaneControl {
             .throttled_at
             .is_some_and(|at| now < later(at, SAME_EVENT))
         {
+            // One that had no answer yet at the first refusal may be refused as well.
+            self.lanes = self.lanes.min(self.floor.max(served));
             match &mut self.phase {
                 Phase::Recover { next, .. } => *next = recovers.max(*next),
                 Phase::Rest { until } => *until = resumes.max(*until),
@@ -165,11 +204,13 @@ impl LaneControl {
         self.least = 1;
         if let Some(proven) = self.proven.take() {
             // The limit is known now, so the next try waits longer each time.
-            self.lanes = proven;
+            self.floor = proven;
+            self.lanes = proven.max(served.min(self.lanes));
             self.phase = self.rest(resumes);
         } else {
             let goal = self.lanes;
-            self.lanes = (goal / 2).max(1);
+            self.floor = (goal / 2).max(1);
+            self.lanes = self.floor.max(served.min(goal));
             self.phase = Phase::Recover {
                 goal,
                 next: recovers,
@@ -298,12 +339,12 @@ impl LaneControl {
 
     fn grow(&mut self, rate: Flow, now: Instant) {
         let from = self.lanes;
-        if from >= MAX_LANES {
+        if from >= self.limit {
             self.phase = self.rest(now);
             return;
         }
         self.untried = false;
-        self.lanes = from.saturating_mul(2).min(MAX_LANES);
+        self.lanes = from.saturating_mul(2).min(self.limit);
         self.proven = Some(from);
         self.phase = Phase::Try {
             from,
@@ -409,8 +450,79 @@ mod tests {
 
         let mut control = LaneControl::new(now).keeping(4);
         assert_eq!(run(&mut control, &mut now, 3, |_| 5_000_000), [2, 4]);
-        control.throttled(None, now);
+        control.throttled(None, 0, now);
         assert_eq!(control.poll(now), 2);
+    }
+
+    #[test]
+    fn one_lane_can_be_the_limit_and_a_higher_one_applies_at_once() {
+        let mut now = Instant::now();
+        let mut control = LaneControl::new(now);
+        control.set_limit(0, now);
+        assert_eq!(control.limit(), 1);
+        assert_eq!(run(&mut control, &mut now, 600, each(1_000_000)), [1]);
+        control.set_limit(200, now);
+        assert_eq!(
+            run(&mut control, &mut now, 60, each(1_000_000)),
+            [1, 2, 4, 8, 16, 32, 64, 128, 200]
+        );
+    }
+
+    #[test]
+    fn a_lower_limit_ends_a_try() {
+        let mut now = Instant::now();
+        let mut control = LaneControl::new(now);
+        assert_eq!(run(&mut control, &mut now, 3, each(1_000_000)), [2, 4]);
+        control.set_limit(3, now);
+        assert_eq!(run(&mut control, &mut now, 60, each(1_000_000)), [2, 3]);
+        control.set_limit(1, now);
+        assert_eq!(control.poll(now), 1);
+    }
+
+    #[test]
+    fn a_lower_limit_is_the_goal_of_a_recovery() {
+        let mut now = Instant::now();
+        let mut control = LaneControl::new(now);
+        run(&mut control, &mut now, 40, each(1_000_000));
+        control.set_limit(16, now);
+        assert_eq!(control.poll(now), 16);
+        control.throttled(None, 0, now);
+        assert_eq!(control.poll(now), 8);
+        control.set_limit(10, now);
+        assert_eq!(
+            run(&mut control, &mut now, 600, each(1_000_000)),
+            [8, 9, 10]
+        );
+        now += SAME_EVENT;
+        control.throttled(None, 0, now);
+        control.set_limit(2, now);
+        assert_eq!(control.poll(now), 2);
+        // The origin refused before, so nothing is added at once. Later the lanes grow again.
+        control.set_limit(64, now);
+        assert_eq!(run(&mut control, &mut now, 59, each(1_000_000)), [2]);
+        run(&mut control, &mut now, 1800, each(1_000_000));
+        assert_eq!(control.poll(now), 64);
+    }
+
+    #[test]
+    fn a_higher_limit_does_not_shorten_the_wait_of_the_origin() {
+        let mut now = Instant::now();
+        let mut control = LaneControl::new(now);
+        control.set_limit(4, now);
+        assert_eq!(run(&mut control, &mut now, 30, each(1_000_000)), [2, 4]);
+        control.throttled(Some(Duration::from_mins(1)), 4, now);
+        control.set_limit(64, now);
+        assert_eq!(run(&mut control, &mut now, 59, each(1_000_000)), [4]);
+    }
+
+    #[test]
+    fn kept_lanes_stay_within_the_limit() {
+        let mut now = Instant::now();
+        let mut control = LaneControl::new(now).keeping(4);
+        control.set_limit(3, now);
+        assert_eq!(run(&mut control, &mut now, 60, |_| 5_000_000), [2, 3]);
+        control.set_limit(1, now);
+        assert_eq!(run(&mut control, &mut now, 60, |_| 5_000_000), [1]);
     }
 
     #[test]
@@ -423,7 +535,7 @@ mod tests {
         assert_eq!(control.poll(now), 16);
         let wait = Duration::from_secs(20);
         for _ in 0..16 {
-            control.throttled(Some(wait), now);
+            control.throttled(Some(wait), 0, now);
         }
         assert_eq!(control.poll(now), 8);
         assert_eq!(control.blocked_until(), Some(now + wait));
@@ -435,17 +547,39 @@ mod tests {
         );
         now += Duration::from_mins(1);
         // Only the last lane was too many. If not, half of them go.
-        control.throttled(None, now);
+        control.throttled(None, 0, now);
         assert_eq!(control.poll(now), 9);
         now += SAME_EVENT;
-        control.throttled(None, now);
+        control.throttled(None, 0, now);
         assert_eq!(control.poll(now), 4);
         // One lane is the least, and it stays alone for a while too.
         let mut control = LaneControl::new(now);
-        control.throttled(None, now);
+        control.throttled(None, 0, now);
         now += SAME_EVENT;
-        control.throttled(None, now);
+        control.throttled(None, 0, now);
         assert_eq!(run(&mut control, &mut now, 59, each(1_000_000)), [1]);
+    }
+
+    #[test]
+    fn a_refusal_costs_no_lane_that_is_served() {
+        let mut now = Instant::now();
+        let mut control = LaneControl::new(now);
+        assert_eq!(run(&mut control, &mut now, 3, each(1_000_000)), [2, 4]);
+        let wait = Some(Duration::from_mins(1));
+        control.throttled(wait, 3, now);
+        assert_eq!(control.poll(now), 3);
+        // One of the three had no answer yet, and is refused too.
+        control.throttled(wait, 2, now);
+        assert_eq!(control.poll(now), 2);
+
+        // A request beyond the lanes is refused, while all of them are served.
+        let mut control = LaneControl::new(now);
+        run(&mut control, &mut now, 40, |lanes| {
+            each(1_000_000)(lanes).min(10_000_000)
+        });
+        assert_eq!(control.poll(now), 16);
+        control.throttled(wait, 16, now);
+        assert_eq!(control.poll(now), 16);
     }
 
     /// Runs against an origin that accepts `limit` connections, and refuses each other one again
@@ -468,7 +602,7 @@ mod tests {
                     }
                     last = Some(second);
                     count += excess.div_ceil(10);
-                    control.throttled(Some(Duration::from_secs(1)), *now);
+                    control.throttled(Some(Duration::from_secs(1)), 0, *now);
                 }
                 *now += Duration::from_millis(100);
                 control.received(each(100_000)(lanes.min(limit)), *now);
@@ -482,7 +616,7 @@ mod tests {
         let mut now = Instant::now();
         let mut control = LaneControl::new(now);
         run(&mut control, &mut now, 30, each(1_000_000));
-        assert_eq!(control.poll(now), MAX_LANES);
+        assert_eq!(control.poll(now), DEFAULT_MAX_LANES);
         let (_, count) = refused(&mut control, &mut now, 20, 5);
         assert_eq!(control.poll(now), 4);
         assert!(count < 700, "{count} refusals");
@@ -498,10 +632,10 @@ mod tests {
         let mut now = Instant::now();
         let mut control = LaneControl::new(now);
         assert_eq!(run(&mut control, &mut now, 5, each(1_000_000)), [2, 4]);
-        control.throttled(Some(Duration::from_secs(1)), now);
+        control.throttled(Some(Duration::from_secs(1)), 0, now);
         // A second lane was refused at the same time, and is told to wait for longer.
         let wait = Duration::from_mins(5);
-        control.throttled(Some(wait), now);
+        control.throttled(Some(wait), 0, now);
         assert_eq!(control.blocked_until(), Some(now + wait));
         assert_eq!(run(&mut control, &mut now, 300, each(1_000_000)), [2]);
         assert_eq!(run(&mut control, &mut now, 5, each(1_000_000)), [2, 4]);

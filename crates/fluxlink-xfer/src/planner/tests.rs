@@ -386,7 +386,7 @@ fn deliver(
     for block in blocks {
         for _ in 0..4 {
             *now += each / 4;
-            planner.received(flight, MIB / 4, *now);
+            planner.received(flight, block, MIB / 4, *now);
         }
         assert_eq!(planner.completed(flight, block, *now), Outcome::First);
     }
@@ -401,7 +401,7 @@ fn the_last_block_is_fetched_twice_at_most() -> Result<(), Error> {
     assert_eq!((source, blocks), (slow, 0..9));
     deliver(&mut planner, first, 0..8, Duration::from_secs(1), &mut now);
     // It stops within the last block, while two others have nothing to do.
-    planner.received(first, 5, now);
+    planner.received(first, 8, 5, now);
     let others = [
         planner.add(SourceKind::Local, now),
         planner.add(SourceKind::Local, now),
@@ -413,7 +413,7 @@ fn the_last_block_is_fetched_twice_at_most() -> Result<(), Error> {
     now += Duration::from_secs(1);
     assert_eq!(planner.poll(now), []);
     // The slower copy is dropped, whichever it is.
-    planner.received(second, MIB, now);
+    planner.received(second, 8, MIB, now);
     assert_eq!(planner.completed(second, 8, now), Outcome::First);
     assert_eq!(planner.completed(first, 8, now), Outcome::Duplicate);
     assert!(planner.finished());
@@ -460,6 +460,39 @@ fn a_faster_source_takes_the_tail_of_the_slowest() -> Result<(), Error> {
     let (_, source, blocks) = only(&started(&planner.poll(now)))?;
     assert_eq!((source, blocks.end), (helper, 99));
     assert!((24..=33).contains(&blocks.len()), "{blocks:?}");
+    Ok(())
+}
+
+#[test]
+fn early_bytes_behind_a_cut_are_no_progress() -> Result<(), Error> {
+    let mut now = Instant::now();
+    let mut planner = planner(100, now)?;
+    let local = planner.add(SourceKind::Local, now);
+    let (first, ..) = only(&started(&planner.poll(now)))?;
+    deliver(&mut planner, first, 0..6, Duration::from_secs(1), &mut now);
+    // Another connection of this device is ahead and has the last block already.
+    for _ in 0..4 {
+        now += Duration::from_millis(250);
+        planner.received(first, 99, MIB / 4, now);
+    }
+    let left = |planner: &Planner| {
+        let source = planner.sources.get(&local).ok_or("no source")?;
+        let rate = source.meter.rate().ok_or("no rate")?;
+        let bytes = planner.finish(source, now).as_nanos() * u128::from(rate) / 1_000_000_000;
+        Ok::<_, Error>(bytes / u128::from(MIB / 4))
+    };
+    // 93 blocks, but for rounding.
+    assert!((370..=372).contains(&left(&planner)?));
+    planner.add(SourceKind::Helper, now);
+    let end = 99;
+    let cut = Command::Truncate { flight: first, end };
+    assert_eq!(planner.poll(now).first(), Some(&cut));
+    // The helper took the block that was there, so the same 93 are left.
+    assert!((370..=372).contains(&left(&planner)?));
+    let wasted = |planner: &Planner| planner.sources().map(|report| report.wasted).sum::<u64>();
+    assert_eq!(wasted(&planner), MIB);
+    planner.received(first, 99, 5, now);
+    assert_eq!(wasted(&planner), MIB + 5);
     Ok(())
 }
 

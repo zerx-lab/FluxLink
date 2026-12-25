@@ -400,12 +400,12 @@
 控制面大约每 30 秒检查一次下列各项。时长以 5 分钟为一格，八成以上的检查都符合，这一格才计入。两次检查之间关过共享的，后一次不算符合。撤回公告和重新登记公钥也算关过。
 
 - 公告的 `accepting` 是 `true`，并且设备一直在读取收件箱。
-- `uploadBytesPerSec` 至少是 500000，或者 `uplinkBytesPerSec` 的三成，取较小的一个。没有写 `uplinkBytesPerSec` 时，至少是 500000。
+- `uploadBytesPerSec` 至少是 `acceleration.minUploadBytesPerSec`（默认 500000），或者 `uplinkBytesPerSec` 的 `acceleration.minUplinkPercent`%（默认 30），取较小的一个。没有写 `uplinkBytesPerSec` 时，至少是前者。这两项由运营者设置，每个应用可以不同，从下一次公告起生效。用户的上传上限达不到时，向他显示“不算共享”。
 - 公告了至少一个能提供数据的内容。
-- 近 7 天通过过一次检查。社区代取发布之后，能够代取的设备不需要这一项和上一项。
+- 近 `acceleration.checkValidDays` 天（默认 7）通过过一次检查。天数由运营者设置，不随 `/config` 下发。运营者开启“采信代取声明”之后，能够代取的设备不需要这一项和上一项。
 - 没有因为检查失败而暂停。账号下有设备近 30 天暂停过时，从来没有通过检查的其他设备也要先通过一次。
 
-帮自己的设备代取不算共享，也不影响资格。
+帮自己的设备代取这个过程不算共享。只有运营者开启“采信代取声明”时，能够代取的设备才凭这一声明算作正在共享。
 
 **控制面怎样检查**
 
@@ -415,7 +415,7 @@
 - 双方在同一个网络出口后面时，通过和失败都不计。
 - 先后按签票的时刻计算，与回执什么时候交来无关。
 - 来自不同账号和不同网络的失败连续达到一定次数，设备就暂停计入。它仍会得到票据，通过检查之后恢复。
-- 控制面可以在一次撮合中另外附带至多 2 台设备来检查，因此票据可能比 `limit` 多。它们与其他票据没有区别，照常使用并交回执。
+- 控制面可以在一次撮合中另外附带几台设备来检查（默认至多 2 台，由运营者设置），因此票据可能比 `limit` 多。它们与其他票据没有区别，照常使用并交回执。
 - 附带的会话不受 `maxSessions` 限制，每台设备同时只有一个，所以宿主要始终多接待一个。拒绝它也算失败。
 
 ---
@@ -484,7 +484,8 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 <!-- requirements -->
 | 编号 | 级别 | 要求 | 强制方 | 验证 |
 |---|---|---|---|---|
-| FLH-ASSIST-23 | 不得 | 用固定的小数量限制代取设备、并行连接、预读或同时上传。去留和数量由实测的速率决定，见 [09 第 7 节](09-verified-multi-source-download.md)。只有保护内存、保护来源和用户自己设置的上限例外 | 宿主 | 接入验收 |
+| FLH-ASSIST-23 | 不得 | 用固定的小数量限制代取设备、并行连接、预读或同时上传。去留和数量由实测的速率决定，见 [09 第 7 节](09-verified-multi-source-download.md)。只有保护内存、保护来源、用户自己设置和运营者在 `/config` 中设置的上限例外 | 宿主 | 接入验收 |
+| FLH-ASSIST-33 | 必须 | 执行 `/config` 中的 `assist.maxOriginConnections`，下载的设备和代取的设备都执行。`0` 表示不另加限制。再次读到不同的值时，对正在进行的下载也生效。使用库时调用 `LaneControl::set_limit` | 宿主 | 接入验收 |
 | FLH-ASSIST-24 | 必须 | 代取设备的缓冲来自全部会话共用的一份内存预算。预算用完时回答 `Busy`，不排队。预算默认 256 MiB，宿主可以调整 | 库 | `an_exhausted_budget_refuses_until_a_cancelled_reply_returns_it` |
 
 **连续失败**
@@ -503,12 +504,12 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 | FLH-ASSIST-26 | 必须 | 只有票据的发起方能请求代取。响应方打开的流被重置，会话继续 | 库 | `the_ticket_assigns_the_roles`、`a_requester_resets_the_streams_of_a_helper` |
 | FLH-ASSIST-27 | 必须 | 一次代取最多产生一份回执，规则与内容会话相同 | 库 | `the_receipt_follows_the_rules_of_content` |
 | FLH-ASSIST-28 | 必须 | 自行去掉网址中的秘密，再计算资源哈希，不使用客户端给出的哈希。秘密不进入数据库、日志和应答 | 控制面 | `cloud:assist_urls_lose_their_secrets_and_stay_canonical`、`cloud:assist_hashes_bind_url_size_and_strong_etag_only`、`cloud:the_secret_part_of_a_signed_url_is_never_kept_or_repeated` |
-| FLH-ASSIST-29 | 必须 | 为同一账号全部符合条件的在线设备签发票据，不抽样。其他账号的设备不会被选中 | 控制面 | `cloud:every_own_device_gets_a_ticket_and_a_delivery`、`cloud:fifty_files_at_once_are_all_served`、`cloud:other_accounts_are_never_asked` |
-| FLH-ASSIST-30 | 必须 | 代取设备关闭开关，或者文件被封禁之后，不再签票和续票 | 控制面 | `cloud:an_assist_ticket_ends_when_the_helper_turns_a_switch_off`、`cloud:a_banned_file_ends_the_assist_chain` |
+| FLH-ASSIST-29 | 必须 | 为同一账号全部符合条件的在线设备签发票据，不抽样。运营者设置了 `assist.maxHelpers` 时，一个任务同时帮忙的设备不超过这个数；调低之后只续最早开始的几台。其他账号的设备不会被选中 | 控制面 | `cloud:every_own_device_gets_a_ticket_and_a_delivery`、`cloud:fifty_files_at_once_are_all_served`、`cloud:lowering_the_helper_limit_ends_the_surplus_sessions`、`cloud:other_accounts_are_never_asked` |
+| FLH-ASSIST-30 | 必须 | 代取设备关闭开关、文件被封禁，或者运营者的规则不再允许之后，不再签票和续票 | 控制面 | `cloud:an_assist_ticket_ends_when_the_helper_turns_a_switch_off`、`cloud:a_banned_file_ends_the_assist_chain`、`cloud:switching_a_function_off_ends_its_ticket_chain` |
 
 **回执。** 代取会话同样按 3.6 节存盘、签名和提交。使用库时，用 `AssistSession::finish` 代替 `Exchange::finish`，“创建 `Exchange`”相应地指创建 `AssistSession`。回执没有内容标识。`verified_bytes` 只计请求方采用的完整块。控制面不催交代取的回执，缺少它们不会使设备暂停。
 
-**会话何时结束。** 调度可能把一台设备暂停几分钟，之后又立即需要它。因此没有请求时，双方都保持会话打开，请求方照常续票。下载结束后，请求方关闭会话。
+**会话何时结束。** 调度可能把一台设备暂停几分钟，之后又立即需要它。因此没有请求时，双方都保持会话打开，请求方照常续票。下载结束后，请求方关闭会话。续票返回 `fluxlink_assist_disabled` 时，让本会话到票据到期为止，下载继续从来源和其他代取设备进行，见 4.17 节。
 
 ### 3.13 规范化网址与资源哈希
 
@@ -685,7 +686,9 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
     "transfer": { "maxUploadBytesPerSec": 0, "maxUploadPercent": 100 },
     "linkedApps": [{ "appId": 1001, "name": "..." }]
   },
-  "acceleration": { "mode": "open", "enforceAt": null, "bankedMinutes": 180, "contributorDevices": 3, "memberDevices": 5 }
+  "acceleration": { "mode": "open", "enforceAt": null, "bankedMinutes": 180, "contributorDevices": 3, "memberDevices": 5,
+                    "minUploadBytesPerSec": 500000, "minUplinkPercent": 30 },
+  "assist": { "enabled": true, "links": true, "audience": "everyone", "maxHelpers": 0, "maxOriginConnections": 0 }
 }
 ```
 
@@ -708,6 +711,7 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 | `verifiedOnlyClasses` | 文本列表 | 需要独立证据的文件类别，见 FLH-CONTENT-02 |
 | `sharing` | 对象 | 本应用的共享规则。没有登记的 `appId` 得到全局规则，`appId` 为 `null` |
 | `acceleration` | 对象 | 谁可以使用别人的设备加速，见 3.11 节 |
+| `assist` | 对象 | 自己的设备之间能做什么，见下文和 3.12 节 |
 
 `relays` 与 `probes` 的每一项：`rvId` 是节点名称，即票据中 `relay_target` 的名称；`peerId` 是节点公钥；`endpoints` 是 UDP 地址；`wsUrl` 是 UDP 不通时使用的 `wss://` 地址，可为 `null`；`region` 是供显示的地区。
 
@@ -745,6 +749,18 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 | `enforceAt` | 整数，Unix 秒，或 `null` | 规则生效的时间，至少提前 14 天公布。`null` 表示没有定下日期。日期可能改动，以最近一次读到的为准 |
 | `bankedMinutes` | 整数，分钟 | 关掉共享之后仍可使用，近 7 天须共享的时间 |
 | `contributorDevices`、`memberDevices` | 整数 | 一个账号最多几台设备同时加速。前者用于共享的账号，后者用于会员 |
+| `minUploadBytesPerSec` | 整数，字节/秒 | 上传上限不低于此值才算共享，见 3.11 节。默认 500000 |
+| `minUplinkPercent` | 整数，1–100 | 实测上行带宽的这个百分比比上一项更小时，达到它即可。默认 30 |
+
+`assist` 的字段。运营者随时可以修改，每个应用可以不同。协议和票据中没有这些规则。除最后一项外，都由控制面在撮合和续票时执行，宿主只用来决定界面显示什么：
+
+| 字段 | 类型 | 含义与处理 |
+|---|---|---|
+| `enabled` | 布尔 | `false` 时不能使用代取。已有的会话续票时返回 `fluxlink_assist_disabled`，最迟到票据到期时结束 |
+| `links` | 布尔 | `false` 时不能使用 4.20 节的连接 |
+| `audience` | 文本 | 谁可以使用代取：`everyone`，或 `member`（只限会员）。不影响 4.20 节 |
+| `maxHelpers` | 整数 | 一个下载任务同时最多几台设备帮忙。`0` 表示不限。调低之后，超出的设备在当前票据到期时停止 |
+| `maxOriginConnections` | 整数 | 每台设备为一个文件最多向来源建立几个连接。`0` 表示由软件按实测决定。由宿主执行，见 FLH-ASSIST-33 |
 
 **启动时的下限。** `CommunityGuard::new` 需要最低序号和最低代次，低于它们的策略会被拒绝。取 `/config` 的值与本机保存的值中较大的一个。本机只保存来自已验签策略的值，不保存 `/config` 的值。
 
@@ -1026,6 +1042,7 @@ fluxlink-peer-register-v1
 - 四个字段都必填。`ticketId` 写当前使用的票据。应答是 `{ ticket, ticketId, traceId, expiresAt, policySequence }`，含义与撮合的应答相同。
 - **由发起方续票。** 双方是不同账号时，响应方的请求一律返回 `fluxlink_initiator_only`。双方是同一账号的两台设备时，任一端都可以续票。
 - 代取和通用通道的票据也用这个接口续票。控制面重新检查账号、应用和在线状态。对代取还检查代取设备的开关和文件：文件被封禁时返回 `fluxlink_not_eligible`。
+- 运营者的规则不再允许时返回 `fluxlink_assist_disabled`：功能已经关闭；账号不再适用，例如代取只限会员而会员已到期，或应用改为只下载；或者这个任务帮忙的设备超过了 `assist.maxHelpers`，这时只续最早开始的几台。
 - 规则生效后，发起方失去资格时返回 `fluxlink_acceleration_locked`，见 3.11 节。
 - 有效期过半之后才能续票。过早时返回 `fluxlink_renewal_too_early`，应答给出等待的秒数。
 - 重复请求得到同一张最新的票据。发起方的回执被采信之后，不能再续票。
@@ -1140,6 +1157,7 @@ fluxlink-peer-register-v1
 | `conflict` | 409 | 重复的投诉，见 4.8 节。告诉用户，不要重试 |
 | `fluxlink_not_announced` | 409 | 重新公告，再重试一次 |
 | `fluxlink_not_eligible` | 409 | 内容、映射或代取的文件不可用。本任务不再使用它 |
+| `fluxlink_assist_disabled` | 409 | 运营者的规则不再允许续这个代取或通用通道的会话。让它到票据到期为止，照常处理回执；下载继续从来源和其他代取设备进行，文件仍然可用。`/config` 变化后或 5 分钟后可以再请求 |
 | `fluxlink_out_of_scope`、`fluxlink_renewal_too_early` | 409 | 等待 `retryAfterSecs` 后再续票。原票据到期之前，会话不受影响 |
 | `fluxlink_peer_unavailable`、`fluxlink_relay_unavailable`、`fluxlink_ticket_invalid` | 409 | 不能续票。会话到期后重新撮合 |
 | `fluxlink_peer_unregistered` | 409 | 重新登记公钥，再重试一次 |
@@ -1178,7 +1196,7 @@ fluxlink-peer-register-v1
   "tickets": [], "reason": "no_devices", "retryAfterSecs": 30 }
 ```
 
-- `tickets` 的每一项与 4.11 节相同，每台符合条件的在线设备一张。没有固定的设备数量，也没有 `limit`。能直接连接的、距离近的和上传快的排在前面。
+- `tickets` 的每一项与 4.11 节相同，每台符合条件的在线设备一张。没有固定的设备数量，也没有 `limit`；运营者设置了 `assist.maxHelpers` 时不超过它。能直接连接的、距离近的和上传快的排在前面。
 - `resourceHash` 和 `url` 是控制面算出的结果。它们与本机算出的不同时，说明实现有缺陷：不使用这些票据，按 `OK_UNUSED` 交回执。
 - 有中继时，它只用来握手和协调打洞。连接办法见 4.11 节。直接连接建立之前不传文件。
 - 网址按 3.13 节必须拒绝时，返回 `fluxlink_resource_rejected`。
@@ -1190,10 +1208,11 @@ fluxlink-peer-register-v1
 |---|---|
 | `no_devices` | 本账号没有其他在线的设备 |
 | `not_sharing` | 有其他在线的设备，但是都没有打开“帮我的其他设备”，不能代取，或者不愿意上传 |
-| `all_busy` | 设备都达到了自己的 `maxSessions`，或者未结束的票据太多 |
+| `all_busy` | 设备都达到了自己的 `maxSessions`，未结束的票据太多，或者这个任务已经有 `assist.maxHelpers` 台设备帮忙 |
 | `banned` | 这个文件或来源被封禁。不要重试 |
 | `incompatible` | 不能直接连接，也没有可用的中继协助打洞 |
-| `policy` | 应用是 `downloadOnly`，或者当前策略不允许 |
+| `policy` | 运营者关闭了代取，应用是 `downloadOnly`，或者当前策略不允许 |
+| `not_eligible` | 运营者只对会员开放代取，而本账号不是会员 |
 
 `retryAfterSecs` 为 `null` 时，重试没有用。
 
@@ -1241,10 +1260,11 @@ fluxlink-peer-register-v1
 - 本账号中使用同一个应用、已经公告的其他在线设备各得一张票据。它们不必打开 `assist`，也不必愿意上传。
 - 每台设备每分钟最多 600 次，与 4.18 节分开计数。
 - 设备退出登录或被用户移除时，控制面撤下它的公告，并吊销它的票据，已有的会话随之结束。
-- `reason` 是 `no_devices`、`all_busy` 或 `incompatible`。
+- `reason` 是 `no_devices`、`all_busy`、`incompatible` 或 `policy`。运营者关闭 `assist.links` 时返回 `policy`。
 - 每一对设备最多有 2 个有效的会话。再请求时，新的票据取代最早的一个。
 - 中继配额由运营者设定，用完之后中继不再转发。直接连接不受影响。
 - 控制面不记录会话中传送了什么，也不要求回执。
+- 续票见 4.13 节。运营者关闭 `assist.links` 之后，续票返回 `fluxlink_assist_disabled`。
 
 ---
 
@@ -1333,6 +1353,7 @@ fluxlink-peer-register-v1
 - [ ] 让一台设备交付错误的数据。有强摘要时，软件找出并停用它。没有强摘要时，软件抽查了每台设备，结果没有显示为已验证，也没有上报到目录。（FLH-ASSIST-08、FLH-ASSIST-09、FLH-ASSIST-10、FLH-ASSIST-11）
 - [ ] 断开控制面后完成一次下载。恢复之后，结果补报成功，并且只记录一次。（FLH-ASSIST-12）
 - [ ] 开发者说明每一个固定的数量上限，以及它保护什么。（FLH-ASSIST-23）
+- [ ] 在下载途中把 `assist.maxOriginConnections` 改为 `2`。下载的设备和代取的设备各自最多保留 2 个来源连接。改回 `0` 后，连接数恢复按实测决定。（FLH-ASSIST-33）
 
 **通用通道**（不使用的软件只检查最后一项）
 

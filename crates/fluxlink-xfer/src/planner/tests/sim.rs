@@ -536,7 +536,7 @@ impl Sim {
                 if let (0, Failure::OriginBusy { retry_after }) = (flow.device, failure)
                     && let Some(device) = self.devices.first_mut()
                 {
-                    device.lanes.throttled(retry_after, now);
+                    device.lanes.throttled(retry_after, 0, now);
                 }
                 continue;
             }
@@ -578,7 +578,7 @@ impl Sim {
             let span = self.layout.span(flow.pos).ok_or("block outside the file")?;
             let length = span.end - span.start;
             let part = bytes.min(length - flow.offset);
-            self.planner.received(flight, part, now);
+            self.planner.received(flight, flow.pos, part, now);
             flow.offset += part;
             bytes -= part;
             if flow.offset < length {
