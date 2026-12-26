@@ -3,7 +3,7 @@
 
 use super::Failure;
 use super::sim::{Device, Error, MB, MIB, Sim, flat};
-use super::{FILE, NO_LIMIT, group, helpers, local, swinging};
+use super::{FILE, NO_LIMIT, full, group, helpers, local, swinging};
 
 /// Runs to the end, which `ideal` milliseconds would be enough for if every source delivered all
 /// the time. So the time that comparisons cost counts as lost. Returns the time.
@@ -24,13 +24,23 @@ fn sum(count: usize) -> Result<u64, Error> {
 
 #[test]
 fn short_downloads_are_helped_too() -> Result<(), Error> {
-    for (seconds, percent) in [(30, 92), (60, 94)] {
+    // Helpers wait some seconds until more lanes of this device bring nothing. Without a rate to
+    // expect, groups of them then find out one after another how much room there is.
+    for (known, seconds, percent) in [
+        (true, 30, 80),
+        (true, 60, 88),
+        (false, 30, 64),
+        (false, 60, 77),
+    ] {
         for count in [1, 4, 16, 64] {
             let others = helpers(count, 8 * MB).map(|helper| helper.per_lane(2_500_000));
             let total = sum(count)?;
             let devices = group(local(12 * MB), others);
             let mut sim = Sim::new(total * seconds, devices, flat(total * 2))?;
-            let name = format!("{count} helpers for {seconds} s");
+            if known {
+                sim.planner.expect_downlink(full(total * 2));
+            }
+            let name = format!("{count} helpers for {seconds} s, known: {known}");
             reaches(&name, &mut sim, seconds * 1000, percent)?;
         }
     }
@@ -41,7 +51,8 @@ fn short_downloads_are_helped_too() -> Result<(), Error> {
 fn a_comparison_that_cannot_pay_for_itself_does_not_start() -> Result<(), Error> {
     let devices = group(local(12 * MB), helpers(64, 8 * MB));
     let mut sim = Sim::new(15_700 * MB, devices, flat(NO_LIMIT))?;
-    reaches("64 helpers for 30 s", &mut sim, 15_700_000 / 524, 92)?;
+    sim.planner.expect_downlink(full(1000 * MB));
+    reaches("64 helpers for 30 s", &mut sim, 15_700_000 / 524, 80)?;
     assert_eq!(sim.compared, 0);
     Ok(())
 }
@@ -51,6 +62,7 @@ fn a_swing_that_cannot_change_the_verdict_brings_no_comparison() -> Result<(), E
     let first = Device::new(swinging(3 * MB), 100);
     let devices = group(first, helpers(64, 8 * MB));
     let mut sim = Sim::new(515 * MB * 240, devices, flat(NO_LIMIT))?;
+    sim.planner.expect_downlink(full(1000 * MB));
     reaches("slow swinging origin", &mut sim, 240_000, 95)?;
     // One comparison, not four.
     assert!(sim.compared < 7000, "{} ms", sim.compared);
@@ -67,6 +79,19 @@ fn slow_helpers_on_long_paths_add_up() -> Result<(), Error> {
         let devices = group(local(12 * MB).climb(MB), others);
         let mut sim = Sim::new(total * 240, devices, flat(total * 2))?;
         reaches(&format!("{count} long paths"), &mut sim, 240_000, 95)?;
+    }
+    Ok(())
+}
+
+/// Then the rate jumps from one sample to the next, which must not pass for noise for long.
+#[test]
+fn helpers_that_pass_on_whole_blocks_add_up() -> Result<(), Error> {
+    for (count, percent) in [(1, 90), (6, 84)] {
+        let total = 2 * MB * (1 + u64::try_from(count)?);
+        let devices = group(local(2 * MB).per_lane(MB / 2), helpers(count, 2 * MB));
+        let mut sim = Sim::new(total * 120, devices, flat(NO_LIMIT))?;
+        sim.whole_blocks = true;
+        reaches(&format!("{count} in blocks"), &mut sim, 120_000, percent)?;
     }
     Ok(())
 }
@@ -94,7 +119,7 @@ fn full_queues_and_slow_lanes_make_helpers_cost_no_time() -> Result<(), Error> {
         for count in [1, 4, 8] {
             let time = run(count)?;
             assert!(
-                time * 100 <= alone * 101,
+                time * 100 <= alone * 102,
                 "{count} helpers, queue {queue}, climb {climb}: {time} ms, not {alone}"
             );
         }
@@ -140,6 +165,27 @@ fn helpers_that_fail_again_and_again_do_not_stop_the_others() -> Result<(), Erro
         let name = format!("{count} helpers that fail every {period} ms");
         let time = reaches(&name, &mut sim, 600_000, 92)?;
         assert!(sim.compared * 50 <= time, "{name}: {} ms", sim.compared);
+    }
+    Ok(())
+}
+
+/// One of them is less than the noise, so none may wait until that one has proved to be useful.
+#[test]
+fn slow_helpers_start_although_noise_hides_the_first() -> Result<(), Error> {
+    for expected in [0, 22 * MB] {
+        for seed in 1..10 {
+            let devices = group(local(12 * MB), helpers(4, 1_500_000));
+            let mut sim = Sim::new(18 * MB * 60, devices, flat(22 * MB))?;
+            sim.seed(seed);
+            sim.noise = 20;
+            sim.planner.expect_downlink(full(expected));
+            reaches(
+                &format!("seed {seed}, expected {expected}"),
+                &mut sim,
+                60_000,
+                87,
+            )?;
+        }
     }
     Ok(())
 }

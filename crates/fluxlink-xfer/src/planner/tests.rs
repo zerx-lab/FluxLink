@@ -7,7 +7,9 @@ use std::time::{Duration, Instant};
 
 use fluxlink_proto::blocks::BlockLayout;
 
-use super::{Command, Failure, FlightId, Outcome, Planner, SourceId, SourceKind, SourceState};
+use super::{
+    Command, Downlink, Failure, FlightId, Outcome, Planner, SourceId, SourceKind, SourceState,
+};
 use sim::{Curve, Device, Error, MB, MIB, Rng, Sim, flat};
 
 /// The file of the table in section 2.1.
@@ -20,6 +22,11 @@ fn local(rate: u64) -> Device {
 
 fn helpers(count: usize, rate: u64) -> impl Iterator<Item = Device> {
     std::iter::repeat_with(move || Device::new(flat(rate), 300)).take(count)
+}
+
+/// A downlink that helpers have proved to be full at `rate`.
+fn full(rate: u64) -> Downlink {
+    Downlink { rate, full: true }
 }
 
 fn group(first: Device, others: impl IntoIterator<Item = Device>) -> Vec<Device> {
@@ -92,10 +99,14 @@ fn what_is_left_of_the_downlink_is_used() -> Result<(), Error> {
 
 #[test]
 fn local_lanes_add_up_too() -> Result<(), Error> {
-    let first = local(NO_LIMIT).per_lane(3 * MB);
-    let mut sim = Sim::new(FILE, group(first, helpers(2, 8 * MB)), flat(60 * MB))?;
+    // With enough of them, this device fills the downlink by itself.
+    let first = || local(NO_LIMIT).per_lane(3 * MB);
+    let alone = Sim::new(FILE, group(first(), []), flat(60 * MB))?.finish()?;
+    assert!(alone <= FILE / (60 * MB) * 1200, "{alone} ms");
+    let mut sim = Sim::new(FILE, group(first(), helpers(2, 8 * MB)), flat(60 * MB))?;
     let time = sim.finish()?;
-    assert!(time <= FILE / (60 * MB) * 1200);
+    assert!(time * 100 <= alone * 102, "{time} ms, not {alone}");
+    assert!(sim.helped <= 80 * MB, "{} bytes", sim.helped);
     Ok(())
 }
 
@@ -127,14 +138,356 @@ fn helpers_cost_nothing_when_the_downlink_is_full() -> Result<(), Error> {
             helped.helper_weight = weight;
             // The last few of 16 slow ones are lost in the noise for three rounds.
             helped.run_to(65_000)?;
-            let paused = (1..=count)
-                .filter(|&helper| helped.is_paused(helper))
-                .count();
+            let paused = (1..=count).filter(|&helper| helped.rests(helper)).count();
             assert_eq!(paused, count, "paused with weight {weight}");
             let (alone, time) = (alone.finish()?, helped.finish()?);
             assert!(time * 100 <= alone * 102, "{count}: {time} ms, not {alone}");
         }
     }
+    Ok(())
+}
+
+/// What helpers send on a full downlink is in vain, even if they get as much of it as a local lane.
+#[test]
+fn a_full_downlink_is_not_worth_much_traffic() -> Result<(), Error> {
+    let rate = 37_500_000;
+    for (size, unknown, known) in [(500 * MB, 0, 0), (1000 * MB, 100, 0), (FILE, 110, 40)] {
+        for count in [1, 4, 16] {
+            for weight in [26, 1000, 3000] {
+                let alone = Sim::new(size, group(local(rate), []), flat(rate))?.finish()?;
+                for (expected, most) in [(0, unknown), (rate, known)] {
+                    let devices = group(local(rate), helpers(count, 8_500_000));
+                    let mut sim = Sim::new(size, devices, flat(rate))?;
+                    sim.helper_weight = weight;
+                    sim.planner.expect_downlink(full(expected));
+                    let time = sim.finish()?;
+                    let name = format!(
+                        "{size} bytes, {count} helpers, weight {weight}, expected {expected}"
+                    );
+                    assert!(sim.helped <= most * MB, "{name}: {} bytes", sim.helped);
+                    assert!(time * 100 <= alone * 102, "{name}: {time} ms, not {alone}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// This device fills the downlink too, but only with several lanes. Helpers that start before all of
+/// them are open would take their place for good.
+#[test]
+fn helpers_wait_until_this_device_does_its_best() -> Result<(), Error> {
+    let rate = 37_500_000;
+    let own = || local(NO_LIMIT).per_lane(5 * MB);
+    let alone = Sim::new(FILE, group(own(), []), flat(rate))?.finish()?;
+    for count in [1, 4, 16] {
+        for noise in [0, 10] {
+            for expected in [0, rate] {
+                let devices = group(own(), helpers(count, 8_500_000));
+                let mut sim = Sim::new(FILE, devices, flat(rate))?;
+                sim.noise = noise;
+                sim.planner.expect_downlink(full(expected));
+                let time = sim.finish()?;
+                let name = format!("{count} helpers, noise {noise}, expected {expected}");
+                assert!(sim.helped <= 80 * MB, "{name}: {} bytes", sim.helped);
+                assert!(time * 100 <= alone * 102, "{name}: {time} ms, not {alone}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Five helpers fill the downlink. Two more that try do not stay, and one of them is there at once
+/// when another one leaves.
+#[test]
+fn helpers_beyond_a_full_downlink_do_not_stay() -> Result<(), Error> {
+    let devices = group(local(10 * MB), helpers(5, 8 * MB));
+    let mut sim = Sim::new(20 * FILE, devices, flat(50 * MB))?;
+    sim.run_to(60_000)?;
+    let working = |sim: &Sim| (1..=7).filter(|&helper| sim.in_use(helper)).count();
+    assert_eq!(working(&sim), 5);
+    sim.devices.extend(helpers(2, 8 * MB));
+    let before = sim.helped;
+    sim.run_to(180_000)?;
+    assert_eq!(working(&sim), 5);
+    // 40 MB/s come from the five, whoever else has tried.
+    let rate = (sim.helped - before) / 120;
+    assert!((38 * MB..42 * MB).contains(&rate), "{rate}");
+
+    sim.leave_for_good(1);
+    sim.run_to(180_100)?;
+    assert_eq!(working(&sim), 5);
+    Ok(())
+}
+
+/// The host keeps the rate of a network for the next download there.
+#[test]
+fn a_wrong_rate_to_expect_costs_little_and_is_corrected() -> Result<(), Error> {
+    let rate = 37_500_000;
+    let mut expected = full(3 * rate);
+    for _ in 0..4 {
+        let devices = group(local(rate), helpers(16, 8_500_000));
+        let mut sim = Sim::new(FILE, devices, flat(rate))?;
+        sim.planner.expect_downlink(expected);
+        sim.finish()?;
+        let helped = sim.helped;
+        assert!(helped <= 150 * MB, "{expected:?}: {helped}");
+        expected = sim.planner.downlink().ok_or("nothing learned")?;
+    }
+    let right = rate * 9 / 10..rate * 4 / 3;
+    assert!(right.contains(&expected.rate), "{expected:?}");
+
+    // Too low a rate is noticed as soon as this device is faster.
+    let room = group(local(12 * MB), helpers(4, 8 * MB));
+    let mut sim = Sim::new(44 * MB * 60, room, flat(60 * MB))?;
+    sim.planner.expect_downlink(full(5 * MB));
+    let time = sim.finish()?;
+    assert!(time <= 68_000, "{time} ms");
+    let learned = sim.planner.downlink().ok_or("nothing learned")?;
+    assert!(learned.rate > 40 * MB, "{learned:?}");
+    Ok(())
+}
+
+/// The origin of the first download may be slow. What this device got from it alone does not show
+/// that the downlink is full, so it must not keep helpers away from the next one.
+#[test]
+fn a_rate_without_helpers_does_not_mean_a_full_downlink() -> Result<(), Error> {
+    let line = 100 * MB;
+    let mut alone = Sim::new(300 * MB, group(local(5 * MB), []), flat(line))?;
+    alone.finish()?;
+    let learned = alone.planner.downlink().ok_or("nothing learned")?;
+    assert!(!learned.full && learned.rate <= 6 * MB, "{learned:?}");
+
+    // It takes 40 s alone.
+    let devices = group(local(5 * MB), helpers(1, 8 * MB));
+    let mut next = Sim::new(200 * MB, devices, flat(line))?;
+    next.planner.expect_downlink(learned);
+    let time = next.finish()?;
+    assert!(time <= 26_000, "{time} ms");
+
+    // Helpers that bring nothing do show it.
+    let devices = group(local(30 * MB), helpers(2, 8 * MB));
+    let mut busy = Sim::new(FILE, devices, flat(30 * MB))?;
+    busy.finish()?;
+    let learned = busy.planner.downlink().ok_or("nothing learned")?;
+    assert!(learned.full, "{learned:?}");
+    Ok(())
+}
+
+#[test]
+fn a_burst_at_the_start_is_not_the_rate_of_the_network() -> Result<(), Error> {
+    let burst: Curve = Box::new(|time| if time < 1500 { 100 * MB } else { 12 * MB });
+    let mut sim = Sim::new(600 * MB, group(local(NO_LIMIT), []), burst)?;
+    sim.finish()?;
+    let learned = sim.planner.downlink().ok_or("nothing learned")?;
+    assert!(learned.rate <= 14 * MB, "{learned:?}");
+    Ok(())
+}
+
+/// A boost that ends does not count once helpers have shown what the line carries.
+#[test]
+fn a_boost_does_not_hide_that_the_downlink_is_full() -> Result<(), Error> {
+    let boost: Curve = Box::new(|time| if time < 12_000 { 46 * MB } else { 40 * MB });
+    let devices = group(local(NO_LIMIT), helpers(2, 8 * MB));
+    let mut sim = Sim::new(FILE, devices, boost)?;
+    sim.finish()?;
+    let learned = sim.planner.downlink().ok_or("nothing learned")?;
+    assert!(learned.full && learned.rate <= 44 * MB, "{learned:?}");
+    Ok(())
+}
+
+/// Each drop ends the test of a helper without a result. What was known before still holds.
+#[test]
+fn dropped_connections_do_not_make_a_full_downlink_unknown() -> Result<(), Error> {
+    let line = 30 * MB;
+    let devices = group(local(NO_LIMIT).per_lane(4 * MB), helpers(8, 8 * MB));
+    let mut sim = Sim::new(FILE, devices, flat(line))?;
+    sim.fixed_lanes = Some(16);
+    sim.planner.expect_downlink(full(line));
+    while sim.time < 80_000 {
+        sim.run_to(sim.time + 2900)?;
+        sim.fail(0, Failure::Lost);
+    }
+    let working = (1..=8).filter(|&helper| sim.in_use(helper)).count();
+    assert!(working <= 3, "{working} helpers work");
+    Ok(())
+}
+
+#[test]
+fn an_origin_that_keeps_dropping_connections_does_not_keep_helpers_away() -> Result<(), Error> {
+    let first = local(NO_LIMIT).per_lane(MB);
+    let mut sim = Sim::new(FILE, group(first, helpers(4, 8 * MB)), flat(200 * MB))?;
+    sim.fixed_lanes = Some(16);
+    while sim.time < 40_000 {
+        sim.run_to(sim.time + 1900)?;
+        sim.fail(0, Failure::Lost);
+    }
+    let working = (1..=4).filter(|&helper| sim.in_use(helper)).count();
+    assert!(working >= 3, "{working} helpers work");
+    Ok(())
+}
+
+/// The host adds as many as are wanted, and looks for another one if none is left to take over.
+#[test]
+fn a_host_that_follows_what_is_wanted_finds_neither_too_many_nor_too_few() -> Result<(), Error> {
+    let line = 40 * MB;
+    let mut sim = Sim::new(4 * FILE, group(local(10 * MB), []), flat(line))?;
+    sim.planner.expect_downlink(full(line));
+    let follow = |sim: &mut Sim, until| -> Result<usize, Error> {
+        let mut found = 0;
+        while sim.time < until {
+            sim.run_to(sim.time + 100)?;
+            let wanted = sim.planner.helpers_wanted();
+            sim.devices.extend(helpers(wanted.min(100), 8 * MB));
+            found += wanted;
+        }
+        Ok(found)
+    };
+    let found = follow(&mut sim, 25_000)?;
+    assert!((4..=6).contains(&found), "{found} were found");
+    let before = sim.helped;
+    follow(&mut sim, 30_000)?;
+    assert!(
+        sim.helped - before >= 28 * MB * 5,
+        "{}",
+        sim.helped - before
+    );
+
+    for helper in 1..sim.devices.len() {
+        if sim.rests(helper) {
+            sim.leave_for_good(helper);
+        }
+    }
+    let working = (1..sim.devices.len()).find(|&helper| sim.in_use(helper));
+    sim.leave_for_good(working.ok_or("no helper works")?);
+    let found = follow(&mut sim, 45_000)?;
+    assert!((1..=2).contains(&found), "{found} took over");
+    Ok(())
+}
+
+/// Its session ends with an error first, and then the host removes it.
+#[test]
+fn a_fast_helper_that_is_lost_is_replaced_by_enough_others() -> Result<(), Error> {
+    let others = helpers(1, 24 * MB).chain(helpers(4, 6 * MB));
+    let mut sim = Sim::new(4 * FILE, group(local(10 * MB), others), flat(34 * MB))?;
+    sim.run_to(30_000)?;
+    let all = sim.planner.sources();
+    let helpers = all.filter(|report| report.kind == SourceKind::Helper);
+    let slow: Vec<_> = helpers.map(|report| report.id).skip(1).collect();
+    let now = sim.now();
+    let recent = now.checked_sub(Duration::from_secs(3)).ok_or("too early")?;
+    let rates = sim.planner.gauge.window(recent).ok_or("no rates")?;
+    sim.planner.keep_for(slow, 0, now);
+    sim.planner.filled(rates, now);
+    sim.run_to(sim.time + 1000)?;
+    assert!(sim.in_use(1) && (2..=5).all(|slow| sim.rests(slow)));
+    assert!(sim.fail(1, Failure::Lost));
+    sim.leave_for_good(1);
+    sim.run_to(sim.time + 200)?;
+    let working = (2..=5).filter(|&slow| sim.in_use(slow)).count();
+    assert!(working >= 2, "{working} took over");
+    Ok(())
+}
+
+/// The first one still speeds up when the others start. They must not get the credit for that, and
+/// must not all come back because the rate fell while the fast one was stopped for a comparison.
+#[test]
+fn helpers_beside_one_that_fills_the_downlink_are_paused() -> Result<(), Error> {
+    for (slow, count) in [(6, 4), (3, 8), (20, 3)] {
+        for delay in [100, 300] {
+            let mut others: Vec<_> = helpers(1, 40 * MB)
+                .chain(helpers(count, slow * MB))
+                .collect();
+            for other in &mut others {
+                other.delay = delay;
+            }
+            let mut sim = Sim::new(4 * FILE, group(local(10 * MB), others), flat(34 * MB))?;
+            sim.run_to(120_000)?;
+            let working = (1..=count + 1).filter(|&helper| sim.in_use(helper)).count();
+            assert!(
+                (1..=2).contains(&working),
+                "{count} of {slow} MB/s after {delay} ms: {working} work"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// They would get the credit for what the lanes bring.
+#[test]
+fn helpers_step_back_if_this_device_gets_more_lanes_after_all() -> Result<(), Error> {
+    let devices = group(local(10 * MB), helpers(1, 8 * MB));
+    let mut sim = Sim::new(FILE, devices, flat(100 * MB))?;
+    while !sim.in_use(1) {
+        sim.run_to(sim.time + sim.step)?;
+    }
+    sim.run_to(sim.time + 500)?;
+    let now = sim.now();
+    sim.planner.lanes_changed(now);
+    sim.planner.set_climbing(true);
+    sim.planner.poll(now);
+    // It completes its block first.
+    sim.run_to(sim.time + 1000)?;
+    assert!(sim.rests(1) && !sim.is_paused(1));
+    Ok(())
+}
+
+/// Near the end, this device may have nothing left to ask for. That is no failure of the origin.
+#[test]
+fn nobody_is_wanted_for_the_last_blocks() -> Result<(), Error> {
+    let devices = group(local(100_000), helpers(2, 8 * MB));
+    let mut sim = Sim::new(400 * MB, devices, flat(NO_LIMIT))?;
+    while !sim.planner.finished() {
+        sim.run_to(sim.time + sim.step)?;
+        // At first it is really silent, until the first block starts.
+        let all = sim.planner.helpers_wanted() == usize::MAX;
+        assert!(
+            !all || sim.time < 5000,
+            "all are wanted after {} ms",
+            sim.time
+        );
+    }
+    Ok(())
+}
+
+/// The host asks other devices only for as many as are needed.
+#[test]
+fn helpers_are_wanted_only_while_there_is_room() -> Result<(), Error> {
+    let run = |rate, downlink, expected, until| -> Result<Sim, Error> {
+        let mut sim = Sim::new(FILE, group(local(rate), []), flat(downlink))?;
+        sim.planner.expect_downlink(full(expected));
+        sim.run_to(until)?;
+        Ok(sim)
+    };
+    // This device alone is as fast as the network was before.
+    let sim = run(30 * MB, 30 * MB, 30 * MB, 20_000)?;
+    assert_eq!(
+        (sim.planner.helpers_wanted(), sim.planner.is_full()),
+        (0, true)
+    );
+    // It may be faster by now, so one is worth a try after a while.
+    let sim = run(30 * MB, 30 * MB, 30 * MB, 40_000)?;
+    assert_eq!(sim.planner.helpers_wanted(), 1);
+    // More lanes may still make this device faster by itself.
+    let sim = run(30 * MB, 30 * MB, 0, 4000)?;
+    assert_eq!(sim.planner.helpers_wanted(), 0);
+    let sim = run(30 * MB, 30 * MB, 0, 6000)?;
+    assert_eq!(
+        (sim.planner.helpers_wanted(), sim.planner.is_full()),
+        (1, false)
+    );
+    // 30 of 40 MB/s are missing, and one like this device brings 10.
+    let sim = run(10 * MB, 40 * MB, 40 * MB, 6000)?;
+    assert_eq!(sim.planner.helpers_wanted(), 3);
+    // The rest takes only some seconds.
+    let sim = run(100 * MB, 200 * MB, 200 * MB, 24_000)?;
+    assert_eq!(sim.planner.helpers_wanted(), 0);
+
+    let mut down = run(10 * MB, 40 * MB, 0, 5000)?;
+    let first = down.devices.first_mut().ok_or("no device")?;
+    first.outage = Some((5000..60_000, Failure::Lost));
+    down.run_to(7500)?;
+    assert_eq!(down.planner.helpers_wanted(), usize::MAX);
     Ok(())
 }
 
@@ -346,6 +699,7 @@ fn a_thousand_helpers_share_the_largest_number_of_blocks() -> Result<(), Error> 
         flat(NO_LIMIT),
     )?;
     sim.step = 400;
+    sim.planner.expect_downlink(full(1020 * MB));
     let time = sim.finish()?;
     assert!(time <= size / (1020 * MB) * 1250);
     Ok(())
@@ -427,6 +781,47 @@ fn the_last_block_is_fetched_twice_at_most() -> Result<(), Error> {
     assert!(!planner.finished());
     let (_, _, blocks) = only(&started(&planner.poll(now)))?;
     assert_eq!(blocks, 4..5);
+    Ok(())
+}
+
+/// Until then it looks as if the origin is down, and all helpers are wanted.
+#[test]
+fn a_late_first_byte_ends_the_search_at_once() -> Result<(), Error> {
+    let mut now = Instant::now();
+    let mut planner = planner(100, now)?;
+    planner.add(SourceKind::Local, now);
+    let (first, ..) = only(&started(&planner.poll(now)))?;
+    while planner.helpers_wanted() == 0 {
+        now += Duration::from_millis(100);
+        planner.poll(now);
+    }
+    assert_eq!(planner.helpers_wanted(), usize::MAX);
+    now += Duration::from_millis(100);
+    planner.received(first, 0, 5, now);
+    planner.poll(now);
+    assert_eq!(planner.helpers_wanted(), 0);
+    Ok(())
+}
+
+/// Whatever is decided about it while it completes its last block.
+#[test]
+fn a_retired_helper_does_not_come_back() -> Result<(), Error> {
+    let mut now = Instant::now();
+    let mut planner = planner(100, now)?;
+    let local = planner.add(SourceKind::Local, now);
+    let (first, ..) = only(&started(&planner.poll(now)))?;
+    deliver(&mut planner, first, 0..6, Duration::from_secs(1), &mut now);
+    let helper = planner.add(SourceKind::Helper, now);
+    let (flight, source, blocks) = only(&started(&planner.poll(now)))?;
+    assert_eq!(source, helper);
+    planner.received(flight, blocks.start, 5, now);
+    planner.retire(helper, now);
+    planner.keep_for(vec![helper], 0, now);
+    planner.received(flight, blocks.start, MIB - 5, now);
+    let outcome = planner.completed(flight, blocks.start, now);
+    assert_eq!(outcome, Outcome::First);
+    let left: Vec<_> = planner.sources().map(|report| report.id).collect();
+    assert_eq!(left, [local]);
     Ok(())
 }
 

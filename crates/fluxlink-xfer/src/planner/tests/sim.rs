@@ -123,6 +123,8 @@ struct Flow {
     frozen: u64,
     cut: bool,
     rate: u64,
+    /// Received, but not reported yet, see [`Sim::whole_blocks`].
+    held: u64,
 }
 
 /// One connection, which carries the flows of a source one after another.
@@ -154,6 +156,8 @@ pub(super) struct Sim {
     pub(super) faults: u64,
     /// Whether connections speed up only step by step.
     pub(super) slow_start: bool,
+    /// Whether helpers pass on a block only when they have all of it.
+    pub(super) whole_blocks: bool,
     /// Lanes of this device, if not found out by measurement.
     pub(super) fixed_lanes: Option<usize>,
     pub(super) step: u64,
@@ -196,6 +200,7 @@ impl Sim {
             noise: 0,
             faults: 0,
             slow_start: true,
+            whole_blocks: false,
             fixed_lanes: None,
             step: 50,
             time: 0,
@@ -230,6 +235,12 @@ impl Sim {
     pub(super) fn in_use(&self, device: usize) -> bool {
         self.report(device)
             .is_some_and(|report| matches!(report.state, SourceState::Active | SourceState::Idle))
+    }
+
+    /// Whether the helper sends nothing because it would not help.
+    pub(super) fn rests(&self, device: usize) -> bool {
+        self.report(device)
+            .is_some_and(|report| matches!(report.state, SourceState::Paused | SourceState::Spare))
     }
 
     pub(super) fn is_paused(&self, device: usize) -> bool {
@@ -299,6 +310,8 @@ impl Sim {
             }
             let (kind, wanted) = if index == 0 {
                 let wanted = self.fixed_lanes.unwrap_or_else(|| device.lanes.poll(now));
+                let climbs = self.fixed_lanes.is_none() && device.lanes.is_climbing();
+                self.planner.set_climbing(climbs);
                 (SourceKind::Local, wanted)
             } else {
                 (SourceKind::Helper, 1)
@@ -351,6 +364,7 @@ impl Sim {
                         frozen: 0,
                         cut: false,
                         rate: 0,
+                        held: 0,
                     });
                 }
                 Command::Truncate { flight, end } => {
@@ -566,6 +580,14 @@ impl Sim {
         mut bytes: u64,
         now: Instant,
     ) -> Result<(), Error> {
+        if self.whole_blocks && flow.device != 0 {
+            let span = self.layout.span(flow.pos).ok_or("block outside the file")?;
+            flow.held += bytes;
+            if flow.held < span.end - span.start {
+                return Ok(());
+            }
+            bytes = std::mem::take(&mut flow.held);
+        }
         if let Some(device) = self.devices.get_mut(flow.device) {
             device.lanes.received(bytes, now);
         }

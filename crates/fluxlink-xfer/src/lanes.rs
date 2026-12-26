@@ -287,6 +287,17 @@ impl LaneControl {
         self.lanes
     }
 
+    /// Whether more lanes may still make this device faster by itself. False as soon as the last
+    /// increase did not show in its first measurement, and while the origin refuses more.
+    #[must_use]
+    pub fn is_climbing(&self) -> bool {
+        match self.phase {
+            Phase::Measure { .. } => self.lanes < self.limit,
+            Phase::Try { count, .. } => count == 0,
+            Phase::Rest { .. } | Phase::Recover { .. } => false,
+        }
+    }
+
     /// When to call [`Self::poll`] again.
     #[must_use]
     pub fn next_deadline(&self) -> Instant {

@@ -9,12 +9,16 @@
 //!   and helpers from its end. A helper gets the next run just before the current one ends.
 //! - Without free blocks, a source takes over the tail of the run that would finish last. When
 //!   only one block of it is left, at most two sources race for that block.
-//! - Helpers that bring nothing are paused, as measured by stopping them all for a moment. They
-//!   return as soon as the origin is throttled, breaks or slows down.
+//! - Helpers start in groups, as many as the downlink has room for. More follow only if the total
+//!   rate rises by what they deliver. [`Planner::helpers_wanted`] tells how many the host should
+//!   find.
+//! - Helpers that bring nothing are paused, as measured when they start and later by stopping some
+//!   of them for a moment. They return as soon as the origin is throttled, breaks or slows down.
 //!
 //! No rule limits the number of sources.
 
 mod gauge;
+mod growth;
 mod pool;
 mod trial;
 
@@ -29,6 +33,8 @@ use std::time::{Duration, Instant};
 use fluxlink_proto::blocks::BlockLayout;
 
 use gauge::{Gauge, Meter, bytes_in, later, rate_of, time_for};
+pub use growth::Downlink;
+use growth::Growth;
 use pool::Pool;
 use trial::Trial;
 
@@ -38,10 +44,6 @@ const FLOW_GAP: Duration = Duration::from_secs(2);
 const PATIENCE: Duration = Duration::from_secs(10);
 /// Each stall in a row doubles [`PATIENCE`] up to this, for an origin with a very late first byte.
 const MAX_PATIENCE: Duration = Duration::from_secs(80);
-/// Helpers join as soon as the local rate is known, if this much time is left at that rate.
-const WORTH_HELP: Duration = Duration::from_secs(10);
-/// Otherwise they join this long after the local download started.
-const HELPERS_JOIN: Duration = Duration::from_secs(5);
 /// A helper fetches at least this much at once, and ten times its first-byte delay.
 const HELPER_RUN: Duration = Duration::from_secs(8);
 const HELPER_DELAYS: u32 = 10;
@@ -56,8 +58,6 @@ const RETRY: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs
 const BUSY_RETRY: (Duration, Duration) = (Duration::from_secs(5), Duration::from_mins(1));
 /// How often to look again while sources are idle or helpers are observed.
 const TICK: Duration = Duration::from_millis(500);
-/// How often to look at the local rate until helpers join.
-const JOIN_TICK: Duration = Duration::from_millis(100);
 /// Deadlines are at least this far apart.
 const MIN_TICK: Duration = Duration::from_millis(10);
 
@@ -126,9 +126,11 @@ pub enum Outcome {
 pub enum SourceState {
     /// A flight is under way.
     Active,
-    /// Nothing to do that it could finish in time, or helpers do not take part yet, or it is
-    /// stopped for some seconds to measure what it brings.
+    /// Nothing to do that it could finish in time, or it is stopped for some seconds to measure
+    /// what it brings.
     Idle,
+    /// The helper was not needed so far. It starts when the downlink has room for it.
+    Spare,
     /// The helper brought nothing. It returns when the origin slows down, or for another try.
     Paused,
     /// Waiting to be tried again after a failure.
@@ -154,6 +156,8 @@ pub struct SourceReport {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Duty {
     Works,
+    /// Not started yet, since nothing showed that it is needed.
+    Spares,
     /// Paused, since the helpers together brought nothing.
     Pauses,
     /// Goes after its current block.
@@ -180,6 +184,10 @@ struct Source {
     until: Option<Instant>,
     /// Stopped by the running comparison, at least once.
     tested: bool,
+    /// Last time it was paused.
+    paused: Option<Instant>,
+    /// Its rate before it stalled or was lost.
+    lost: u64,
     delivered: u64,
     wasted: u64,
 }
@@ -188,7 +196,10 @@ impl Source {
     fn new(kind: SourceKind) -> Self {
         Self {
             kind,
-            duty: Duty::Works,
+            duty: match kind {
+                SourceKind::Local => Duty::Works,
+                SourceKind::Helper => Duty::Spares,
+            },
             current: None,
             queued: None,
             meter: Meter::default(),
@@ -199,6 +210,8 @@ impl Source {
             stalls: 0,
             until: None,
             tested: false,
+            paused: None,
+            lost: 0,
             delivered: 0,
             wasted: 0,
         }
@@ -208,13 +221,13 @@ impl Source {
         self.kind == SourceKind::Helper
     }
 
-    /// Ends its pause. Returns whether it had one.
+    /// Lets it work if it was paused or not started. Returns whether it was.
     fn resume(&mut self) -> bool {
-        let paused = self.duty == Duty::Pauses;
-        if paused {
+        let rests = matches!(self.duty, Duty::Pauses | Duty::Spares);
+        if rests {
             self.duty = Duty::Works;
         }
-        paused
+        rests
     }
 
     fn waits(&self, now: Instant) -> bool {
@@ -292,6 +305,8 @@ impl Source {
             SourceState::Waiting
         } else if self.duty == Duty::Pauses {
             SourceState::Paused
+        } else if self.duty == Duty::Spares {
+            SourceState::Spare
         } else {
             SourceState::Idle
         }
@@ -360,9 +375,7 @@ pub struct Planner {
     commands: Vec<Command>,
     gauge: Gauge,
     trial: Trial,
-    /// When helpers join. Set by the first local request.
-    helpers_join: Option<Instant>,
-    joined: bool,
+    growth: Growth,
     /// No new local request before this.
     origin_until: Option<Instant>,
     /// Last local data, at first the first local request.
@@ -386,8 +399,7 @@ impl Planner {
             commands: Vec::new(),
             gauge: Gauge::new(now),
             trial: Trial::new(now),
-            helpers_join: None,
-            joined: false,
+            growth: Growth::new(),
             origin_until: None,
             local_data: None,
             clock: now,
@@ -396,7 +408,8 @@ impl Planner {
         }
     }
 
-    /// Adds a source. Add the local ones first, or helpers start without waiting for them.
+    /// Adds a source. Add the local ones first, or helpers start without waiting for them. A
+    /// helper starts when it is needed.
     pub fn add(&mut self, kind: SourceKind, now: Instant) -> SourceId {
         self.touch(now);
         let id = SourceId(self.next_source);
@@ -404,6 +417,8 @@ impl Planner {
         self.sources.insert(id, Source::new(kind));
         if kind == SourceKind::Local {
             self.unsettle(now);
+        } else {
+            self.growth.supply();
         }
         id
     }
@@ -413,7 +428,7 @@ impl Planner {
         self.touch(now);
         self.drop_flights(id, now);
         if let Some(source) = self.sources.remove(&id) {
-            self.on_leave(&source, now);
+            self.on_leave(id, &source, now);
         }
     }
 
@@ -459,6 +474,8 @@ impl Planner {
         self.gauge.add(source.kind, bytes, now);
         if !source.is_helper() {
             self.local_data = Some(now);
+            // The origin is back, so the host must not go on looking for everyone.
+            self.changed |= self.growth.wants_all();
         } else if source.last_data.is_none() {
             self.trial.arrived = true;
         }
@@ -633,7 +650,7 @@ impl Planner {
             gone = source.duty == Duty::Leaves && source.current.is_none();
         }
         if gone && let Some(source) = self.sources.remove(&flight.source) {
-            self.on_leave(&source, now);
+            self.on_leave(flight.source, &source, now);
         }
         Some(flight)
     }
@@ -712,6 +729,9 @@ impl Planner {
         let wait = |after: Duration| Some(later(now, after.max(RETRY.0)));
         match failure {
             Failure::Stalled | Failure::Lost => {
+                if rate > 0 {
+                    source.lost = rate;
+                }
                 source.meter.forget();
                 source.back_off(RETRY, now);
                 if failure == Failure::Stalled {
@@ -749,16 +769,16 @@ impl Planner {
             self.unsettle(now);
             self.recall(now);
         } else {
-            self.lose_helper(tested, rate, now);
+            self.lose_helper(id, tested, rate, now);
         }
     }
 
-    fn on_leave(&mut self, source: &Source, now: Instant) {
+    fn on_leave(&mut self, id: SourceId, source: &Source, now: Instant) {
         if source.is_helper() {
             let rate = source.meter.rate().unwrap_or(0);
-            self.lose_helper(source.tested, rate, now);
+            self.lose_helper(id, source.tested, rate, now);
             if matches!(source.duty, Duty::Works | Duty::Leaves) {
-                self.replace_helper(rate, now);
+                self.replace_helper(source.meter.rate().unwrap_or(source.lost), now);
             }
         } else {
             self.unsettle(now);
@@ -791,7 +811,7 @@ impl Planner {
                 (source.failures == 0 && source.delivered > 0)
                     || self.origin_until.is_none_or(|until| until <= now)
             }
-            SourceKind::Helper => self.joined && !self.holds(source),
+            SourceKind::Helper => !self.holds(source),
         };
         allowed && source.duty == Duty::Works && !source.waits(now)
     }
@@ -834,14 +854,6 @@ impl Planner {
     }
 
     fn dispatch(&mut self, now: Instant) {
-        if !self.joined {
-            let rate = self.sources.values().map(|source| source.flow(now)).sum();
-            let left = time_for(self.pool.left_bytes(), rate);
-            self.joined = (rate > 0 && left >= WORTH_HELP)
-                || self.helpers_join.is_some_and(|join| join <= now)
-                || self.is_origin_down(now);
-            self.trial.alone = self.trial.alone.max(rate);
-        }
         let mut load = Load {
             rate: 0,
             alone: false,
@@ -1046,7 +1058,7 @@ impl Planner {
             source.current = Some(flight);
         }
         if !source.is_helper() {
-            self.helpers_join.get_or_insert(later(now, HELPERS_JOIN));
+            self.growth.begin(now);
             self.local_data.get_or_insert(now);
         }
         if let Some(other) = rival.and_then(|rival| self.flights.get_mut(&rival)) {
@@ -1082,6 +1094,9 @@ impl Planner {
             }
         };
         let enabled = |source: &&Source| source.duty != Duty::Disabled;
+        if self.growth.is_open() && self.sources.values().any(|source| enabled(&source)) {
+            at(later(now, TICK));
+        }
         for source in self.sources.values().filter(enabled) {
             if let Some(flight) = source.current.and_then(|id| self.flights.get(&id)) {
                 at(later(flight.last, source.patience()));
@@ -1100,9 +1115,6 @@ impl Planner {
         }
         self.trial.deadline().into_iter().for_each(&mut at);
         self.origin_until.into_iter().for_each(&mut at);
-        if !self.joined && self.helpers_join.is_some() {
-            at(later(now, JOIN_TICK));
-        }
         due.map(|due| due.max(later(now, MIN_TICK)))
     }
 }

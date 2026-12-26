@@ -486,6 +486,9 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 |---|---|---|---|---|
 | FLH-ASSIST-23 | 不得 | 用固定的小数量限制代取设备、并行连接、预读或同时上传。去留和数量由实测的速率决定，见 [09 第 7 节](09-verified-multi-source-download.md)。只有保护内存、保护来源、用户自己设置和运营者在 `/config` 中设置的上限例外 | 宿主 | 接入验收 |
 | FLH-ASSIST-33 | 必须 | 执行 `/config` 中的 `assist.maxOriginConnections`，下载的设备和代取的设备都执行。`0` 表示不另加限制。再次读到不同的值时，对正在进行的下载也生效。使用库时调用 `LaneControl::set_limit` | 宿主 | 接入验收 |
+| FLH-ASSIST-34 | 必须 | 本机的下行还有余量时才请求代取，已经跑满时不请求，也不增加代取设备。使用库时，`Planner::helpers_wanted` 大于零才请求 | 宿主 | 接入验收 |
+| FLH-ASSIST-35 | 应当 | 为每个网络保存 `Planner::downlink` 的两个字段，下次在同一个网络上下载时交给 `Planner::expect_downlink`。它只留在本机，不上报 | 宿主 | 接入验收 |
+| FLH-ASSIST-36 | 应当 | 社区设备暂停之后结束它的会话并提交回执，让它去帮助别人。自己的设备可以保持连接 | 宿主 | 接入验收 |
 | FLH-ASSIST-24 | 必须 | 代取设备的缓冲来自全部会话共用的一份内存预算。预算用完时回答 `Busy`，不排队。预算默认 256 MiB，宿主可以调整 | 库 | `an_exhausted_budget_refuses_until_a_cancelled_reply_returns_it` |
 
 **连续失败**

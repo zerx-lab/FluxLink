@@ -1,4 +1,4 @@
-//! Finds out whether the helpers make the download faster.
+//! Finds out whether the helpers that work still make the download faster.
 //!
 //! That depends mostly on what is left of the downlink. If there is room, every helper adds its
 //! rate. So it is enough to stop a few of them, the slowest first, and to see whether the total
@@ -12,7 +12,6 @@
 //! needs proof. If the rate was not steady, the helpers return first, and the mean of the rates
 //! before and after the stop is compared, for up to [`ROUNDS`] stops.
 
-use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 
 use super::gauge::{Window, bytes_in, later};
@@ -99,22 +98,22 @@ impl Evidence {
     }
 }
 
-fn square(value: i128) -> i128 {
+pub(super) fn square(value: i128) -> i128 {
     value.saturating_mul(value)
 }
 
 /// Helpers are useful if the total rate falls by at least 30 % of theirs.
-fn is_useful(gain: i128, group: i128) -> bool {
+pub(super) fn is_useful(gain: i128, group: i128) -> bool {
     10 * gain >= 3 * group
 }
 
 /// Less than two standard errors.
-fn is_noise(gain: i128, error: i128) -> bool {
+pub(super) fn is_noise(gain: i128, error: i128) -> bool {
     square(gain) <= error.saturating_mul(4)
 }
 
 /// Whether the gain is below that limit by more than some standard errors.
-fn is_useless(gain: i128, group: i128, error: i128, errors: i128) -> bool {
+pub(super) fn is_useless(gain: i128, group: i128, error: i128, errors: i128) -> bool {
     let margin = 3 * group - 10 * gain;
     margin > 0 && square(margin) >= error.saturating_mul(square(10 * errors))
 }
@@ -144,8 +143,10 @@ pub(super) struct Trial {
     pub(super) alone: u64,
     /// A new helper delivers since the last comparison.
     pub(super) arrived: bool,
+    /// When stopped helpers were last put back to work.
+    returned: Option<Instant>,
     /// Last time the local sources changed or failed, or paused helpers came back.
-    unsettled: Instant,
+    pub(super) unsettled: Instant,
 }
 
 impl Trial {
@@ -166,6 +167,7 @@ impl Trial {
             enough: None,
             alone: 0,
             arrived: false,
+            returned: None,
             unsettled: now,
         }
     }
@@ -224,13 +226,14 @@ impl Planner {
     /// Ends a running comparison without a result. It has cost some time, so the next one waits.
     pub(super) fn interrupt(&mut self, now: Instant) {
         if self.is_comparing() {
-            self.end_comparison();
+            self.end_comparison(now);
             self.trial.review_at = later(now, self.trial.spacing);
         }
     }
 
-    fn end_comparison(&mut self) {
+    fn end_comparison(&mut self, now: Instant) {
         self.changed = true;
+        self.trial.returned = Some(now);
         self.trial.phase = Phase::Watch;
         self.trial.share = FIRST_SHARE;
         self.trial.evidence = Evidence::default();
@@ -246,7 +249,8 @@ impl Planner {
     }
 
     /// A helper failed or left that delivered at `rate`.
-    pub(super) fn lose_helper(&mut self, tested: bool, rate: u64, now: Instant) {
+    pub(super) fn lose_helper(&mut self, id: SourceId, tested: bool, rate: u64, now: Instant) {
+        self.disturb_growth(id, rate, now);
         let returns = matches!(
             self.trial.phase,
             Phase::Return(_) | Phase::Full(_) | Phase::Rest(_)
@@ -257,11 +261,12 @@ impl Planner {
         }
     }
 
-    /// Lets all paused helpers work. Returns whether there were any.
-    fn resume_paused(&mut self, now: Instant) -> bool {
+    /// Lets all paused helpers work, and with `spares` also those that never did. Returns whether
+    /// there were any.
+    fn resume_paused(&mut self, spares: bool, now: Instant) -> bool {
         let mut any = false;
         for source in self.sources.values_mut() {
-            any |= source.resume();
+            any |= (spares || source.duty == Duty::Pauses) && source.resume();
         }
         self.trial.retry_at = None;
         self.trial.enough = None;
@@ -276,42 +281,41 @@ impl Planner {
     /// Puts all helpers back to work, since the origin does worse than before.
     pub(super) fn recall(&mut self, now: Instant) {
         self.interrupt(now);
-        if self.resume_paused(now) {
+        let down = self.is_origin_down(now);
+        self.growth.reopen(down, now);
+        if down {
+            self.want_all();
+        }
+        if self.resume_paused(down, now) {
             self.trial.pause = PAUSE;
             let last = self.trial.judged_at.unwrap_or(now);
             self.trial.review_at = later(last, PAUSE);
         }
     }
 
-    /// A working helper that delivered at `rate` is gone for good. The fastest paused ones that
-    /// make up for at least 90 % of it return, or all of them if its rate is not known.
+    /// A working helper that delivered at `rate` is gone for good. The fastest others that make up
+    /// for most of it take its place, and if that leaves room, more follow. They had to share a
+    /// full downlink when they were measured, so they are faster than they seem. One that was not
+    /// counts as just as fast.
     pub(super) fn replace_helper(&mut self, rate: u64, now: Instant) {
-        let paused = self.sources.iter();
-        let paused = paused.filter(|(_, source)| source.duty == Duty::Pauses);
-        let rate_of = |source: &Source| source.meter.rate().unwrap_or(0);
-        let mut paused: Vec<_> = paused.map(|(&id, source)| (rate_of(source), id)).collect();
-        if paused.is_empty() {
+        self.changed = true;
+        self.growth.reopen(false, now);
+        let reserve = self.reserve();
+        if reserve.is_empty() {
+            // The host has to find another one.
             return;
         }
         self.interrupt(now);
-        paused.sort_unstable_by_key(|&(rate, _)| Reverse(rate));
         let mut covered = 0_u64;
-        let short = |&&(other, _): &&(u64, SourceId)| {
-            let short = rate == 0 || covered < rate / 10 * 9;
-            covered = covered.saturating_add(other);
-            short
-        };
-        let count = paused.iter().take_while(short).count();
-        if count == paused.len() {
-            self.resume_paused(now);
-            return;
-        }
-        for (_, id) in paused.into_iter().take(count) {
+        for (other, id) in reserve {
             if let Some(source) = self.sources.get_mut(&id) {
                 source.resume();
             }
+            covered = covered.saturating_add(other.unwrap_or(rate));
+            if covered >= rate / 4 * 3 {
+                break;
+            }
         }
-        self.changed = true;
     }
 
     /// Whether this device gets nothing from the origin at present.
@@ -319,11 +323,14 @@ impl Planner {
         let local = || self.sources.values().filter(|source| !source.is_helper());
         // While it refuses more lanes, it may still serve the others.
         let refuses = self.origin_until.is_some_and(|until| until > now);
+        // Near the end, nothing may be left for this device to ask for.
+        let waits = |source: &Source| {
+            source.current.is_some() || source.until.is_some_and(|until| until > now)
+        };
+        let silent = |last| now.saturating_duration_since(last) > FLOW_GAP;
         local().all(|source| source.duty == Duty::Disabled)
             || (refuses && !local().any(|source| source.is_flowing(now)))
-            || self
-                .local_data
-                .is_some_and(|last| now.saturating_duration_since(last) > FLOW_GAP)
+            || (self.local_data.is_some_and(silent) && local().any(waits))
     }
 
     /// Takes the next step of the comparison.
@@ -335,7 +342,11 @@ impl Planner {
         }
         let passed = |since: Instant, span| now >= later(since, span);
         match self.trial.phase {
-            Phase::Watch => self.watch(now),
+            Phase::Watch => {
+                if !self.grow(now) {
+                    self.watch(now);
+                }
+            }
             Phase::Drain(since) => {
                 let stops = |source: &&Source| source.tested || source.duty == Duty::Pauses;
                 let mut stopped = self.sources.values().filter(stops);
@@ -378,7 +389,9 @@ impl Planner {
                 // The download ends before they could be judged.
                 self.trial.retry_at = None;
             } else {
-                self.resume_paused(now);
+                self.trial.retry_at = None;
+                self.trial.enough = None;
+                self.growth.retry(now);
             }
         }
         let steady = later(self.trial.unsettled, STEADY);
@@ -396,6 +409,12 @@ impl Planner {
             return;
         }
         if let Some(before) = self.gauge.window(now.checked_sub(PART).unwrap_or(now)) {
+            // Helpers that have just started still speed up. Compared with that, a stop shows too
+            // little and would have to be repeated.
+            let rises = 100 * before.drift > FIRST_SHARE * before.total() / 2;
+            if rises && self.growth.doubts_since(now, LONG_STOP) {
+                return;
+            }
             self.stop_some(before, now);
         }
     }
@@ -403,6 +422,11 @@ impl Planner {
     /// Reacts to rates that are far from those of the last comparison.
     fn watch_rates(&mut self, now: Instant) {
         let since = now.checked_sub(RECENT).unwrap_or(now);
+        // The rates fell because helpers were stopped, and they need a moment to come back.
+        let since = self
+            .trial
+            .returned
+            .map_or(since, |returned| since.max(later(returned, STEADY)));
         let Some(recent) = self.gauge.window(since) else {
             return;
         };
@@ -444,10 +468,7 @@ impl Planner {
             group = group.saturating_add(rate);
             count += 1;
         }
-        let left = self.pool.left_bytes();
-        let total = u64::try_from(before.total()).unwrap_or(0);
-        let payback = self.payback(before);
-        if count == 0 || left < bytes_in(group, payback) || left < bytes_in(total, ENDING) {
+        if count == 0 || !self.pays_to_stop(group, before) {
             return false;
         }
         for source in self.sources.values_mut() {
@@ -461,6 +482,13 @@ impl Planner {
         }
         self.stop_tested(before, now);
         true
+    }
+
+    /// Whether enough is left at these rates to stop helpers that deliver at `group`.
+    pub(super) fn pays_to_stop(&self, group: u64, rates: Window) -> bool {
+        let left = self.pool.left_bytes();
+        let total = u64::try_from(rates.total()).unwrap_or(0);
+        left >= bytes_in(group, self.payback(rates)) && left >= bytes_in(total, ENDING)
     }
 
     fn stop_tested(&mut self, before: Window, now: Instant) {
@@ -555,7 +583,14 @@ impl Planner {
 
     /// There is room for the stopped helpers at these rates, and so for all others that work.
     fn approve(&mut self, rates: Window, now: Instant) {
-        self.end_comparison();
+        self.end_comparison(now);
+        self.trial.spacing = self.trial.spacing.saturating_mul(2).min(REVIEW);
+        self.proven(rates, now);
+    }
+
+    /// All helpers that work are useful at these rates.
+    pub(super) fn proven(&mut self, rates: Window, now: Instant) {
+        self.growth.trust(now);
         if self
             .trial
             .room
@@ -566,14 +601,19 @@ impl Planner {
         if self.trial.retry_at.is_none() {
             self.trial.pause = PAUSE;
         }
-        self.trial.spacing = self.trial.spacing.saturating_mul(2).min(REVIEW);
-        self.settle_until(REVIEW, now);
+        self.settle(now);
     }
 
-    fn settle_until(&mut self, next: Duration, now: Instant) {
+    /// Only a comparison can tell whether the helpers are useful.
+    pub(super) fn review_now(&mut self, now: Instant) {
+        self.trial.review_at = now;
+    }
+
+    /// The helpers that work were judged just now.
+    pub(super) fn settle(&mut self, now: Instant) {
         self.trial.judged_at = Some(now);
         self.trial.arrived = false;
-        self.trial.review_at = later(now, next);
+        self.trial.review_at = later(now, REVIEW);
     }
 
     /// Pauses the stopped helpers except the fastest that fill what is left of the downlink. If
@@ -581,13 +621,27 @@ impl Planner {
     fn reject(&mut self, gain: i128, error: i128, silent: Window, now: Instant) {
         // Less than 2 % of the total is as good as nothing.
         let filled = 50 * gain <= silent.total() || is_noise(gain, error);
-        let mut room = if filled { 0 } else { gain };
+        let kept = self.keep_for(self.tested(), if filled { 0 } else { gain }, now);
+        self.miss(kept, silent, now);
+        let share = self.trial.share.saturating_mul(2).min(100);
+        self.end_comparison(now);
+        self.trial.share = share;
+        if kept || !self.stop_some(silent, now) {
+            self.trial.share = FIRST_SHARE;
+        }
+    }
+
+    /// Keeps the fastest of these helpers that fill `room`, and pauses the others. Returns whether
+    /// any stays.
+    pub(super) fn keep_for(&mut self, ids: Vec<SourceId>, mut room: i128, now: Instant) -> bool {
         let rate = |id: &SourceId| self.sources.get(id).and_then(|source| source.meter.rate());
-        let mut tested = self.tested();
-        tested.sort_unstable_by_key(|id| Reverse(rate(id)));
+        let mut ids: Vec<_> = ids.into_iter().map(|id| (rate(&id), id)).collect();
+        ids.sort_unstable();
         let mut kept = false;
-        for id in tested {
-            let Some(source) = self.sources.get_mut(&id) else {
+        for (_, id) in ids.into_iter().rev() {
+            // One that leaves must not be kept by a pause.
+            let source = self.sources.get_mut(&id);
+            let Some(source) = source.filter(|source| source.duty == Duty::Works) else {
                 continue;
             };
             // Not worth it for less than 10 % of what the helper sends.
@@ -598,20 +652,21 @@ impl Planner {
                 continue;
             }
             source.duty = Duty::Pauses;
+            source.paused = Some(now);
             self.halt(id, now);
         }
-        self.trial.enough = Some(silent);
+        kept
+    }
+
+    /// More helpers than those that work bring nothing at these rates.
+    pub(super) fn filled(&mut self, rates: Window, now: Instant) {
+        self.growth.fill(rates.total());
+        self.trial.enough = Some(rates);
         self.trial.room = None;
         if self.trial.retry_at.is_none() {
             self.trial.retry_at = Some(later(now, self.trial.pause));
             self.trial.pause = self.trial.pause.saturating_mul(2).min(MAX_PAUSE);
         }
-        self.settle_until(REVIEW, now);
-        let share = self.trial.share.saturating_mul(2).min(100);
-        self.end_comparison();
-        self.trial.share = share;
-        if kept || !self.stop_some(silent, now) {
-            self.trial.share = FIRST_SHARE;
-        }
+        self.settle(now);
     }
 }
