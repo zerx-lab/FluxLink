@@ -59,14 +59,16 @@ impl ResourceHash {
     }
 }
 
-/// Relation between requester and helper.
-///
-/// 2 is reserved for helpers from the community. Decoding refuses it like an unknown number.
+/// Relation between requester and helper. Decoding refuses every number without a variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum AssistKind {
     /// Both devices belong to one user.
     OwnDevices = 1,
+    /// The devices belong to different users. The helper agreed to serve the community, while
+    /// the protocol asks nothing of the requester: who may get help is up to the control plane.
+    /// Neither trusts the other: the host MUST NOT send a URL that carries a secret.
+    Community = 2,
 }
 
 impl AssistKind {
@@ -79,6 +81,7 @@ impl AssistKind {
     pub const fn from_u8(raw: u8) -> Option<Self> {
         match raw {
             1 => Some(Self::OwnDevices),
+            2 => Some(Self::Community),
             _ => None,
         }
     }
@@ -363,6 +366,14 @@ mod tests {
         expected.extend([0xAB; 32]);
         assert_eq!(wire.as_slice(), expected);
         assert_eq!(AssistClaims::decode(&wire)?, claims()?);
+
+        let community = AssistClaims {
+            kind: AssistKind::Community,
+            ..claims()?
+        };
+        let wire = community.encode();
+        assert_eq!(wire.get(..2), Some([0x01, 0x02].as_slice()));
+        assert_eq!(AssistClaims::decode(&wire)?, community);
         Ok(())
     }
 
@@ -394,8 +405,7 @@ mod tests {
                 Err(ProtoError::UnsupportedVersion(version))
             );
         }
-        // 2 is reserved for the community.
-        for raw in [0, 2, 3, u8::MAX] {
+        for raw in [0, 3, u8::MAX] {
             assert_eq!(
                 with_head(1, raw),
                 Err(ProtoError::UnknownTag {

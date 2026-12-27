@@ -1,6 +1,6 @@
 # 12 · 加速资格：贡献或会员
 
-状态：**规则、检查、接口与后台已在 FluxCloud 实现，终止码已在 `fluxlink-path` 实现。默认模式是 `open`，不拒绝任何请求。社区代取和 FluxDown 的三个开关还没有实现。** 本文说的“代取”与“代取发布”都指社区代取；已经实现的自己设备之间的代取不算共享，也不改变这里的规则。约定谁可以使用社区 P2P 加速、怎样确认贡献是真的，以及 FluxLink 与 FluxCloud 各自负责什么。宿主须做的事见 [11 第 3.11 节](11-host-integration.md)，代取与校验见 [09](09-verified-multi-source-download.md)。
+状态：**规则、检查、接口与后台已在 FluxCloud 实现，终止码已在 `fluxlink-path` 实现。默认模式是 `open`，不拒绝任何请求。社区代取的撮合已经实现，默认关闭，签名与争议还没有；FluxDown 的三个开关还没有实现。** 本文说的“代取”与“代取发布”都指社区代取；已经实现的自己设备之间的代取不算共享，也不改变这里的规则。约定谁可以使用社区 P2P 加速、怎样确认贡献是真的，以及 FluxLink 与 FluxCloud 各自负责什么。宿主须做的事见 [11 第 3.11 节](11-host-integration.md)，代取与校验见 [09](09-verified-multi-source-download.md)。
 
 ## 1. 规则
 

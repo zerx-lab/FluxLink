@@ -846,7 +846,7 @@ mod tests {
         };
         let (version, rest) = claims.split_first().ok_or("empty claims")?;
         let (_, resource) = rest.split_first().ok_or("short claims")?;
-        let community = [&[*version, 2][..], resource].concat();
+        let unassigned = [&[*version, 3][..], resource].concat();
         let no_resource = [&[*version, 1][..], &[0; 32]].concat();
         let short = claims.split_last().ok_or("empty claims")?.1.to_vec();
         let long = [claims, &[0]].concat();
@@ -883,7 +883,7 @@ mod tests {
             ),
             ("no claims", with_claims(Vec::new())?),
             ("claims of a linked app", with_claims(vec![1, 0, 0, 0, 2])?),
-            ("reserved kind", with_claims(community)?),
+            ("unassigned kind", with_claims(unassigned)?),
             ("no resource", with_claims(no_resource)?),
             ("short claims", with_claims(short)?),
             ("long claims", with_claims(long)?),

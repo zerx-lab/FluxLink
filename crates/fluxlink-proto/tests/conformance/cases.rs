@@ -274,13 +274,17 @@ fn device_link_ticket() -> Result<TicketPayload, Failure> {
     })
 }
 
-/// Claims for help between two devices of one user.
-fn own_device_claims() -> Result<Vec<u8>, Failure> {
+fn assist_claims(kind: AssistKind) -> Result<Vec<u8>, Failure> {
     let claims = AssistClaims {
-        kind: AssistKind::OwnDevices,
+        kind,
         resource: ResourceHash::new([0xA5; 32])?,
     };
     Ok(claims.encode().to_vec())
+}
+
+/// Claims for help between two devices of one user.
+fn own_device_claims() -> Result<Vec<u8>, Failure> {
+    assist_claims(AssistKind::OwnDevices)
 }
 
 fn assist_ticket(app_claims: Vec<u8>) -> Result<TicketPayload, Failure> {
@@ -320,6 +324,10 @@ fn tickets() -> Result<Vec<Case>, Failure> {
         ("experimental-scope", experimental_ticket(vec![0xC0, 0xDE])?),
         ("assist-direct", assist_ticket(own_device_claims()?)?),
         ("assist-relayed", relayed_assist_ticket()?),
+        (
+            "assist-community",
+            assist_ticket(assist_claims(AssistKind::Community)?)?,
+        ),
         ("device-link", device_link_ticket()?),
     ] {
         cases.push(ticket_case(name, &issue(payload))?);
@@ -367,8 +375,7 @@ fn refused_assist_claims() -> Result<Vec<(&'static str, TicketPayload)>, Failure
         ("assist-claims-empty", assist_ticket(Vec::new())?),
         ("assist-claims-version-2", altered(0, &[1], &[2])?),
         ("assist-kind-zero", altered(1, &[1], &[0])?),
-        // Reserved for help between members of the community.
-        ("assist-kind-community", altered(1, &[1], &[2])?),
+        ("assist-kind-unassigned", altered(1, &[1], &[3])?),
         ("assist-resource-zero", altered(2, &[0xA5; 32], &[0; 32])?),
         (
             "assist-claims-truncated",

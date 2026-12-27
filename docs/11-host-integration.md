@@ -420,13 +420,13 @@
 
 ---
 
-### 3.12 代取：自己的设备
+### 3.12 代取
 
-**请求方**正在下载一个文件。同一账号的另一台设备是**代取设备**：它自己访问原始来源，把取得的字节经加密会话交给请求方。会话的规则见 [10 第 5.9 节](10-protocol-specification.md)，设计的理由见 [09 第 6 节](09-verified-multi-source-download.md)。
+**请求方**正在下载一个文件。同一账号的另一台设备，或者同意互助的其他用户的设备，是**代取设备**：它自己访问原始来源，把取得的字节经加密会话交给请求方。会话的规则见 [10 第 5.9 节](10-protocol-specification.md)，设计的理由见 [09 第 6 节](09-verified-multi-source-download.md)。
 
 FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址、地址和 HTTP 的要求都由宿主执行。代取设备在 `AssistOrigin::open` 里检查，全部通过之后才访问来源。
 
-代取其他用户要的文件还没有规范，不得实现。
+除另有说明外，本节的要求对两类代取设备都适用。其他用户的设备另有要求，见本节末尾的“社区代取”。
 
 **同意与配对**
 
@@ -435,7 +435,7 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 |---|---|---|---|---|
 | FLH-ASSIST-01 | 必须 | [上传] 用户打开“帮我的其他设备”之后，才公告 `assist: true` 并代取。这个开关默认关闭，与另外两个开关分别征得同意 | 宿主 | 接入验收 |
 | FLH-ASSIST-02 | 必须 | 使用代取或打开开关之前，说明下面列出的事项 | 宿主 | 接入验收 |
-| FLH-ASSIST-03 | 必须 | 每一对设备第一次互助之前，在两边各由用户确认一次，并保存对方的节点标识。对方的标识改变时重新确认。登录同一个账号不等于可信。请求方把没有确认的设备写进 `excludePeers`，代取设备以 `Policy` 拒绝没有确认的请求方 | 宿主 | 接入验收 |
+| FLH-ASSIST-03 | 必须 | 同一账号的每一对设备第一次互助之前，在两边各由用户确认一次，并保存对方的节点标识。对方的标识改变时重新确认。登录同一个账号不等于可信。请求方把没有确认的设备写进 `excludePeers`，代取设备以 `Policy` 拒绝没有确认的请求方 | 宿主 | 接入验收 |
 | FLH-ASSIST-04 | 必须 | 用户关闭开关或撤回同意之后，立即结束代取会话，并重新公告 | 宿主 | 接入验收 |
 
 必须说明的事项：
@@ -451,7 +451,7 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 <!-- requirements -->
 | 编号 | 级别 | 要求 | 强制方 | 验证 |
 |---|---|---|---|---|
-| FLH-ASSIST-05 | 必须 | 发给控制面之前，按 3.13 节去掉网址中的秘密。完整的网址只经加密会话交给自己的设备 | 宿主 | `conformance/v1/resource-hash.json` |
+| FLH-ASSIST-05 | 必须 | 发给控制面之前，按 3.13 节去掉网址中的秘密。完整的网址只经加密会话交给代取设备 | 宿主 | `conformance/v1/resource-hash.json` |
 | FLH-ASSIST-06 | 不得 | 代取需要 Cookie、`Authorization` 或其他附加请求头的资源，以及关闭了证书校验的下载 | 宿主 | 接入验收 |
 | FLH-ASSIST-07 | 必须 | 本机对来源的第二个分段请求成功之后，才请求代取。只能用一次的链接会因此被识别出来，不会被代取用掉 | 宿主 | 接入验收 |
 | FLH-ASSIST-08 | 必须 | 有发布者公布的强摘要时，用它核对完成的文件。不符时，重新向来源取得各设备交付的块，找出并停用给错数据的设备 | 宿主 | 接入验收 |
@@ -507,8 +507,24 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 | FLH-ASSIST-26 | 必须 | 只有票据的发起方能请求代取。响应方打开的流被重置，会话继续 | 库 | `the_ticket_assigns_the_roles`、`a_requester_resets_the_streams_of_a_helper` |
 | FLH-ASSIST-27 | 必须 | 一次代取最多产生一份回执，规则与内容会话相同 | 库 | `the_receipt_follows_the_rules_of_content` |
 | FLH-ASSIST-28 | 必须 | 自行去掉网址中的秘密，再计算资源哈希，不使用客户端给出的哈希。秘密不进入数据库、日志和应答 | 控制面 | `cloud:assist_urls_lose_their_secrets_and_stay_canonical`、`cloud:assist_hashes_bind_url_size_and_strong_etag_only`、`cloud:the_secret_part_of_a_signed_url_is_never_kept_or_repeated` |
-| FLH-ASSIST-29 | 必须 | 为同一账号全部符合条件的在线设备签发票据，不抽样。运营者设置了 `assist.maxHelpers` 时，一个任务同时帮忙的设备不超过这个数；调低之后只续最早开始的几台。其他账号的设备不会被选中 | 控制面 | `cloud:every_own_device_gets_a_ticket_and_a_delivery`、`cloud:fifty_files_at_once_are_all_served`、`cloud:lowering_the_helper_limit_ends_the_surplus_sessions`、`cloud:other_accounts_are_never_asked` |
+| FLH-ASSIST-29 | 必须 | 为同一账号全部符合条件的在线设备签发票据，不抽样。运营者设置了 `assist.maxHelpers` 时，一个任务同时帮忙的设备不超过这个数；调低之后只续最早开始的几台。请求没有写 `community: true` 时，其他账号的设备不会被选中 | 控制面 | `cloud:every_own_device_gets_a_ticket_and_a_delivery`、`cloud:fifty_files_at_once_are_all_served`、`cloud:lowering_the_helper_limit_ends_the_surplus_sessions`、`cloud:other_accounts_are_never_asked` |
 | FLH-ASSIST-30 | 必须 | 代取设备关闭开关、文件被封禁，或者运营者的规则不再允许之后，不再签票和续票 | 控制面 | `cloud:an_assist_ticket_ends_when_the_helper_turns_a_switch_off`、`cloud:a_banned_file_ends_the_assist_chain`、`cloud:switching_a_function_off_ends_its_ticket_chain` |
+
+**社区代取**
+
+票据声明的种类是 `2`。协议不限制谁可以请求，资格与数量由控制面按用户类型决定。
+
+<!-- requirements -->
+| 编号 | 级别 | 要求 | 强制方 | 验证 |
+|---|---|---|---|---|
+| FLH-ASSIST-37 | 必须 | “请其他用户帮忙”与“[上传] 帮其他用户下载”是两个独立的开关，默认关闭。打开之前说明：链接会交给陌生人；帮忙的设备会用自己的真实 IP 地址和流量访问陌生人给出的地址 | 宿主 | 接入验收 |
+| FLH-ASSIST-38 | 不得 | 把可能含有秘密的网址交给其他用户的设备。规范化去掉过任何内容，或者网址带有查询参数时，都不请求社区代取 | 宿主 | 接入验收 |
+| FLH-ASSIST-39 | 必须 | 按票据声明中签名的种类区分两类设备，不依据应答或投递里的其他字段。没有请求社区代取时，拒绝种类为 `2` 的票据 | 宿主 | 接入验收 |
+| FLH-ASSIST-40 | 必须 | 没有强摘要时，除了 FLH-ASSIST-09 的 3 块，再从社区设备交付的块中随机抽查十分之一。不符时的处理相同 | 宿主 | 接入验收 |
+| FLH-ASSIST-41 | 必须 | 含有社区设备的数据并且只经过抽查时，标为“未完整校验”，并以 `community` 上报 | 宿主 | 接入验收 |
+| FLH-ASSIST-42 | 必须 | 只在请求方要求、代取设备同意、双方都没有被封禁，并且运营者的规则允许时，才为不同账号签发代取票据。每次续票重新检查，只有请求方可以续票 | 控制面 | `cloud:strangers_help_only_when_the_operator_and_both_users_agreed`、`cloud:each_kind_of_user_has_its_own_limit`、`cloud:links_with_secrets_and_banned_accounts_stay_out_of_the_community`、`cloud:community_help_ends_with_the_right_to_it` |
+
+社区设备交付的块还没有签名，给错数据的设备只会被这一次下载停用，见 [10](10-protocol-specification.md) 的待定事项。
 
 **回执。** 代取会话同样按 3.6 节存盘、签名和提交。使用库时，用 `AssistSession::finish` 代替 `Exchange::finish`，“创建 `Exchange`”相应地指创建 `AssistSession`。回执没有内容标识。`verified_bytes` 只计请求方采用的完整块。控制面不催交代取的回执，缺少它们不会使设备暂停。
 
@@ -928,6 +944,7 @@ fluxlink-peer-register-v1
 | `accepting` | 布尔 | 现在接受其他账号的请求。省略等于 `true`。没有打开 `helpCommunity` 时总是按 `false` 处理。`false` 时不会被选为其他账号的响应方，已有的会话也不再续票 |
 | `pausedBy` | 文本 | 打开了 `helpCommunity`、但是 `accepting` 为 `false` 的原因：`metered`（按流量计费的网络）、`schedule`（不在允许的时段）、`daily_limit`（达到每日上传量）、`battery`、`vpn`、`disk` 或 `other`。只用来向用户显示 |
 | `assist` | 布尔 | 能够为自己的其他设备代取，见 3.12 节。还要打开 `helpOwnDevices`，并且 `uploadBytesPerSec` 大于 0，才会被选中。省略等于 `false` |
+| `assistCommunity` | 布尔 | 也能够为其他账号代取。还要打开 `helpCommunity`，正在接受社区请求，并且 `uploadBytesPerSec` 大于 0，才会被选中。省略等于 `false` |
 | `maxSessions` | 整数 | 最多同时接待几个会话。`0` 或省略表示不限。按上传速度填写，每个会话至少分到约 100 KB/s，否则一次请求可能超过 30 秒的时限。每张还在有效期内、本机没有交回执的票据算一个，控制面也这样计算。另外始终多接待一个，见 FLH-ACCEL-06 |
 | `network.ipv6` | 布尔 | 有可用的 IPv6 |
 | `network.inbound` | 布尔 | 外部可以主动连入：有公网地址，或已建立端口映射 |
@@ -1190,6 +1207,7 @@ fluxlink-peer-register-v1
 | `resource.etag` | 文本 | 来源给出的 ETag。没有或者是弱 ETag 时仍然可以代取 |
 | `relay` | 布尔 | 与 4.11 节相同，省略等于 `false`。直接连接失败之后，写 `true` 再请求一次。没有可用的中继时，仍然签发直接连接的票据 |
 | `excludePeers` | 节点标识列表 | 不要选用的设备，例如已经连上的，最多 256 个 |
+| `community` | 布尔 | 也请其他账号的设备帮忙，省略等于 `false`。先按 FLH-ASSIST-38 确认完整的网址不含秘密 |
 | `requestId` | 文本 | 与 4.11 节相同 |
 
 应答：
@@ -1200,6 +1218,7 @@ fluxlink-peer-register-v1
 ```
 
 - `tickets` 的每一项与 4.11 节相同，每台符合条件的在线设备一张。没有固定的设备数量，也没有 `limit`；运营者设置了 `assist.maxHelpers` 时不超过它。能直接连接的、距离近的和上传快的排在前面。
+- 请求写了 `community: true` 时，应答另有 `communityHelpers`：这个账号的每个下载可用的社区帮手数，`0` 表示不能使用。暂时无法判断时省略。社区设备排在自己的设备之后，每个账号至多选用几台，并计入应用的每日签票额度。
 - `resourceHash` 和 `url` 是控制面算出的结果。它们与本机算出的不同时，说明实现有缺陷：不使用这些票据，按 `OK_UNUSED` 交回执。
 - 有中继时，它只用来握手和协调打洞。连接办法见 4.11 节。直接连接建立之前不传文件。
 - 网址按 3.13 节必须拒绝时，返回 `fluxlink_resource_rejected`。
@@ -1239,7 +1258,7 @@ fluxlink-peer-register-v1
 | `reportId` | 32 个小写十六进制字符，每次下载随机生成一次。重试时不变 |
 | `taskId`、`resource` | 与代取撮合相同 |
 | `root` | 完成的文件的 BLAKE3 哈希。它只作记录，不会让任何人使用这个哈希 |
-| `verification` | `verified`：与发布者公布的强摘要相符。`origin_only`：全部字节直接来自来源。`own_devices`：含有自己的设备交付的数据，只经过抽查。`mismatch`：核对不符 |
+| `verification` | `verified`：与发布者公布的强摘要相符。`origin_only`：全部字节直接来自来源。`own_devices`：含有自己的设备交付的数据，只经过抽查。`community`：含有其他用户的设备交付的数据，只经过抽查。`mismatch`：核对不符 |
 | `originBytes`、`peerBytes` | 直接来自来源的字节数，以及来自设备的字节数 |
 | `startedAt`、`durationMs` | 开始的时刻和用时 |
 

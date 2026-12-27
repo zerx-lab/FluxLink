@@ -787,6 +787,9 @@ mod tests {
         valid.validate_window()?;
         assert_eq!(valid.assist_claims()?.encode().as_slice(), claims);
         assert_eq!(valid.responder_app_id()?, 1000);
+        let community = [&[1, 2], [7_u8; 32].as_slice()].concat();
+        let decoded = ticket(&community).assist_claims()?;
+        assert_eq!(decoded.kind, crate::assist::AssistKind::Community);
 
         for scope in [AppScope::P2SP, AppScope::DEVICE_LINK] {
             let other = TicketPayload {
@@ -804,7 +807,7 @@ mod tests {
         for (invalid, why) in [
             (Vec::new(), "empty"),
             ([&[2, 1], [7_u8; 32].as_slice()].concat(), "unknown version"),
-            ([&[1, 2], [7_u8; 32].as_slice()].concat(), "community"),
+            ([&[1, 3], [7_u8; 32].as_slice()].concat(), "unknown kind"),
             ([&[1, 1], [0_u8; 32].as_slice()].concat(), "zero resource"),
             ([&[1, 1], [7_u8; 31].as_slice()].concat(), "short"),
             ([&[1, 1], [7_u8; 33].as_slice()].concat(), "long"),

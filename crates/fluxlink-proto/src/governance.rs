@@ -201,9 +201,10 @@ impl Grant {
     }
 }
 
-/// Lets one device of a user fetch from an origin with the help of another. It names no
-/// mapping and no verified content, so no enrollment is involved. The host must have
-/// authenticated both peers as devices of the same user that consent to this use.
+/// Lets one device fetch from an origin with the help of another. It names no mapping and no
+/// verified content, so no enrollment is involved. The host must have authenticated both peers
+/// and have their consent to this use. The kind in `claims` must state whether they are devices
+/// of one user: the endpoints rely on it to decide how far to trust each other.
 #[derive(Debug)]
 pub struct AssistGrant {
     /// The app of both devices.
