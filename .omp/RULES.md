@@ -4,9 +4,9 @@
 
 1. **测试必须用 `cargo nextest run`**：所有单元/集成测试一律使用 `cargo nextest run`（迭代期优先 `-p <crate> <filter>`），**禁止使用 `cargo test`**；唯一例外是显式验证 doctest 时使用 `cargo test --doc`。
 2. **依赖必须经审核且经用户确认**：
-   - 未经用户明确确认，严禁新增第三方 crate（ADR D1–D5 已定案清单见 `docs/06-roadmap-and-decisions.md`；实际首次写入 `Cargo.toml` 仍须确认版本与 feature）。
+   - 未经用户明确确认，严禁新增第三方 crate（首次写入 `Cargo.toml` 时一并确认版本与 feature）。
    - 严禁引入无人维护、已归档、存在未修复 RUSTSEC 公告或功能残缺的 crate；引入前须核验维护活跃度、跨平台完整性与许可证。
-   - 许可硬红线（ADR D1）：仅允许 `Apache-2.0 / MIT / BSD / ISC / Zlib / CC0` 等宽松许可，**严禁 GPL / LGPL / AGPL / MPL / SSPL**（严禁引入 EasyTier 或照搬其代码）。
+   - 许可硬红线：仅允许 `Apache-2.0 / MIT / BSD / ISC / Zlib / CC0` 等宽松许可，**严禁 GPL / LGPL / AGPL / MPL / SSPL**（严禁引入 EasyTier 或照搬其代码）。
    - 依赖统一在根 `[workspace.dependencies]` 管理并精简 `default-features`；任何依赖改动后必须运行 `cargo deny check`。
 3. **禁止 `unsafe`（确需必须先获豁免）**：
    - Workspace 默认 `unsafe_code = "forbid"`，全仓零 `unsafe`。

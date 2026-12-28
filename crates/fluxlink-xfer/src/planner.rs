@@ -2,8 +2,7 @@
 //!
 //! A source is one origin connection of this device, or one helper. [`Planner`] does no I/O and
 //! reads no clock: the host reports what happens, runs the [`Command`]s of [`Planner::poll`], and
-//! calls it again after each event or at [`Planner::next_deadline`]. The rules are those of
-//! `docs/09-verified-multi-source-download.md`, section 7:
+//! calls it again after each event or at [`Planner::next_deadline`]. The rules:
 //!
 //! - Every source fetches one long run of blocks at a time, local ones from the start of the file
 //!   and helpers from its end. A helper gets the next run just before the current one ends.

@@ -34,7 +34,7 @@ fn crypto_provider(aes_instructions: bool) -> CryptoProvider {
     // Set the provider locally; never depend on a host's process-wide rustls defaults.
     #[expect(
         deprecated,
-        reason = "ADR D2 pins ring; optional hybrid KX comes from noq"
+        reason = "ring is the only provider; optional hybrid KX comes from noq"
     )]
     let mut provider = rustls::crypto::ring::default_provider();
     quic::prefer_fast_cipher_suite(&mut provider, aes_instructions);

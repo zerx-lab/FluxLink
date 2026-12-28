@@ -1,5 +1,5 @@
 # FluxLink 依赖合规、安全与维护活跃度门禁（cargo deny check）
-# 对应 ADR D1（Apache-2.0 宽松许可白名单）与项目依赖治理红线。
+# 对应 Apache-2.0 宽松许可白名单与项目依赖治理红线。
 
 [graph]
 all-features = true
@@ -57,7 +57,7 @@ deny = [
     { crate = "serde_yaml", reason = "上游已归档停止维护，请使用活跃替代（如 serde_yml / toml / serde_json）" },
     { crate = "openssl", reason = "传输层统一走 rustls / noq，不引入 OpenSSL 系统 C 依赖" },
     { crate = "openssl-sys", reason = "传输层统一走 rustls / noq，不引入 OpenSSL 系统 C 依赖" },
-    { crate = "easytier-core", reason = "ADR D1 明确禁止引入 LGPL-3.0 的 EasyTier 内核" },
+    { crate = "easytier-core", reason = "禁止引入 LGPL-3.0 的 EasyTier 内核" },
 ]
 skip = []
 skip-tree = []

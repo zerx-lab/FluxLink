@@ -1,6 +1,6 @@
 # FluxLink 开发与 AI 协作指南
 
-FluxLink 是面向中国大陆与全球复杂网络环境的 Rust P2P NAT 穿透、高速直连传输与内容校验核心库（**Apache-2.0**）。完整架构与已定案 ADR（D1–D5、D12–D13）见 `README.md` 与 `docs/01`–`07`。
+FluxLink 是面向中国大陆与全球复杂网络环境的 Rust P2P NAT 穿透、高速直连传输与内容校验核心库（**Apache-2.0**）。架构与用法见 `README.md`。功能状态以代码和测试为准，仓库不保留设计稿；`docs/10`、`docs/11` 是与代码核对的协议与宿主契约。
 
 ---
 
@@ -30,7 +30,7 @@ fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶
 
 ## 2. 标准 AI 开发工作流
 
-1. **先读契约再动手**：查阅 `docs/` 对应设计文档与目标文件；新增/修改公开类型或 trait 前，先用 `lsp` 查引用。
+1. **先读契约再动手**：阅读目标代码与测试，涉及协议或宿主时再读 `docs/10`、`docs/11`；新增/修改公开类型或 trait 前，先用 `lsp` 查引用。
 2. **先审批再引依赖**：需要新 crate 时，先完成第 3 节「依赖准入核验」，向用户列出候选 crate 的活跃度、功能覆盖、许可证与 feature 裁剪方案，获确认后再加入根 `[workspace.dependencies]`。
 3. **小步实现、零 panic / 零 unsafe / 克制 clone**：
    - 所有错误使用 `thiserror` 明确建模并以 `?` 传播。
@@ -56,7 +56,7 @@ fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶
 
 1. **持续活跃维护**：检查 crates.io / 仓库近 12 个月提交与发版记录、issue/PR 响应；严禁引入已归档、长期无维护或带 RUSTSEC `unmaintained`/`unsound` 公告的 crate。
 2. **功能完整且贴合目标平台**：核实对 Linux / macOS / Windows、IPv4/IPv6、Tokio 异步与本仓核心协议的真实支持（避免拼凑残缺玩具 crate 或引入重型冗余依赖）。
-3. **许可证白名单（ADR D1）**：仅接受 `Apache-2.0` / `MIT` / `BSD-2-Clause` / `BSD-3-Clause` / `ISC` / `Zlib` / `CC0-1.0`；严禁 GPL/LGPL/AGPL/MPL/SSPL。
+3. **许可证白名单**：仅接受 `Apache-2.0` / `MIT` / `BSD-2-Clause` / `BSD-3-Clause` / `ISC` / `Zlib` / `CC0-1.0`；严禁 GPL/LGPL/AGPL/MPL/SSPL。
 4. **最小 feature 集**：在根 `[workspace.dependencies]` 统一声明版本，默认关闭不必要 feature（`default-features = false` 按需开启），避免拉入 OpenSSL / 阻塞 HTTP 客户端等违禁传递依赖。
 5. **机械门禁通过**：修改后运行 `cargo deny check`（覆盖 `advisories`、`licenses`、`bans`、`sources`）全绿。
 
