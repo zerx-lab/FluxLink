@@ -1142,7 +1142,7 @@ fluxlink-peer-register-v1
                          "downloadedBytes": 2097152, "timesHelped": 2, "previousUploadedBytes": 4194304 },
   "limits": { "dailyReports": 50, "reportsUsed": 2 },
   "acceleration": { "available": true, "basis": "sharing", "sharedMinutes": 35, "usedMinutes": 10, "remainingMinutes": 60,
-    "devices": [{ "deviceId": "...", "appId": 1000, "current": true, "sharing": true,
+    "deviceLimit": null, "devices": [{ "deviceId": "...", "appId": 1000, "current": true, "sharing": true,
                   "reason": null, "pausedBy": null, "sharedMinutes": 35 }] } }
 ```
 
@@ -1156,6 +1156,7 @@ fluxlink-peer-register-v1
   - `available` 是现在能否使用。规则没有生效时总是 `true`。
   - `basis` 是按规则可以使用的依据：`member`（会员）、`sharing`（正在共享）、`shared`（还有用共享换来的时长），或 `null`（没有依据）。
   - `sharedMinutes`、`usedMinutes` 和 `remainingMinutes` 的含义与匹配响应的 `locked` 相同。
+  - `deviceLimit` 在账号的其他设备已经占满同时加速的名额时，是这个上限，否则为 `null`。此时 `available` 仍是 `true`，但本设备暂时用不上，软件须说明原因。
   - `devices` 逐台说明是否算正在共享。`reason` 是现在不符合的一项：`paused`（没有接受请求）、`offline`（没有读取 inbox）、`low_upload`（上传速度太低）、`suspended`（检查失败，已暂停）、`no_content`（没有可以提供的内容）或 `unproven`（要先通过一次检查）。都符合时为 `null`。刚刚恢复符合时，`sharing` 可能还是 `false`。
 
 **`GET /me/complaints?limit=<条数>&offset=<起点>`** 列出自己的投诉。`limit` 是 1–100，默认 20。响应是 `{ total, items }`，每项有 `id`、`mappingId`、`fileName`、`category`、`detail`、`status`、`resolution`（处理说明）、`createdAt` 和 `handledAt`。`status` 是 `open`（未办结）、`resolved`（已处理）或 `dismissed`（已驳回）。
