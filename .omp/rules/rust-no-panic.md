@@ -15,7 +15,7 @@ condition:
   - '#!?\[(?:allow|warn)\s*\([^)]*\b(?:unwrap_used|expect_used|panic|panic_in_result_fn|indexing_slicing|string_slice|unreachable|todo|unimplemented|exit|get_unwrap|unwrap_in_result|fallible_impl_from)\b'
 ---
 
-FluxLink 是面向不可信公网对端的 P2P 网络栈，**任何输入或状态异常都不允许触发进程 panic**。根 `Cargo.toml` 与 `clippy.toml` 已将所有 panic 相关 lint 设为 `deny`（含测试代码）。
+FluxLink 是面向不可信公网 peer的 P2P 网络栈，**任何输入或状态异常都不允许触发进程 panic**。根 `Cargo.toml` 与 `clippy.toml` 已将所有 panic 相关 lint 设为 `deny`（含测试代码）。
 
 ## 必须这样做
 - **替换 `.unwrap()` / `.expect()` / `.unwrap_err()` / `.expect_err()`**：使用 `?`、`ok_or(...)`、`ok_or_else(...)`、`let Some(v) = ... else { ... }`、`unwrap_or` / `unwrap_or_else`，错误类型用 `thiserror` 明确建模。

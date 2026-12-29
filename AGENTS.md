@@ -21,7 +21,7 @@ fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶
 | `fluxlink-proto` | 纯类型、零 I/O、零 `unsafe` |
 | `fluxlink-sock` | 零 `unsafe`；默认构建零公网 HTTP/WS 客户端 |
 | `fluxlink-relay` | 零 `unsafe`；零业务 DB 依赖 |
-| `fluxlink-path` | 协议无关、不含控制面硬编码域名；代理中继由宿主注入|
+| `fluxlink-path` | 协议无关、不含控制面硬编码域名；代理 Relay 由宿主注入|
 | `fluxlink-xfer` | 协议无关可选 crate；不反侵入 `path`/`sock` |
 | `fluxlink-rv` | 独立无状态二进制；复用 `fluxlink-relay`，无业务 DB |
 | `fluxlink-lab` | 仿真与基准，仅开发/CI 使用，不得被生产 crate 依赖 |
@@ -46,7 +46,7 @@ fluxlink-xfer (可选) ──▶ fluxlink-path ──▶ fluxlink-sock ──▶
    - 若涉及文档示例：`cargo test --doc -p <crate>`
    - 若变动 `Cargo.toml` / `Cargo.lock`：`cargo deny check`
    - 快捷入口：`/verify`（见 `.omp/commands/verify.md`）或派发只读 `build-verifier` 子代理。
-6. **协议变更须成套提交**：改变线上字节、编号、票据声明、上限或会话规则时，同一次变更须更新 `docs/10`、`docs/11`、`conformance/` 与测试。流程见 `docs/10` 第 9 节，复查用 `/protocol-review`。
+6. **协议变更须成套提交**：改变 wire format、编号、ticket claims、上限或 session 规则时，同一次变更须更新 `docs/10`、`docs/11`、`conformance/` 与测试。流程见 `docs/10` 第 9 节，复查用 `/protocol-review`。
 
 ---
 
