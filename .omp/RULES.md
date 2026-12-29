@@ -14,7 +14,7 @@
 4. **零 panic 防线**：
    - 禁止 `.unwrap()` / `.expect()` / `.unwrap_err()` / `.expect_err()` / `panic!()` / `unreachable!()` / `todo!()` / `unimplemented!()` / `std::process::exit`。
    - 禁止未受检切片/数组/字符串下标索引（`buf[i]`、`s[a..b]`、`split_at`），统一改用 `.get()` / `.split_at_checked()` / `bytes::Buf` 受检读取与 `checked_*` / `saturating_*` 算术。
-   - 对不可信网络输入、对端帧、磁盘与系统错误，必须返回显式 `Result<_, Error>`（`thiserror`）。
+   - 对不可信网络输入、peer 帧、磁盘与系统错误，必须返回显式 `Result<_, Error>`（`thiserror`）。
 5. **禁止随意 `.clone()`**：
    - 优先借用（`&T` / `&[u8]` / `&str`）、移动所有权、`Cow<'_, T>`、缓冲区复用与零拷贝 `bytes::Bytes`。
    - 仅 `Arc` / `Rc` 等 O(1) 引用计数递增使用显式 `Arc::clone(&x)`；禁止在数据面/收发热路径对 `Vec` / `String` / `HashMap` 做堆拷贝 `.clone()`。
