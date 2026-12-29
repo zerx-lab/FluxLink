@@ -30,7 +30,7 @@
 | 连接方式 | 直接连接、穿越 NAT、中继 | 只有直接连接。会合、中继和穿越的报文不在规范范围内 |
 | 强制方为“库”的要求 | 由库执行 | 由宿主承担，验收时逐项演示 |
 | 一致性样例 | 核对自己实现的部分，通常是 `peer-registration.txt` | 通过 [`conformance/README.md`](../conformance/README.md) 为自己的角色列出的全部样例 |
-| 从哪里开始 | 完整流程的示例是 `crates/fluxlink-lab/tests/cooperative.rs`。接口的调用顺序见 [README](../README.md) 的“受控直连和边下边传” | [10 第 5 节](10-protocol-specification.md) |
+| 从哪里开始 | 完整流程的示例是 `crates/fluxlink-lab/tests/cooperative.rs`。接口的调用顺序见 [README](../README.md) 的“快速上手” | [10 第 5 节](10-protocol-specification.md) |
 
 自行实现时还要注意：
 
