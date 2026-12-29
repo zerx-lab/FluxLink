@@ -124,11 +124,12 @@
 <!-- requirements -->
 | 编号 | 级别 | 要求 | 强制方 | 验证 |
 |---|---|---|---|---|
-| FLH-CONSENT-01 | 必须 | 社区功能默认关闭，由用户明确打开。不得预先勾选，也不得与其他条款合并成一次同意。同意按账号保存，换账号后默认关闭 | 宿主 | 接入验收 |
+| FLH-CONSENT-01 | 必须 | “为社区提供加速”和“帮我的其他设备”默认关闭，由用户明确打开。不得预先勾选，也不得与其他条款合并成一次同意。同意按账号保存，换账号后默认关闭 | 宿主 | 接入验收 |
 | FLH-CONSENT-02 | 必须 | 在用户打开之前，说明下面列出的全部事项 | 宿主 | 接入验收 |
 | FLH-CONSENT-03 | 必须 | 上报、查询、公告、撮合、代取撮合、连接自己的设备和续票都带 `consent: true`，否则请求被拒绝。七个接口都检查，测试覆盖续票 | 控制面 | `cloud:only_the_parties_may_renew_and_only_with_consent` |
-| FLH-CONSENT-04 | 不得 | 在用户没有同意时写 `consent: true`。控制面无法知道用户是否真的同意 | 宿主 | 接入验收 |
+| FLH-CONSENT-04 | 不得 | 在用户没有同意、也不符合 FLH-CONSENT-06 时写 `consent: true`。控制面无法知道是否真的如此 | 宿主 | 接入验收 |
 | FLH-CONSENT-05 | 应当 | 披露的事项有实质变化时，重新征得同意 | 宿主 | 接入验收 |
+| FLH-CONSENT-06 | 必须 | “使用社区加速”可以由用户打开，也可以作为账号权益自动生效。自动生效时，服务条款和隐私政策写明下面除上传以外的全部事项，显示加速状态的地方提供隐私政策的链接，并且只在 `GET /me` 的 `eligible` 和 `acceleration.available` 都为 `true` 时查询和撮合。退出登录之后立即停止 | 宿主 | 接入验收 |
 
 必须说明的事项：
 
@@ -380,7 +381,7 @@
 | FLH-ACCEL-01 | 必须 | 规则生效后，没有资格的账号只能取得自己设备的票据 | 控制面 | `cloud:sharing_unlocks_community_devices_at_once_but_only_while_it_lasts`、`cloud:own_devices_help_without_a_basis_and_either_end_may_renew` |
 | FLH-ACCEL-02 | 必须 | 双方是不同账号时，只有发起方能续票。规则生效后，每次续票重新检查它的资格 | 控制面 | `cloud:community_sessions_end_once_the_requester_loses_its_basis` |
 | FLH-ACCEL-03 | 必须 | 没有在接受社区请求的设备，不为其他账号服务 | 控制面 | `cloud:switches_decide_who_helps_whom`、`cloud:a_helper_that_stops_accepting_is_not_renewed_for_others` |
-| FLH-ACCEL-04 | 必须 | “使用社区加速”“为社区提供加速”“帮我的其他设备”是三个独立的开关，默认都关闭，分别征得同意。公告的 `switches` 与它们一致 | 宿主 | 接入验收 |
+| FLH-ACCEL-04 | 必须 | “使用社区加速”“为社区提供加速”“帮我的其他设备”互相独立。后两项是默认关闭的开关，分别征得同意。第一项是开关，或按 FLH-CONSENT-06 自动生效。公告的 `switches` 与它们一致 | 宿主 | 接入验收 |
 | FLH-ACCEL-05 | 必须 | [上传] 暂停或恢复共享之后立即重新公告，如实填写 `accepting` 和 `pausedBy` | 宿主 | 接入验收 |
 | FLH-ACCEL-06 | 必须 | [上传] 在公告中写了 `maxSessions` 时，会话再多也始终多接待一个 | 宿主 | 接入验收 |
 | FLH-ACCEL-07 | 必须 | 没有资格时照常从原始来源下载，并告诉用户原因和取得资格的办法 | 宿主 | 接入验收 |
@@ -392,7 +393,9 @@
 
 - 是会员。
 - 账号下有一台设备正在共享。它可以使用另一个应用。
-- 账号近 7 天共享的时间达到 `acceleration.bankedMinutes`。几台设备同时共享，只算一次。
+- 账号还有用共享换来的加速时长。近 7 天的共享时间按 `acceleration.exchangePercent`% 换成加速时长，并按时间先后扣掉已经用掉的时间，余额不低于零：过去用掉的不会从之后共享换来的时长里再扣。宿主直接显示 `GET /me` 的 `remainingMinutes`，不要自己计算。几台设备同时共享或同时加速，都只算一次。
+
+会员和正在共享的账号使用加速时不扣时长。时长以 5 分钟为一格，签出或续签社区票据时计入当时的一格。用完之后续票被拒绝，进行中的下载改从原始来源继续。运营者改动倍率之后立即生效，也作用于已经攒下的时长。
 
 只下载的软件不能共享。规则生效后，它的用户须是会员，或者在另一个应用里共享。
 
@@ -706,7 +709,7 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
     "transfer": { "maxUploadBytesPerSec": 0, "maxUploadPercent": 100 },
     "linkedApps": [{ "appId": 1001, "name": "..." }]
   },
-  "acceleration": { "mode": "open", "enforceAt": null, "bankedMinutes": 180, "contributorDevices": 3, "memberDevices": 5,
+  "acceleration": { "mode": "open", "enforceAt": null, "exchangePercent": 200, "contributorDevices": 3, "memberDevices": 5,
                     "minUploadBytesPerSec": 500000, "minUplinkPercent": 30 },
   "assist": { "enabled": true, "links": true, "audience": "everyone", "maxHelpers": 0, "maxOriginConnections": 0,
               "community": false, "memberHelpers": 16, "contributorHelpers": 8, "otherHelpers": 2 }
@@ -768,7 +771,7 @@ FluxLink 库不解析网址，也不发 HTTP 请求。因此下面关于网址�
 |---|---|---|
 | `mode` | 文本 | `open`：不限制，不必提示用户。`observe`：不限制，显示共享状态。`enforce`：规则已经生效 |
 | `enforceAt` | 整数，Unix 秒，或 `null` | 规则生效的时间，至少提前 14 天公布。`null` 表示没有定下日期。日期可能改动，以最近一次读到的为准 |
-| `bankedMinutes` | 整数，分钟 | 关掉共享之后仍可使用，近 7 天须共享的时间 |
+| `exchangePercent` | 整数，百分比，0–1000 | 共享换加速的倍率。`200` 表示共享 1 小时可以加速 2 小时。`0` 表示只有正在共享时才能使用。见 3.11 节 |
 | `contributorDevices`、`memberDevices` | 整数 | 一个账号最多几台设备同时加速。前者用于共享的账号，后者用于会员 |
 | `minUploadBytesPerSec` | 整数，字节/秒 | 上传上限不低于此值才算共享，见 3.11 节。默认 500000 |
 | `minUplinkPercent` | 整数，1–100 | 实测上行带宽的这个百分比比上一项更小时，达到它即可。默认 30 |
@@ -1007,7 +1010,7 @@ fluxlink-peer-register-v1
 - `ticket` 是票据原文。`ticketId`、`traceId` 和 `expiresAt` 就是票据中的 `ticket_id`、`audit_trace_id` 和 `expires_at`。
 - `peer.appId` 是对端的应用。它与自己的 `appId` 不同时，对端来自关联应用。
 - `relay` 为 `null` 时直接连接 `peer.endpoints`，否则按下文经中继连接，字段见 4.3 节。一张票据同一时间只打开一个连接，因此逐个尝试地址。
-- `locked` 不为 `null` 时，本次只在自己的设备中选择，`tickets` 仍可能不为空。它的形式是 `{ reason, sharedMinutes, requiredMinutes, deviceLimit }`。`reason` 是 `not_contributing`（没有资格）或 `device_limit`（同时加速的设备已经达到 `deviceLimit` 台）。`sharedMinutes` 是近 7 天共享的分钟数，`requiredMinutes` 是关掉共享后仍可使用所需的分钟数。
+- `locked` 不为 `null` 时，本次只在自己的设备中选择，`tickets` 仍可能不为空。它的形式是 `{ reason, sharedMinutes, usedMinutes, remainingMinutes, deviceLimit }`。`reason` 是 `not_contributing`（没有资格）或 `device_limit`（同时加速的设备已经达到 `deviceLimit` 台）。`sharedMinutes` 是近 7 天共享的分钟数，`usedMinutes` 是近 7 天用掉的加速分钟数，`remainingMinutes` 是关掉共享后还能使用的分钟数。
 
 **`limit` 是一批的大小，不是一个下载能用多少对端。** 控制面的每批上限由运营者设为 1–64，默认 32。对端数没有固定的小上限：调度器还需要对端时（使用库时，已接入的对端少于 `Swarm::peer_limit`），把已经连上的和按 FLH-LIMIT-08 排除的对端写进 `excludePeers`，用新的 `requestId` 再撮合一批。
 
@@ -1136,8 +1139,10 @@ fluxlink-peer-register-v1
   "peers": [{ "peerId": "...", "deviceId": "...", "appId": 1000, "status": "active", "current": true, "online": true,
               "createdAt": "2026-11-05T07:30:00Z", "lastSeenAt": "2026-11-05T08:00:00Z", "block": null }],
   "contribution30d": { "ticketsServed": 3, "ticketsReceived": 5, "uploadedBytes": 1048576, "downloadedBytes": 2097152 },
+  "contributionMonth": { "startsAt": "2026-10-31T16:00:00Z", "resetsAt": "2026-11-30T16:00:00Z", "uploadedBytes": 1048576,
+                         "downloadedBytes": 2097152, "timesHelped": 2, "previousUploadedBytes": 4194304 },
   "limits": { "dailyReports": 50, "reportsUsed": 2 },
-  "acceleration": { "available": true, "basis": "sharing", "sharedMinutes": 35, "requiredMinutes": 180,
+  "acceleration": { "available": true, "basis": "sharing", "sharedMinutes": 35, "usedMinutes": 10, "remainingMinutes": 60,
     "devices": [{ "deviceId": "...", "appId": 1000, "current": true, "sharing": true,
                   "reason": null, "pausedBy": null, "sharedMinutes": 35 }] } }
 ```
@@ -1146,11 +1151,12 @@ fluxlink-peer-register-v1
 - `ban` 是账号的封禁，`peers[].block` 是设备的封禁，形式是 `{ reason, createdAt }`。向用户显示其中的 `reason`。`ban.expiresAt` 为 `null` 表示没有期限。
 - `peers[].status` 是 `active` 或 `blocked`（已封禁）。已被新公钥取代的记录不返回。`peers[].current` 表示属于本设备。
 - `contribution30d` 是近 30 天的统计，来自回执，没有经过核实。
+- `contributionMonth` 是本自然月（UTC+08:00）与其他账号互相帮忙的统计，来源相同，按会话第一张票据的签发时刻归月，续票不改变。`resetsAt` 起重新统计。`uploadedBytes` 是帮别人传的，`downloadedBytes` 是别人帮忙传来的，`timesHelped` 是对方确实收到数据的次数。`previousUploadedBytes` 是上个月帮别人传的。接收方交回回执之后数字才会增加，最多再延迟约 5 分钟。
 - `limits` 是 24 小时内可以上报的次数和已经用掉的次数。
-- `acceleration` 说明账号现在能否使用别人的设备加速，见 3.11 节。暂时读不到时为 `null`，此时不受限制。
+- `acceleration` 说明账号现在能否使用别人的设备加速，见 3.11 节。暂时读不到时为 `null`：用户自己打开了加速的软件不受限制，加速作为账号权益自动生效的软件此时不查询也不撮合（FLH-CONSENT-06）。
   - `available` 是现在能否使用。规则没有生效时总是 `true`。
-  - `basis` 是按规则可以使用的依据：`member`（会员）、`sharing`（正在共享）、`shared`（近 7 天共享的时间足够），或 `null`（没有依据）。
-  - `sharedMinutes` 和 `requiredMinutes` 的含义与撮合应答的 `locked` 相同。
+  - `basis` 是按规则可以使用的依据：`member`（会员）、`sharing`（正在共享）、`shared`（还有用共享换来的时长），或 `null`（没有依据）。
+  - `sharedMinutes`、`usedMinutes` 和 `remainingMinutes` 的含义与撮合应答的 `locked` 相同。
   - `devices` 逐台说明是否算正在共享。`reason` 是现在不符合的一项：`paused`（没有接受请求）、`offline`（没有读取收件箱）、`low_upload`（上传速度太低）、`suspended`（检查失败，已暂停）、`no_content`（没有可以提供的内容）或 `unproven`（要先通过一次检查）。都符合时为 `null`。刚刚恢复符合时，`sharing` 可能还是 `false`。
 
 **`GET /me/complaints?limit=<条数>&offset=<起点>`** 列出自己的投诉。`limit` 是 1–100，默认 20。应答是 `{ total, items }`，每项有 `id`、`mappingId`、`fileName`、`category`、`detail`、`status`、`resolution`（处理说明）、`createdAt` 和 `handledAt`。`status` 是 `open`（未办结）、`resolved`（已处理）或 `dismissed`（已驳回）。
@@ -1301,8 +1307,8 @@ fluxlink-peer-register-v1
 
 **同意与身份**
 
-- [ ] 新安装的软件没有打开社区功能。打开之前显示了 3.3 节的全部事项，没有预先勾选。（FLH-CONSENT-01、FLH-CONSENT-02）
-- [ ] 同意之前，除 `/config` 之外没有发出社区请求。（FLH-CONSENT-04）
+- [ ] 新安装的软件没有打开共享。打开之前显示了 3.3 节的全部事项，没有预先勾选。（FLH-CONSENT-01、FLH-CONSENT-02）
+- [ ] 同意之前，除 `/config` 和 `/me` 之外没有发出社区请求。加速作为账号权益自动生效的软件，改为在 `eligible` 为 `false`、`acceleration` 为 `null`、`acceleration.available` 为 `false` 时和退出登录之后检查，并核对服务条款、隐私政策和链接。（FLH-CONSENT-04、FLH-CONSENT-06）
 - [ ] 开发者说明披露的事项变化时怎样重新征得同意。（FLH-CONSENT-05）
 - [ ] 两台设备上的公钥不同，安装包中没有私钥。请求中的应用编号和凭据是分配给本应用的。（FLH-ID-01、FLH-ID-06）
 - [ ] 在设置文件、日志、崩溃报告和备份中搜索，没有找到私钥、令牌和密码。软件没有要求第三方输入账号密码。（FLH-ID-08、FLH-ID-09）
@@ -1358,7 +1364,7 @@ fluxlink-peer-register-v1
 
 **加速资格**
 
-- [ ] 三个开关默认都关闭，可以分别打开。只打开其中一个时，公告的 `switches` 与它一致。（FLH-ACCEL-04）
+- [ ] 各个开关默认都关闭，可以分别打开。只打开其中一个时，公告的 `switches` 与它一致。加速自动生效的软件没有第一个开关，`useCommunity` 与账号能否使用加速一致。（FLH-ACCEL-04）
 - [ ] [上传] 触发一种暂停条件，例如切换到按流量计费的网络。软件立即重新公告，`accepting` 是 `false`，`pausedBy` 写明原因。条件消失后恢复。（FLH-ACCEL-05）
 - [ ] [上传] 占满 `maxSessions` 个会话，再让另一个对端连接。它仍然能取得数据。（FLH-ACCEL-06）
 - [ ] 让撮合返回 `locked`。软件从原始来源完成下载，并说明原因、近 7 天共享的时间和取得资格的办法。（FLH-ACCEL-07）
