@@ -186,6 +186,40 @@ fn disk_index_requires_explicit_empty_separate_storage() -> Result<(), Box<dyn s
 }
 
 #[test]
+fn a_stored_index_serves_again_without_reading_the_file() -> Result<(), Box<dyn std::error::Error>>
+{
+    let data = vec![3; usize::try_from(CHUNK_GROUP_SIZE_BYTES)?.saturating_add(1)];
+    let (id, _) = compute_outboard(&data)?;
+    let source = Scratch::new(&data)?;
+    let sidecar = Scratch::new(&[])?;
+    let created = FileSeed::create(source.reader()?, sidecar.writer()?, &|| false)?;
+    assert_eq!(created.content_id(), id);
+    let both = request(id, 0, 2);
+    let expected = created.encode(&both)?;
+    drop(created);
+    let reopened = FileSeed::reopen(source.reader()?, id, sidecar.reader()?)?;
+    assert_eq!(reopened.encode(&both)?, expected);
+
+    // The same length with other bytes opens, but never leaves the host.
+    let other = Scratch::new(&vec![4; data.len()])?;
+    let changed = FileSeed::reopen(other.reader()?, id, sidecar.reader()?)?;
+    assert_eq!(changed.encode(&both), Err(XferError::LocalDataChanged));
+    // A cut index or an empty file does not open.
+    let cut = Scratch::new(&[0; 63])?;
+    let nothing = ContentId {
+        total_bytes: 0,
+        ..id
+    };
+    let empty = Scratch::new(&[])?;
+    assert!(FileSeed::reopen(source.reader()?, id, cut.reader()?).is_err());
+    assert!(FileSeed::reopen(empty.reader()?, nothing, empty.reader()?).is_err());
+    assert!(FileSeed::create(empty.reader()?, sidecar.writer()?, &|| false).is_err());
+    let unfinished = Scratch::new(&[])?;
+    assert!(FileSeed::create(source.reader()?, unfinished.writer()?, &|| true).is_err());
+    Ok(())
+}
+
+#[test]
 fn late_mutation_with_restored_timestamp_discards_the_entire_response()
 -> Result<(), Box<dyn std::error::Error>> {
     let data = vec![7; usize::try_from(CHUNK_GROUP_SIZE_BYTES)?.saturating_add(1)];

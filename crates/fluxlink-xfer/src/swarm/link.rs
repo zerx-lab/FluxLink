@@ -8,7 +8,9 @@ use fluxlink_proto::control::{ObservabilityEventKind, TransferReceipt};
 use fluxlink_proto::ticket::{ContentBinding, PeerId};
 
 use crate::availability::{self, AvailabilityError};
-use crate::stream::{self, DownloadShare, Downloader, PeerResponse, StreamError, Upload};
+use crate::stream::{
+    self, DownloadShare, Downloader, PeerRange, PeerResponse, StreamError, Upload,
+};
 use crate::{PartialSeed, RangeLease, RangeRequest, XferError};
 
 /// The only way to transfer content on an authenticated P2SP session. There is one per match,
@@ -122,17 +124,40 @@ impl<'s> Exchange<'s> {
         lease: RangeLease,
         share: DownloadShare,
     ) -> Result<PeerResponse<'_>, StreamError> {
-        // The peer's answer holds for the whole session. Do not open another stream for it.
+        self.check_supported()?;
+        stream::fetch(&self.content, lease, share)
+            .await
+            .inspect_err(|error| self.note_unsupported(error))
+    }
+
+    /// Fetch one range for a host that schedules and writes its file itself, without a
+    /// [`DownloadTask`](crate::DownloadTask). `request` names the content of
+    /// [`Self::binding`]. The limits of [`Self::fetch`] apply.
+    ///
+    /// The host then has the duties of the task and the swarm: it accepts only one result per
+    /// range, stops asking a peer once [`StreamError::should_penalize_peer`] holds, stops using
+    /// the bytes of a mapping that is revoked, and verifies the whole file before it publishes it.
+    pub async fn read(&self, request: RangeRequest) -> Result<PeerRange<'_>, StreamError> {
+        let share = DownloadShare::reserve(self.downloader, self.remote, &request)?
+            .ok_or(StreamError::Busy)?;
+        self.check_supported()?;
+        stream::read(&self.content, request, share)
+            .await
+            .inspect_err(|error| self.note_unsupported(error))
+    }
+
+    /// The peer's answer holds for the whole session. Do not open another stream for it.
+    fn check_supported(&self) -> Result<(), StreamError> {
         if self.unsupported.load(Ordering::Relaxed) {
             return Err(StreamError::RemoteReset(AppErrorCode::Unsupported));
         }
-        stream::fetch(&self.content, lease, share)
-            .await
-            .inspect_err(|error| {
-                if matches!(error, StreamError::RemoteReset(AppErrorCode::Unsupported)) {
-                    self.unsupported.store(true, Ordering::Relaxed);
-                }
-            })
+        Ok(())
+    }
+
+    fn note_unsupported(&self, error: &StreamError) {
+        if matches!(error, StreamError::RemoteReset(AppErrorCode::Unsupported)) {
+            self.unsupported.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The round trip of the active path, or zero without one.

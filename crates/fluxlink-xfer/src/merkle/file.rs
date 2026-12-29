@@ -58,7 +58,11 @@ impl FileSeed {
                 reason: "Bao index exceeds memory limit; supply a host-owned outboard file",
             });
         }
-        let source = Source { file: &file, at: 0 };
+        let source = Source {
+            file: &file,
+            at: 0,
+            cancelled: &|| false,
+        };
         let index = memory_outboard(source, tree).map_err(source_error)?;
         Self::finish(file, expected, modified, Index::Memory(index))
     }
@@ -69,34 +73,45 @@ impl FileSeed {
     pub fn open_with_outboard(
         file: File,
         expected: ContentId,
-        mut outboard: File,
+        outboard: File,
     ) -> Result<Self, XferError> {
         let (tree, modified) = check_source(&file, expected.total_bytes)?;
-        let metadata = outboard.metadata()?;
-        // Distinct lengths also rule out two handles (including hard links) to the same file.
-        if expected.total_bytes == 0 || !metadata.is_file() || metadata.len() != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a nonempty source and a distinct empty regular outboard file",
-            )
-            .into());
-        }
-        outboard.rewind()?;
-        // Check read access before populating a write-only handle that could never serve proofs.
-        if outboard.read(&mut [0; 1])? != 0 {
+        let index = index_to_disk(&file, tree, outboard, &|| false)?;
+        Self::finish(file, expected, modified, Index::Disk(index))
+    }
+
+    /// Like [`Self::open_with_outboard`] for a complete file whose root is not known yet, for
+    /// example to report it. [`Self::content_id`] then names whatever the file contained.
+    /// `cancelled` is asked before each read, since a large file takes minutes.
+    pub fn create(
+        file: File,
+        outboard: File,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Self, XferError> {
+        let total_bytes = file.metadata()?.len();
+        let (tree, modified) = check_source(&file, total_bytes)?;
+        let index = index_to_disk(&file, tree, outboard, cancelled)?;
+        let id = ContentId {
+            blake3_root_hash: *index.root.as_bytes(),
+            total_bytes,
+        };
+        Self::finish(file, id, modified, Index::Disk(index))
+    }
+
+    /// Reopens a file with the complete index that [`Self::create`] or
+    /// [`Self::open_with_outboard`] once wrote for it, reading neither. This checks only their
+    /// lengths. [`Self::encode`] verifies what it returns against `expected`, so a file or an
+    /// index that changed in between retires the seed on first use, and no wrong byte is sent.
+    pub fn reopen(file: File, expected: ContentId, outboard: File) -> Result<Self, XferError> {
+        let (tree, modified) = check_source(&file, expected.total_bytes)?;
+        if expected.total_bytes == 0 || outboard.metadata()?.len() != tree.outboard_size() {
             return Err(XferError::LocalDataChanged);
         }
-        // Post-order makes construction sequential on disk. The wire proof is identical.
-        let source = Source { file: &file, at: 0 };
-        let mut writer = BufWriter::new(outboard);
-        let root = outboard_post_order(source, tree, &mut writer).map_err(source_error)?;
-        let data = writer
-            .into_inner()
-            .map_err(io::IntoInnerError::into_error)?;
-        if data.metadata()?.len() != tree.outboard_size() {
-            return Err(XferError::LocalDataChanged);
-        }
-        let index = PostOrderOutboard { root, tree, data };
+        let index = PostOrderOutboard {
+            root: expected.blake3_root_hash.into(),
+            tree,
+            data: outboard,
+        };
         Self::finish(file, expected, modified, Index::Disk(index))
     }
 
@@ -165,6 +180,43 @@ impl FileSeed {
     }
 }
 
+fn index_to_disk(
+    file: &File,
+    tree: BaoTree,
+    mut outboard: File,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<PostOrderOutboard<File>, XferError> {
+    let metadata = outboard.metadata()?;
+    // Distinct lengths also rule out two handles (including hard links) to the same file.
+    if tree.size() == 0 || !metadata.is_file() || metadata.len() != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a nonempty source and a distinct empty regular outboard file",
+        )
+        .into());
+    }
+    outboard.rewind()?;
+    // Check read access before populating a write-only handle that could never serve proofs.
+    if outboard.read(&mut [0; 1])? != 0 {
+        return Err(XferError::LocalDataChanged);
+    }
+    // Post-order makes construction sequential on disk. The wire proof is identical.
+    let source = Source {
+        file,
+        at: 0,
+        cancelled,
+    };
+    let mut writer = BufWriter::new(outboard);
+    let root = outboard_post_order(source, tree, &mut writer).map_err(source_error)?;
+    let data = writer
+        .into_inner()
+        .map_err(io::IntoInnerError::into_error)?;
+    if data.metadata()?.len() != tree.outboard_size() {
+        return Err(XferError::LocalDataChanged);
+    }
+    Ok(PostOrderOutboard { root, tree, data })
+}
+
 fn check_source(file: &File, len: u64) -> Result<(BaoTree, SystemTime), XferError> {
     let tree = content_tree(len)?;
     let metadata = file.metadata()?;
@@ -181,10 +233,14 @@ fn check_source(file: &File, len: u64) -> Result<(BaoTree, SystemTime), XferErro
 struct Source<'a> {
     file: &'a File,
     at: u64,
+    cancelled: &'a dyn Fn() -> bool,
 }
 
 impl Read for Source<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other("the indexing was cancelled"));
+        }
         let n = self.file.read_at(self.at, buf)?;
         self.at = self.at.saturating_add(n as u64);
         Ok(n)

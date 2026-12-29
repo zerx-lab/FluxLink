@@ -15,7 +15,7 @@ use fluxlink_path::native::{
     Content, Fault, NativeError, NativeStream, SessionCheck, SessionTicket,
 };
 use fluxlink_proto::AppErrorCode;
-use fluxlink_proto::control::{ContentId, SessionCloseReason};
+use fluxlink_proto::control::{ContentId, ObservabilityEventKind, SessionCloseReason};
 use fluxlink_proto::registry::StreamKind;
 use fluxlink_proto::ticket::{ContentBinding, PeerId, SignedTicket};
 use tokio::sync::oneshot;
@@ -25,7 +25,7 @@ use tokio::time::timeout;
 use crate::task::PartialSeed;
 use crate::{
     CommittedRange, DownloadTask, FileSeed, RANGE_REQUEST_WIRE_LEN, RangeLease, RangeRequest,
-    XferError,
+    XferError, decode_and_verify_range,
 };
 
 const RANGE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -628,6 +628,104 @@ impl PeerResponse<'_> {
     }
 }
 
+/// What a verified range still needs before it counts.
+struct Unwritten<'x> {
+    authorization: SessionCheck,
+    content: &'x Content<'x>,
+    _share: DownloadShare,
+}
+
+impl Unwritten<'_> {
+    /// Like [`PeerResponse::commit`], names a peer that left before its reply was used.
+    fn check(&self) -> Result<(), StreamError> {
+        self.authorization
+            .check()
+            .map_err(StreamError::from)
+            .inspect_err(|error| blame(self.content, error))
+    }
+}
+
+/// A bounded, still unverified reply for a host that writes the file itself, from
+/// [`Exchange::read`](crate::swarm::Exchange::read). Its bytes are out of reach until
+/// [`Self::verify`] has checked them. Dropping it leaves nothing behind.
+#[must_use = "verify the reply or drop it to cancel"]
+pub struct PeerRange<'x> {
+    request: RangeRequest,
+    encoded: Vec<u8>,
+    verified: Unwritten<'x>,
+}
+
+impl fmt::Debug for PeerRange<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PeerRange")
+            .field("request", &self.request)
+            .field("encoded_len", &self.encoded.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'x> PeerRange<'x> {
+    /// Check the reply against the root of the session's content. This hashes the whole range
+    /// on the calling thread. A forged reply is named on the receipt and reported to the sink.
+    pub fn verify(self) -> Result<VerifiedRange<'x>, StreamError> {
+        let content = self.verified.content;
+        self.verified.check()?;
+        let data = decode_and_verify_range(&self.encoded, &self.request)
+            .map_err(StreamError::from)
+            .inspect_err(|error| {
+                blame(content, error);
+                if error.should_penalize_peer() {
+                    content.emit(ObservabilityEventKind::VerificationFailed {
+                        peer_id: content.session().peers().remote,
+                    });
+                }
+            })?;
+        Ok(VerifiedRange {
+            offset: self.request.byte_range()?.start,
+            data,
+            verified: self.verified,
+        })
+    }
+}
+
+/// Bytes that match the root, not yet in the host's file. Only [`Self::written`] counts them
+/// on the receipt.
+#[must_use = "write the bytes and call `written`, or drop them to cancel"]
+pub struct VerifiedRange<'x> {
+    offset: u64,
+    data: Bytes,
+    verified: Unwritten<'x>,
+}
+
+impl fmt::Debug for VerifiedRange<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedRange")
+            .field("offset", &self.offset)
+            .field("len", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedRange<'_> {
+    /// Where the bytes belong in the file.
+    pub const fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub const fn data(&self) -> &Bytes {
+        &self.data
+    }
+
+    /// Call this once the bytes are in the file, and record the range as done only if it
+    /// succeeds. It fails when the session was revoked or ended during the write. The range
+    /// then has to come from another source.
+    pub fn written(self) -> Result<(), StreamError> {
+        self.verified.check()?;
+        self.verified.content.count_verified(self.data.len() as u64);
+        Ok(())
+    }
+}
+
 /// Runs `exchange` until its deadline. After that, `present` tells whether the peer was still
 /// there: `heard` counts its packets, and the keep-alive of an idle connection, after 25 of the
 /// 30 seconds of [`RANGE_TIMEOUT`], falls into the last third. A stray packet can put it off past
@@ -678,8 +776,49 @@ pub(crate) async fn fetch<'x>(
     }
     // The peer may have left before the first request.
     authorize(content, lease.binding()).inspect_err(|error| blame(content, error))?;
-    let limit = lease.request().max_response_bytes()?;
-    let request = lease.request().encode();
+    let request = *lease.request();
+    let encoded = tokio::select! {
+        biased;
+        () = lease.invalidated() => return Err(XferError::StaleRange.into()),
+        encoded = exchange(content, request) => encoded?,
+    };
+    Ok(PeerResponse {
+        lease,
+        authorization: content.session().authorization_check(),
+        encoded,
+        content,
+        _share: share,
+    })
+}
+
+/// Fetch one range for a host that writes the file itself.
+pub(crate) async fn read<'x>(
+    content: &'x Content<'x>,
+    request: RangeRequest,
+    share: DownloadShare,
+) -> Result<PeerRange<'x>, StreamError> {
+    let binding = content.binding();
+    let asked = ContentBinding {
+        content_id: request.content_id,
+        ..binding
+    };
+    authorize(content, asked).inspect_err(|error| blame(content, error))?;
+    let encoded = exchange(content, request).await?;
+    Ok(PeerRange {
+        request,
+        encoded,
+        verified: Unwritten {
+            authorization: content.session().authorization_check(),
+            content,
+            _share: share,
+        },
+    })
+}
+
+/// Ask for one range and read the whole reply. A failure of the peer goes on the receipt.
+async fn exchange(content: &Content<'_>, request: RangeRequest) -> Result<Vec<u8>, StreamError> {
+    let limit = request.max_response_bytes()?;
+    let request = request.encode();
     let mut stream = None;
     let heard = || content.session().packets().received;
     let mut present = false;
@@ -689,26 +828,15 @@ pub(crate) async fn fetch<'x>(
             stream.finish()?;
             Ok(read_reply(stream, limit).await?)
         });
-        tokio::select! {
-            biased;
-            () = lease.invalidated() => return Err(XferError::StaleRange.into()),
-            result = with_deadline(RANGE_TIMEOUT, heard, &mut present, exchange) => result,
-        }
+        with_deadline(RANGE_TIMEOUT, heard, &mut present, exchange).await
     };
-    let encoded = result.inspect_err(|error| {
+    result.inspect_err(|error| {
         blame(content, error);
         // One that has begun its reply is only slow, and one that is gone left like any other.
         let begun = stream.as_ref().is_some_and(|stream| stream.received() > 0);
         if matches!(error, StreamError::Timeout) && present && !begun {
             content.blame(Fault::Stalled);
         }
-    })?;
-    Ok(PeerResponse {
-        lease,
-        authorization: content.session().authorization_check(),
-        encoded,
-        content,
-        _share: share,
     })
 }
 

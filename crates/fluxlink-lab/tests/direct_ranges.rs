@@ -26,7 +26,7 @@ use fluxlink_proto::ticket::{
     TicketId, TicketPayload,
 };
 use fluxlink_sock::DefaultNetworkPolicy;
-use fluxlink_xfer::stream::{PeerResponse, StreamError, Upload, set_upload_budget};
+use fluxlink_xfer::stream::{PeerRange, PeerResponse, StreamError, Upload, set_upload_budget};
 use fluxlink_xfer::swarm::Exchange;
 use fluxlink_xfer::{
     CHUNK_GROUP_SIZE_BYTES, DownloadPolicyGuard, DownloadSnapshot, DownloadTask, FileSeed,
@@ -749,6 +749,78 @@ async fn only_a_committed_reply_counts_as_received() -> TestResult {
     Ok(())
 }
 
+/// A host that writes its file itself gets only verified bytes, and only written ones count.
+#[tokio::test]
+async fn a_host_that_writes_itself_counts_written_bytes() -> TestResult {
+    let link = Direct::new().await?;
+    let [downloader, uploader] = link.exchanges()?;
+    let whole = link.whole()?;
+    let read = |start_group, group_count| {
+        let request = RangeRequest {
+            start_group,
+            group_count,
+            ..whole
+        };
+        let (downloader, uploader) = (&downloader, &uploader);
+        let seed = Arc::clone(&link.seed);
+        async move {
+            let (range, _) = timeout(LIMIT, async {
+                tokio::try_join!(downloader.read(request), uploader.serve(seed))
+            })
+            .await??;
+            TestResult::Ok(range)
+        }
+    };
+    let mut file = vec![0; link.data.len()];
+    let tail = read(1, whole.group_count - 1).await?.verify()?;
+    let head = read(0, 1).await?.verify()?;
+    // Verified, but never written.
+    drop(read(0, 1).await?.verify()?);
+    for range in [tail, head] {
+        let start = usize::try_from(range.offset())?;
+        file.get_mut(start..start + range.data().len())
+            .ok_or("range outside the file")?
+            .copy_from_slice(range.data());
+        range.written()?;
+    }
+    assert_eq!(file, link.data);
+
+    let mut foreign = whole;
+    foreign.content_id.blake3_root_hash = [9; 32];
+    assert!(matches!(
+        timeout(LIMIT, downloader.read(foreign)).await?,
+        Err(StreamError::Xfer(XferError::BindingMismatch))
+    ));
+
+    let total = link.binding.content_id.total_bytes;
+    assert_eq!(downloader.finish(None).verified_bytes, total);
+    assert_eq!(
+        uploader.finish(None).sent_bytes,
+        total + CHUNK_GROUP_SIZE_BYTES
+    );
+    Ok(())
+}
+
+/// Bytes whose session ended during the host's write do not count.
+#[tokio::test]
+async fn a_write_that_outlives_its_session_does_not_count() -> TestResult {
+    let link = Direct::new().await?;
+    let [downloader, uploader] = link.exchanges()?;
+    let request = link.whole()?;
+    let (range, _) = timeout(LIMIT, async {
+        tokio::try_join!(
+            downloader.read(request),
+            uploader.serve(Arc::clone(&link.seed))
+        )
+    })
+    .await??;
+    let range = range.verify()?;
+    link.downloader.close();
+    assert!(range.written().is_err());
+    assert_eq!(downloader.finish(None).verified_bytes, 0);
+    Ok(())
+}
+
 /// Whether the host cancels the owner or unwinds through it, the bytes moved so far are on
 /// one receipt.
 #[tokio::test]
@@ -865,6 +937,32 @@ async fn a_forged_or_cut_reply_is_named_on_the_receipt() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_host_that_writes_itself_never_sees_forged_bytes() -> TestResult {
+    let link = Direct::new().await?;
+    let downloader = Exchange::new(&link.downloader)?;
+    let forger = link.uploader.content()?;
+    let request = RangeRequest {
+        group_count: 1,
+        ..link.whole()?
+    };
+    let (_, index) = compute_outboard(&link.data)?;
+    let mut reply = encode_validated_range(&link.data, &index, &request)?.to_vec();
+    let last = reply.pop().ok_or("empty reply")?;
+    reply.push(!last);
+    let (read, answered) = timeout(LIMIT, async {
+        tokio::join!(downloader.read(request), answer(&forger, &reply))
+    })
+    .await?;
+    answered?;
+    let refused = read?.verify().err().ok_or("forged bytes were verified")?;
+    assert!(refused.should_penalize_peer());
+    let receipt = downloader.finish(None);
+    assert_eq!(receipt.verified_bytes, 0);
+    assert_eq!(receipt.terminal_code.as_deref(), Some("ERR_BAD_BLOCK"));
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leaves {
     BeforeTheRequest,
@@ -924,6 +1022,57 @@ async fn a_peer_that_leaves_before_it_delivers_is_named_on_the_receipt() -> Test
             downloader.finish(None).terminal_code.as_deref(),
             Some("ERR_UNAVAILABLE"),
             "{leaves:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The same holds for a host that writes the file itself, before and after the check.
+#[tokio::test]
+async fn a_peer_that_leaves_after_its_reply_is_named_for_a_host_that_writes() -> TestResult {
+    for verify_first in [false, true] {
+        let link = Direct::new().await?;
+        let [client, server] = &link.endpoints;
+        let ticket = SignedTicket::decode(&link.downloader.ticket()?.encode())?;
+        let (address, remote) = (server.local_addr()?, ticket.payload.responder_pk);
+        let (near, far) = timeout(LIMIT, async {
+            tokio::try_join!(client.connect(address, remote, ticket), server.accept())
+        })
+        .await??;
+        let downloader = Exchange::new(&near)?;
+        let content = far.content()?;
+        let request = RangeRequest {
+            group_count: 1,
+            ..link.whole()?
+        };
+        let (_, index) = compute_outboard(&link.data)?;
+        let reply = encode_validated_range(&link.data, &index, &request)?;
+        let (read, answered) = timeout(LIMIT, async {
+            tokio::join!(downloader.read(request), answer(&content, &reply))
+        })
+        .await?;
+        answered?;
+        let mut unverified = Some(read?);
+        let verified = if verify_first {
+            unverified.take().map(PeerRange::verify).transpose()?
+        } else {
+            None
+        };
+        drop(content);
+        drop(far);
+        timeout(LIMIT, async { while downloader.decline().await.is_ok() {} }).await?;
+        if let Some(range) = unverified {
+            assert!(range.verify().is_err());
+        }
+        if let Some(range) = verified {
+            assert!(range.written().is_err());
+        }
+        let receipt = downloader.finish(None);
+        assert_eq!(receipt.verified_bytes, 0);
+        assert_eq!(
+            receipt.terminal_code.as_deref(),
+            Some("ERR_UNAVAILABLE"),
+            "{verify_first}"
         );
     }
     Ok(())

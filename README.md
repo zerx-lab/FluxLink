@@ -56,7 +56,7 @@ fluxlink-rv ──▶ fluxlink-path
 
 ## 传输
 
-**按内容下载。** `FileSeed` 核对文件并建立索引，上传端用 `Exchange::serve` 应答。下载端用 `DownloadTask::begin_range` 取得租约，用 `Exchange::fetch` 收取，再由宿主的写入线程提交，最后 `publish` 做终验和同目录原子发布。`DownloadTask::partial_seed` 只开放已经验证并同步到暂存文件的区间，`Swarm` 同时调度原始来源和多个对端。
+**按内容下载。** `FileSeed` 核对文件并建立索引，上传端用 `Exchange::serve` 应答。下载端用 `DownloadTask::begin_range` 取得租约，用 `Exchange::fetch` 收取，再由宿主的写入线程提交，最后 `publish` 做终验和同目录原子发布。`DownloadTask::partial_seed` 只开放已经验证并同步到暂存文件的区间，`Swarm` 同时调度原始来源和多个对端。已经有自己的分段调度和写盘线程的宿主改用 `Exchange::read`：`PeerRange::verify` 校验之后才交出字节，写入文件后调用 `VerifiedRange::written`，这一段才计入回执；整个文件的终验和发布由宿主完成。
 
 **代取。** 其他设备各自访问原始来源，把数据经直接连接交给请求方。`Planner` 决定向谁要哪一段，`LaneControl` 决定对来源开几路连接。宿主实现 `AssistOrigin`，并负责网址检查和抽查，要求见 [11 第 3.12 节](docs/11-host-integration.md)。
 
