@@ -4,6 +4,15 @@
 //! The controller treats round-trip time above the path's base delay as queuing delay and holds
 //! it at a target. Loss-based foreground flows fill the queue further, so this one backs off.
 //!
+//! LEDBAT++ also halves its window for every loss. Wi-Fi and links between carriers lose packets
+//! without any congestion, one by one or a whole flight at once, and a sender that halves for each
+//! gets a few percent of the path. A full queue shows in the delay, but a policer or a tiny buffer
+//! does not. So the window is halved for a loss without queuing delay too, and the next loss
+//! decides. Loss that this sender causes returns when the window is back where it was. Loss at a
+//! clearly smaller window has another cause: the old window returns and such loss is accepted for
+//! a while. The first slow start goes on through scattered losses, because one that overshoots
+//! loses a large part of its window at once.
+//!
 //! `noq` does not export the `RttEstimator` in the signature of `Controller::on_ack`, so no
 //! crate outside `noq-proto` can implement or forward that callback. This controller takes its
 //! samples from `on_packet_sent` and `on_end_acks` instead. For the same reason a [`RateCap`]
@@ -33,12 +42,26 @@ const MAX_TARGET_MS: u128 = 100;
 /// The window grows at least 1/16 as fast as that of a standard connection.
 const MAX_GAIN_DIVISOR: u128 = 16;
 /// A single delayed acknowledgement must not look like a queue.
-const RECENT_SAMPLES: usize = 4;
+const LATEST_SAMPLES: usize = 4;
+/// Halves of a round trip whose lowest sample shows the queue. A path that stalls delivers all
+/// delayed acknowledgements together, and those alone must not look like one.
+const RECENT_HALVES: usize = 2;
 const BASE_HISTORY_MINUTES: usize = 10;
 /// Slowdowns cost at most a tenth of the throughput.
 const SLOWDOWN_SPACING: u32 = 9;
 /// Half of the base history, so that it always holds a sample of the drained queue.
 const MAX_SLOWDOWN_INTERVAL: Duration = Duration::from_mins(5);
+/// Queuing delay from which a loss counts as congestion.
+const LOSS_QUEUE: Duration = Duration::from_millis(10);
+/// Share of lost bytes, in thousandths, that can be accepted. More is always congestion.
+const MAX_ACCEPTED_LOSS: u64 = 100;
+/// The share is taken of at least this many packets, so that a few losses prove nothing. This
+/// is also all that the first slow start has to go by.
+const LOSS_SAMPLE_PACKETS: u64 = 256;
+/// The share covers this many windows, so that one lost flight does not dominate it.
+const LOSS_SAMPLE_WINDOWS: u64 = 64;
+/// The path is put to the test again after this time: other traffic may have appeared.
+const LOSS_VERDICT_TIME: Duration = Duration::from_secs(30);
 
 /// Congestion controller of a peer connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -172,6 +195,37 @@ struct Window {
     phase: Phase,
 }
 
+/// Recent bytes that were acknowledged or lost, and what is known about the cause.
+#[derive(Debug, Clone, Copy, Default)]
+struct Losses {
+    settled: u64,
+    lost: u64,
+    /// Packets below this number are not counted: they were sent before the last reduction.
+    since: u64,
+    /// The window that the last loss halved, unless something else explains that loss.
+    halved: Option<u64>,
+    /// Until then loss is taken to be independent of this sender.
+    accepted_until: Option<Instant>,
+}
+
+impl Losses {
+    /// Counts bytes and gradually forgets those older than `sample`.
+    fn settle(&mut self, bytes: u64, sample: u64) {
+        self.settled = self.settled.saturating_add(bytes);
+        if self.settled >= sample.saturating_mul(2) {
+            self.settled /= 2;
+            self.lost /= 2;
+        }
+    }
+
+    /// Starts to count again, with packets from `since`.
+    fn restart(&mut self, since: u64) {
+        self.settled = 0;
+        self.lost = 0;
+        self.since = since;
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Sent {
     number: u64,
@@ -189,6 +243,7 @@ struct Yielding {
     /// Time of the last reduction. The next one for delay needs a sample sent since.
     reduced_at: Option<Instant>,
     delays: Delays,
+    losses: Losses,
     /// Ack-eliciting packets above the largest acknowledged one, in ascending order.
     sent: VecDeque<Sent>,
     highest_sent: Option<u64>,
@@ -211,6 +266,7 @@ impl Yielding {
             undo: None,
             reduced_at: None,
             delays: Delays::default(),
+            losses: Losses::default(),
             sent: VecDeque::new(),
             highest_sent: None,
             in_flight: 0,
@@ -219,6 +275,67 @@ impl Yielding {
 
     fn minimum_window(&self) -> u64 {
         self.mtu.saturating_mul(2)
+    }
+
+    fn least_sample(&self) -> u64 {
+        self.mtu.saturating_mul(LOSS_SAMPLE_PACKETS)
+    }
+
+    fn loss_sample(&self) -> u64 {
+        let windows = self.window.bytes.saturating_mul(LOSS_SAMPLE_WINDOWS);
+        windows.max(self.least_sample())
+    }
+
+    /// Whether so few bytes are lost that congestion need not be the cause.
+    fn loss_is_bearable(&self) -> bool {
+        let sample = if matches!(self.window.phase, Phase::Startup) {
+            self.least_sample()
+        } else {
+            self.loss_sample()
+        };
+        let settled = self.losses.settled.max(sample);
+        self.losses.lost.saturating_mul(1000) <= settled.saturating_mul(MAX_ACCEPTED_LOSS)
+    }
+
+    fn next_packet(&self) -> u64 {
+        self.highest_sent
+            .map_or(0, |highest| highest.saturating_add(1))
+    }
+
+    /// The window outside of a slowdown.
+    fn regular_window(&self) -> u64 {
+        match self.window.phase {
+            Phase::Drain { .. } | Phase::Refill { .. } => self.window.threshold,
+            Phase::Startup | Phase::Cruise { .. } => self.window.bytes,
+        }
+    }
+
+    /// Whether a loss leaves the window as it is, because this sender is not the cause.
+    fn accepts_loss(&mut self, now: Instant) -> bool {
+        if self
+            .delays
+            .queuing()
+            .is_none_or(|queuing| queuing >= LOSS_QUEUE)
+        {
+            return false;
+        }
+        let accepting = self.losses.accepted_until.is_some_and(|until| now < until);
+        if accepting || matches!(self.window.phase, Phase::Startup) {
+            return self.loss_is_bearable();
+        }
+        let regular = self.regular_window();
+        let Some(halved) = self
+            .losses
+            .halved
+            .take_if(|halved| regular.saturating_mul(4) <= halved.saturating_mul(3))
+        else {
+            return false;
+        };
+        // Slow start returns to the old window without a burst.
+        self.window.threshold = self.window.threshold.max(halved);
+        self.losses.accepted_until = Some(after(now, LOSS_VERDICT_TIME));
+        self.losses.restart(self.next_packet());
+        true
     }
 
     fn on_delay(&mut self, queuing: Duration, sampled: Option<Instant>, now: Instant) {
@@ -245,6 +362,8 @@ impl Yielding {
         window.credit = 0;
         self.reduced_at = Some(now);
         self.undo = None;
+        // The queue has answered the question.
+        self.losses.halved = None;
     }
 
     fn grow(&mut self, acked: u64) {
@@ -336,6 +455,8 @@ impl Controller for Yielding {
         largest_packet_num_acked: Option<u64>,
     ) {
         let before = std::mem::replace(&mut self.in_flight, in_flight);
+        let sample = self.loss_sample();
+        self.losses.settle(before.saturating_sub(in_flight), sample);
         let Some(largest) = largest_packet_num_acked else {
             return;
         };
@@ -370,7 +491,17 @@ impl Controller for Yielding {
             // `noq` does not count a sender held back by pacing as application-limited. The
             // window of a capped connection must still not outgrow what the connection uses.
             let used = before.saturating_mul(2) >= self.window.bytes;
-            if queuing <= self.config.target_delay && used && !app_limited {
+            let target = self.config.target_delay;
+            let limit = if matches!(self.window.phase, Phase::Startup) {
+                target * 3 / 4
+            } else {
+                target
+            };
+            let room = self
+                .delays
+                .queuing_now()
+                .is_some_and(|now| now.max(queuing) <= limit);
+            if room && used && !app_limited {
                 // The bytes that left the flight include lost MTU probes and discarded
                 // handshake packets. `eligible` includes packets still missing.
                 self.grow(before.saturating_sub(in_flight).min(eligible));
@@ -393,7 +524,18 @@ impl Controller for Yielding {
             // A mark is never spurious, even in a round trip that also had a spurious loss.
             self.undo = None;
         }
-        if self.window.recovery_start.is_none_or(|start| sent > start) {
+        // What is lost within a round trip after a reduction belongs to the same event.
+        let round_trip = self.delays.round_trip();
+        let fresh = self
+            .window
+            .recovery_start
+            .is_none_or(|start| sent > after(start, round_trip));
+        let certain = is_ecn || is_persistent_congestion;
+        if fresh && (certain || !self.accepts_loss(now)) {
+            let open = !certain && self.loss_is_bearable();
+            self.losses.halved = open.then(|| self.regular_window());
+            self.losses.accepted_until = None;
+            self.losses.restart(self.next_packet());
             if !is_ecn {
                 self.undo = Some(self.window);
             }
@@ -417,8 +559,14 @@ impl Controller for Yielding {
         }
     }
 
-    fn on_packet_lost(&mut self, lost_bytes: u16, _pn: u64, _now: Instant) {
-        self.in_flight = self.in_flight.saturating_sub(u64::from(lost_bytes));
+    fn on_packet_lost(&mut self, lost_bytes: u16, pn: u64, _now: Instant) {
+        let bytes = u64::from(lost_bytes);
+        self.in_flight = self.in_flight.saturating_sub(bytes);
+        if pn >= self.losses.since {
+            self.losses.lost = self.losses.lost.saturating_add(bytes);
+            let sample = self.loss_sample();
+            self.losses.settle(bytes, sample);
+        }
     }
 
     fn on_spurious_congestion_event(&mut self) {
@@ -426,6 +574,7 @@ impl Controller for Yielding {
             && prior.bytes >= self.window.bytes
         {
             self.window = prior;
+            self.losses.halved = None;
         }
     }
 
@@ -457,6 +606,7 @@ impl Controller for Yielding {
             undo: self.undo,
             reduced_at: self.reduced_at,
             delays: self.delays,
+            losses: self.losses,
             sent: VecDeque::new(),
             highest_sent: self.highest_sent,
             in_flight: 0,
@@ -472,10 +622,13 @@ impl Controller for Yielding {
     }
 }
 
-/// Round-trip samples. `Duration::MAX` marks an empty slot.
+/// Lowest round-trip samples. `Duration::MAX` marks an empty slot.
 #[derive(Debug, Clone, Copy)]
 struct Delays {
-    recent: [Duration; RECENT_SAMPLES],
+    latest: [Duration; LATEST_SAMPLES],
+    /// Minimum of each of the last halves of a round trip, the current one first.
+    recent: [Duration; RECENT_HALVES],
+    half_start: Option<Instant>,
     /// Minimum of each of the last minutes, the current one first.
     minutes: [Duration; BASE_HISTORY_MINUTES],
     minute_start: Option<Instant>,
@@ -485,7 +638,9 @@ struct Delays {
 impl Default for Delays {
     fn default() -> Self {
         Self {
-            recent: [Duration::MAX; RECENT_SAMPLES],
+            latest: [Duration::MAX; LATEST_SAMPLES],
+            recent: [Duration::MAX; RECENT_HALVES],
+            half_start: None,
             minutes: [Duration::MAX; BASE_HISTORY_MINUTES],
             minute_start: None,
             smoothed: None,
@@ -495,7 +650,15 @@ impl Default for Delays {
 
 impl Delays {
     fn record(&mut self, now: Instant, rtt: Duration) {
-        push(&mut self.recent, rtt);
+        push(&mut self.latest, rtt);
+        let start = *self.half_start.get_or_insert(now);
+        if now.saturating_duration_since(start) >= self.round_trip() / 2 {
+            self.half_start = Some(now);
+            push(&mut self.recent, Duration::MAX);
+        }
+        if let Some(current) = self.recent.first_mut() {
+            *current = rtt.min(*current);
+        }
         self.smoothed = Some(self.smoothed.map_or(rtt, |smoothed| {
             smoothed.saturating_mul(7).saturating_add(rtt) / 8
         }));
@@ -514,6 +677,13 @@ impl Delays {
         lowest(&self.minutes)
     }
 
+    /// The queue that the latest acknowledgements saw. A path that stalled shows one too, so this
+    /// may only hold back growth.
+    fn queuing_now(&self) -> Option<Duration> {
+        Some(lowest(&self.latest)?.saturating_sub(self.base()?))
+    }
+
+    /// The queue that lasted for most of a round trip.
     fn queuing(&self) -> Option<Duration> {
         Some(lowest(&self.recent)?.saturating_sub(self.base()?))
     }
@@ -576,7 +746,7 @@ mod tests {
 
     use super::{
         CongestionControl, DEFAULT_TARGET_DELAY, MAX_SLOWDOWN_INTERVAL, MIN_RATE_CAP, Phase,
-        RateCap, Yielding, YieldingConfig, after,
+        RECENT_HALVES, RateCap, Yielding, YieldingConfig, after,
     };
     use crate::{PathError, PeerConnConfig};
 
@@ -680,13 +850,10 @@ mod tests {
     #[test]
     fn delay_at_the_target_still_grows_and_delay_above_it_shrinks() {
         let mut path = Path::cruising(100, LONG);
-        for _ in 0..3 {
-            // The minimum of the last four samples hides a short spike.
-            path.round(LONG + ms(75));
-        }
-        assert_eq!(path.controller.window(), 103 * PACKET);
+        // A short spike does not shrink the window.
+        assert_eq!(path.round(LONG + ms(75)), 101 * PACKET);
         // A quarter above the target removes a quarter of the window.
-        assert_eq!(path.round(LONG + ms(75)), 103 * PACKET * 3 / 4);
+        assert_eq!(path.round(LONG + ms(75)), 101 * PACKET * 3 / 4);
 
         let mut at_target = Path::cruising(100, LONG);
         for _ in 0..4 {
@@ -699,7 +866,7 @@ mod tests {
     fn a_large_delay_halves_once_per_round_trip_down_to_two_packets() {
         let mut path = Path::cruising(64, LONG);
         let congested = LONG + ms(5_000);
-        path.controller.delays.recent = [congested; 4];
+        path.controller.delays.recent = [congested; RECENT_HALVES];
         path.send(64);
         path.now = after(path.now, congested);
         path.controller
@@ -720,7 +887,7 @@ mod tests {
     fn startup_ends_at_three_quarters_of_the_target() {
         let mut path = Path::new(RateCap::default());
         path.round(LONG);
-        path.controller.delays.recent = [LONG + ms(46); 4];
+        path.controller.delays.recent = [LONG + ms(46); RECENT_HALVES];
         path.round(LONG + ms(46));
         assert!(matches!(path.controller.window.phase, Phase::Cruise { .. }));
         assert!(path.controller.window.threshold <= path.controller.window());
@@ -737,7 +904,7 @@ mod tests {
         assert_eq!(path.controller.delays.base(), Some(queued));
         assert_eq!(path.controller.delays.queuing(), Some(Duration::ZERO));
 
-        path.lose(path.now, false, false);
+        path.lose(path.now, false, true);
         let window = path.controller.window();
         let mut entered = None;
         for _ in 0..4 {
@@ -762,7 +929,7 @@ mod tests {
                 let slowdown = path.now.duration_since(entered);
                 assert_eq!(slowdown_at.duration_since(path.now), slowdown * 9);
                 // The old queue now counts as one.
-                path.controller.delays.recent = [queued; 4];
+                path.controller.delays.recent = [queued; RECENT_HALVES];
                 assert_eq!(path.controller.delays.queuing(), Some(ms(50)));
                 return Ok(());
             }
@@ -834,6 +1001,228 @@ mod tests {
         let delivered = link.run(Duration::from_secs(10), Duration::ZERO)?;
         assert!(delivered >= 7_500, "{delivered} of 10000 packets");
         Ok(())
+    }
+
+    /// One sender of [`Bottleneck`]: the controller under test, or a plain AIMD foreground flow.
+    enum Sender {
+        Yielding(Box<Yielding>),
+        Foreground {
+            window: u64,
+            threshold: u64,
+            credit: u64,
+        },
+    }
+
+    struct Flow {
+        sender: Sender,
+        next: u64,
+        /// Number, time of sending and time of the acknowledgement, or `None` if it is lost.
+        flight: VecDeque<(u64, Instant, Option<Instant>)>,
+        pace: Instant,
+        recovery: Instant,
+        delivered: u64,
+    }
+
+    impl Flow {
+        fn new(sender: Sender, now: Instant) -> Self {
+            Self {
+                sender,
+                next: 0,
+                flight: VecDeque::new(),
+                pace: now,
+                recovery: now,
+                delivered: 0,
+            }
+        }
+
+        fn window(&self) -> u64 {
+            match &self.sender {
+                Sender::Yielding(controller) => controller.window() / PACKET,
+                Sender::Foreground { window, .. } => *window,
+            }
+        }
+
+        /// Handles the acknowledgements that are due, in the order of `noq`: growth, then losses.
+        fn receive(&mut self, now: Instant) {
+            while let Some(index) = self.flight.iter().position(|sent| sent.2.is_some()) {
+                let Some((number, _, _)) = self
+                    .flight
+                    .get(index)
+                    .copied()
+                    .filter(|sent| sent.2.is_some_and(|at| at <= now))
+                else {
+                    return;
+                };
+                let lost: Vec<_> = self.flight.drain(..=index).take(index).collect();
+                self.delivered += 1;
+                let remaining = (self.flight.len() + lost.len()) as u64 * PACKET;
+                let newest = lost.last().copied();
+                match &mut self.sender {
+                    Sender::Yielding(controller) => {
+                        controller.on_end_acks(now, remaining, false, Some(number));
+                        for (number, _, _) in &lost {
+                            controller.on_packet_lost(MTU, *number, now);
+                        }
+                        if let Some((number, sent, _)) = newest {
+                            let bytes = lost.len() as u64 * PACKET;
+                            controller.on_congestion_event(now, sent, false, false, bytes, number);
+                        }
+                    }
+                    Sender::Foreground {
+                        window,
+                        threshold,
+                        credit,
+                    } => {
+                        *credit += 1;
+                        if *window < *threshold || *credit >= *window {
+                            *window += 1;
+                            *credit = 0;
+                        }
+                        if newest.is_some_and(|(_, sent, _)| sent >= self.recovery) {
+                            *window = (*window / 2).max(2);
+                            *threshold = *window;
+                            self.recovery = now;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Forwards one packet per millisecond, 50 ms away, and drops what would wait too long.
+    struct Bottleneck {
+        now: Instant,
+        free_at: Instant,
+        buffer: Duration,
+        /// Random loss in packets of a thousand.
+        loss: u64,
+        random: u64,
+        /// Every packet is lost for 60 ms after each of these periods.
+        outages: Option<Duration>,
+        flows: Vec<Flow>,
+    }
+
+    impl Bottleneck {
+        fn new(buffer: Duration, loss: u64, foreground: bool) -> Self {
+            let now = Instant::now();
+            let controller = Yielding::new(Arc::new(YieldingConfig::default()), MTU);
+            let mut flows = vec![Flow::new(Sender::Yielding(Box::new(controller)), now)];
+            if foreground {
+                let sender = Sender::Foreground {
+                    window: 10,
+                    threshold: u64::MAX,
+                    credit: 0,
+                };
+                flows.push(Flow::new(sender, now));
+            }
+            Self {
+                now,
+                free_at: now,
+                buffer,
+                loss,
+                random: 1,
+                outages: None,
+                flows,
+            }
+        }
+
+        /// Returns the packets that each flow delivered during `period`.
+        fn run(&mut self, period: Duration) -> Vec<u64> {
+            let start_of_run = self.now;
+            let end = after(self.now, period);
+            let before: Vec<_> = self.flows.iter().map(|flow| flow.delivered).collect();
+            while self.now < end {
+                self.now = after(self.now, Duration::from_micros(100));
+                let out = self.outages.is_some_and(|every| {
+                    self.now.duration_since(start_of_run).as_millis() % every.as_millis()
+                        >= every.as_millis() - 60
+                });
+                for flow in &mut self.flows {
+                    flow.receive(self.now);
+                    let window = flow.window();
+                    // A window whose packets were all lost has nothing left to wait for.
+                    if flow.flight.iter().all(|sent| sent.2.is_none())
+                        && flow.flight.len() as u64 >= window
+                    {
+                        flow.flight.pop_front();
+                    }
+                    while (flow.flight.len() as u64) < window && flow.pace <= self.now {
+                        let start = self.free_at.max(self.now);
+                        self.random = self
+                            .random
+                            .wrapping_mul(6_364_136_223_846_793_005)
+                            .wrapping_add(1_442_695_040_888_963_407);
+                        let dropped = start.duration_since(self.now) > self.buffer;
+                        if !dropped {
+                            self.free_at = after(start, ms(1));
+                        }
+                        let arrives = !out && !dropped && (self.random >> 33) % 1000 >= self.loss;
+                        let acknowledged = arrives.then(|| after(self.free_at, ms(50)));
+                        flow.flight.push_back((flow.next, self.now, acknowledged));
+                        if let Sender::Yielding(controller) = &mut flow.sender {
+                            controller.on_packet_sent(self.now, MTU, flow.next);
+                        }
+                        flow.next += 1;
+                        let gap = ms(40) / u32::try_from(window.max(1)).unwrap_or(u32::MAX);
+                        flow.pace = after(
+                            flow.pace.max(self.now.checked_sub(gap).unwrap_or(self.now)),
+                            gap,
+                        );
+                    }
+                }
+            }
+            self.flows
+                .iter()
+                .zip(before)
+                .map(|(flow, before)| flow.delivered - before)
+                .collect()
+        }
+    }
+
+    /// Packets of the yielding and the foreground flow in 100 s, after 20 s to settle. The link
+    /// carries 100000.
+    fn delivered(
+        buffer: Duration,
+        loss: u64,
+        outages: Option<Duration>,
+        foreground: bool,
+    ) -> (u64, u64) {
+        let mut link = Bottleneck::new(buffer, loss, foreground);
+        link.outages = outages;
+        link.run(Duration::from_secs(20));
+        let mut flows = link.run(Duration::from_secs(100)).into_iter();
+        (
+            flows.next().unwrap_or_default(),
+            flows.next().unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn random_loss_does_not_hold_back_a_lone_sender() {
+        for loss in [5, 20, 40] {
+            for outages in [None, Some(ms(4500))] {
+                let (own, _) = delivered(ms(200), loss, outages, false);
+                assert!(own >= 55_000, "loss {loss}, {outages:?}: {own}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_foreground_flow_gets_more_even_if_the_queue_is_short() {
+        for buffer in [15, 30, 100] {
+            let (own, foreground) = delivered(ms(buffer), 0, None, true);
+            assert!(
+                foreground * 2 >= own * 3,
+                "buffer {buffer}: {own}, {foreground}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_foreground_flow_keeps_most_of_its_rate_on_a_lossy_path() {
+        // It delivers 37000 to 39000 packets next to a sender that halves for every loss.
+        let (own, foreground) = delivered(ms(30), 5, None, true);
+        assert!(foreground >= 24_000, "{own}, {foreground}");
     }
 
     #[test]
